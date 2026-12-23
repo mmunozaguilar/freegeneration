@@ -1,0 +1,627 @@
+// Capa de Vulkan: el juego dibuja en imágenes de la capa y un hilo presenta los cuadros reales y los generados.
+// No lee memoria del juego ni sus vectores de movimiento, y no modifica sus archivos.
+#include "interpolator_vk.h"
+#include "../ajustes.h"
+#include <vulkan/vk_layer.h>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <condition_variable>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <deque>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <shared_mutex>
+#include <string>
+#include <thread>
+
+#define LAYER_NAME "VK_LAYER_FREEGENERATION_fg"
+#define EXPORT extern "C" __attribute__((visibility("default")))
+#define INSTANCE_FNS(X) \
+    X(DestroyInstance) X(GetPhysicalDeviceProperties) X(GetPhysicalDeviceFeatures) X(GetPhysicalDeviceMemoryProperties) X(GetPhysicalDeviceFormatProperties) \
+    X(GetPhysicalDeviceQueueFamilyProperties) X(GetPhysicalDeviceQueueFamilyProperties2) X(GetPhysicalDeviceQueueFamilyProperties2KHR) \
+    X(EnumerateDeviceExtensionProperties) X(GetPhysicalDeviceSurfaceSupportKHR) X(GetPhysicalDeviceSurfaceCapabilitiesKHR)
+#define SWAP_FNS(X) \
+    X(GetDeviceQueue2) X(CreateSwapchainKHR) X(DestroySwapchainKHR) X(GetSwapchainImagesKHR) X(AcquireNextImageKHR) X(AcquireNextImage2KHR) X(QueuePresentKHR)
+
+static Clock::duration span(double ms) { return std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double, std::milli>(ms)); }
+static double number(const char* name) { const char* v = getenv(name); return v ? atof(v) : 0; }
+static double ms(Clock::duration d) { return std::chrono::duration<double, std::milli>(d).count(); }
+static void* key(const void* handle) { return *(void* const*)handle; }
+#define LOG(...) (fprintf(stderr, "freegeneration: " __VA_ARGS__), fputc('\n', stderr))
+
+struct Instance {
+    VkInstance h; PFN_vkGetInstanceProcAddr gipa;
+#define X(n) PFN_vk##n n = nullptr;
+    INSTANCE_FNS(X)
+#undef X
+};
+
+struct Swap;
+struct Device {
+    VkDevice h; VkPhysicalDevice pd; Instance* in; PFN_vkGetDeviceProcAddr gdpa; PFN_vkSetDeviceLoaderData setLoader;
+    DevFns f;
+#define X(n) PFN_vk##n n = nullptr;
+    SWAP_FNS(X)
+#undef X
+    VkPhysicalDeviceMemoryProperties mp;
+    uint32_t fam = ~0u;                 // familia de nuestras colas; ~0: esta GPU no da colas libres, todo pasa sin tocar
+    VkQueue work = VK_NULL_HANDLE, sig = VK_NULL_HANDLE; // flujo y presentación; avisos de «imagen disponible»
+    std::mutex workM, sigM_;
+    std::mutex& sigM() { return sig == work ? workM : sigM_; }
+    std::vector<uint32_t> families;     // las del juego y la nuestra
+    std::map<VkQueue, uint32_t> queues; // familia de cada cola del juego
+    std::map<VkSwapchainKHR, std::unique_ptr<Swap>> swaps;
+    std::shared_mutex m;                // protege queues y swaps
+};
+
+static std::shared_mutex g_m;
+// Sin destructor a propósito: muchos juegos salen sin destruir el dispositivo, y limpiar entonces, con el hilo aún vivo, tumba el proceso.
+static auto& g_inst = *new std::map<void*, std::unique_ptr<Instance>>;
+static auto& g_dev = *new std::map<void*, std::unique_ptr<Device>>;
+static Instance* inst(const void* h) { std::shared_lock l(g_m); auto i = g_inst.find(key(h)); return i == g_inst.end() ? nullptr : i->second.get(); }
+static Device* device(const void* h) { std::shared_lock l(g_m); auto i = g_dev.find(key(h)); return i == g_dev.end() ? nullptr : i->second.get(); }
+
+// ---------------------------------------------------------------- swapchain virtual
+
+struct Swap {
+    static constexpr int RING = 8;
+    Device* d; const DevFns& f; VkSwapchainKHR real;
+    uint32_t w, h; float scale = settings().flow;
+    std::unique_ptr<Interpolator> ip;
+
+    // Imágenes que ve el juego. La especificación ya obliga al juego a no llamar a la vez a Acquire y Present.
+    struct Virtual { VkImage i = VK_NULL_HANDLE; VkDeviceMemory mem = VK_NULL_HANDLE; VkFence copied = VK_NULL_HANDLE; };
+    std::vector<Virtual> virt;
+    std::deque<uint32_t> idle;          // devueltas por el juego, la más antigua primero
+    VkCommandPool gamePool = VK_NULL_HANDLE; uint32_t gameFam = ~0u;
+    VkCommandBuffer copyCmd[Interpolator::SLOTS] = {};
+    uint64_t frame = 0; double dt = 0; Clock::time_point last, next; // dt: duración media de un cuadro real, en ms
+    FrameMean mean; int chosen = 1;
+
+    VkCommandPool calcPool = VK_NULL_HANDLE, showPool = VK_NULL_HANDLE; // uno por hilo: no se pueden compartir
+    struct Slot { VkCommandBuffer c = VK_NULL_HANDLE; VkSemaphore copied = VK_NULL_HANDLE; VkFence done = VK_NULL_HANDLE; } slot[Interpolator::SLOTS];
+    struct Blit { VkCommandBuffer c = VK_NULL_HANDLE; VkSemaphore acquired = VK_NULL_HANDLE; VkFence done = VK_NULL_HANDLE; } ring[RING];
+    std::vector<VkImage> out; std::vector<VkSemaphore> ready; // imágenes reales de la pantalla
+    uint32_t turn = 0;
+
+    std::thread th; std::mutex m; std::condition_variable cv;
+    struct Pending { int s, M; double step; }; // step: ms entre dos imágenes
+    bool has = false, stop = false; Pending pending{};
+    std::atomic<VkResult> state{ VK_SUCCESS };
+
+    Swap(Device* dev, VkSwapchainKHR r, VkExtent2D e) : d(dev), f(dev->f), real(r), w(e.width), h(e.height) {}
+
+    VkResult begin(VkCommandBuffer c) {
+        VkCommandBufferBeginInfo b{ VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr };
+        return f.BeginCommandBuffer(c, &b);
+    }
+    VkResult newPool(uint32_t fam, VkCommandPool& p) {
+        VkCommandPoolCreateInfo i{ VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, nullptr, VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, fam };
+        return f.CreateCommandPool(d->h, &i, nullptr, &p);
+    }
+    VkResult newCmd(VkCommandPool p, VkCommandBuffer& c) {
+        VkCommandBufferAllocateInfo i{ VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr, p, VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1 };
+        FG_VK(f.AllocateCommandBuffers(d->h, &i, &c));
+        return d->setLoader(d->h, c);
+    }
+    VkResult newSem(VkSemaphore& s) { VkSemaphoreCreateInfo i{ VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO }; return f.CreateSemaphore(d->h, &i, nullptr, &s); }
+    VkResult newFence(VkFence& x) { VkFenceCreateInfo i{ VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, nullptr, VK_FENCE_CREATE_SIGNALED_BIT }; return f.CreateFence(d->h, &i, nullptr, &x); }
+    VkResult wait(VkFence x, uint64_t ns = UINT64_MAX) { return f.WaitForFences(d->h, 1, &x, VK_TRUE, ns); }
+
+    void copy(VkCommandBuffer c, VkImage src, VkImageLayout sl, VkImage dst, VkImageLayout dl) {
+        VkImageSubresourceLayers l{ VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+        VkImageCopy r{ l, {}, l, {}, { w, h, 1 } };
+        f.CmdCopyImage(c, src, sl, dst, dl, 1, &r); // copia los bits tal cual, también entre UNORM y SRGB
+    }
+
+    VkResult init(const VkSwapchainCreateInfoKHR& ci, VkFormat fmt) {
+        ip.reset(new Interpolator);
+        FG_VK(ip->init(f, d->h, d->mp, fmt, w, h, scale, d->families));
+        virt.resize(std::max(ci.minImageCount, 3u));
+        for (uint32_t i = 0; i < virt.size(); i++) {
+            VkImageCreateInfo ii{ VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO };
+            ii.imageType = VK_IMAGE_TYPE_2D; ii.format = ci.imageFormat; ii.extent = { w, h, 1 }; ii.mipLevels = ii.arrayLayers = 1; ii.samples = VK_SAMPLE_COUNT_1_BIT;
+            ii.usage = ci.imageUsage | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+            ii.sharingMode = ci.imageSharingMode; ii.queueFamilyIndexCount = ci.queueFamilyIndexCount; ii.pQueueFamilyIndices = ci.pQueueFamilyIndices;
+            FG_VK(f.CreateImage(d->h, &ii, nullptr, &virt[i].i));
+            VkMemoryRequirements r; f.GetImageMemoryRequirements(d->h, virt[i].i, &r);
+            VkMemoryAllocateInfo ai{ VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, r.size, memoryType(d->mp, r.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) };
+            FG_VK(f.AllocateMemory(d->h, &ai, nullptr, &virt[i].mem));
+            FG_VK(f.BindImageMemory(d->h, virt[i].i, virt[i].mem, 0));
+            FG_VK(newFence(virt[i].copied));
+            idle.push_back(i);
+        }
+        FG_VK(newPool(d->fam, calcPool)); FG_VK(newPool(d->fam, showPool));
+        for (auto& s : slot) { FG_VK(newCmd(calcPool, s.c)); FG_VK(newSem(s.copied)); FG_VK(newFence(s.done)); }
+        for (auto& b : ring) { FG_VK(newCmd(showPool, b.c)); FG_VK(newSem(b.acquired)); FG_VK(newFence(b.done)); }
+        uint32_t n = 0;
+        FG_VK(d->GetSwapchainImagesKHR(d->h, real, &n, nullptr));
+        out.resize(n); ready.resize(n);
+        FG_VK(d->GetSwapchainImagesKHR(d->h, real, &n, out.data()));
+        for (auto& s : ready) FG_VK(newSem(s));
+
+        FG_VK(begin(ring[0].c));
+        ip->prepare(ring[0].c);
+        FG_VK(submit(ring[0].c, VK_NULL_HANDLE, VK_NULL_HANDLE, ring[0].done));
+        FG_VK(wait(ring[0].done));
+        th = std::thread([this] { run(); });
+        return VK_SUCCESS;
+    }
+
+    // Cierra y envía a nuestra cola.
+    VkResult submit(VkCommandBuffer c, VkSemaphore before, VkSemaphore after, VkFence done) {
+        FG_VK(f.EndCommandBuffer(c));
+        VkPipelineStageFlags st = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+        VkSubmitInfo si{ VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, before ? 1u : 0u, &before, &st, 1, &c, after ? 1u : 0u, &after };
+        FG_VK(f.ResetFences(d->h, 1, &done));
+        std::lock_guard l(d->workM);
+        return f.QueueSubmit(d->work, 1, &si, done);
+    }
+
+    VkResult acquire(uint64_t timeout, VkSemaphore sem, VkFence fence, uint32_t* index) {
+        if (state < 0) return state;
+        const VkResult none = timeout ? VK_TIMEOUT : VK_NOT_READY;
+        if (idle.empty()) return none;
+        const uint32_t i = idle.front();
+        VkResult r = wait(virt[i].copied, timeout);
+        if (r != VK_SUCCESS) return r == VK_TIMEOUT ? none : r;
+        VkSubmitInfo si{ VK_STRUCTURE_TYPE_SUBMIT_INFO }; si.signalSemaphoreCount = sem ? 1 : 0; si.pSignalSemaphores = &sem;
+        { std::lock_guard l(d->sigM()); FG_VK(f.QueueSubmit(d->sig, 1, &si, fence)); }
+        idle.pop_front();
+        *index = i;
+        return VK_SUCCESS;
+    }
+
+    VkResult present(VkQueue q, uint32_t fam, uint32_t waits, const VkSemaphore* sems, uint32_t index) {
+        { // como mucho un cuadro en espera: frena al juego en vez de acumular retraso
+            std::unique_lock l(m);
+            cv.wait(l, [&] { return !has || state < 0; });
+        }
+        std::vector<VkPipelineStageFlags> st(waits, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+        VkSubmitInfo si{ VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, waits, sems, st.data(), 0, nullptr, 0, nullptr };
+        if (state < 0) { // hay que consumir los semáforos aunque no se presente
+            if (waits) f.QueueSubmit(q, 1, &si, VK_NULL_HANDLE);
+            idle.push_back(index);
+            return state;
+        }
+        if (gameFam != fam) {
+            if (gamePool) { for (auto& v : virt) wait(v.copied); f.DestroyCommandPool(d->h, gamePool, nullptr); gamePool = VK_NULL_HANDLE; }
+            FG_VK(newPool(fam, gamePool));
+            for (auto& c : copyCmd) FG_VK(newCmd(gamePool, c));
+            gameFam = fam;
+        }
+        const int s = frame % Interpolator::SLOTS;
+        const auto now = Clock::now();
+        const double gap = ms(now - last);
+        const Settings cfg = settings();
+        const bool steady = frame && gap < 100; // tras un parón no se interpola
+        if (steady) mean.add(gap); else mean = {};
+        static const double hz = number("FREEGENERATION_HZ"), userCap = number("FREEGENERATION_CAP"); // los pone el lanzador
+        const double goal = cfg.target ? cfg.target : hz;
+        if (steady) chosen = cfg.adaptive && goal > 0 ? adaptiveMultiplier(goal * mean.value / 1000, chosen) : cfg.mult;
+        const int M = steady && !cfg.off ? chosen : 1;
+        last = now;
+        if (M == 1) dt = 0;
+        else dt = dt > 0 && std::fabs(gap - dt) < dt * 0.5 ? dt + (gap - dt) * 0.2 : gap;
+        // El real sale lo antes que admite la pantalla, y los generados se calculan para el instante en que se verán: menos retraso y el movimiento sigue recto.
+        const double step = hz > 0 ? std::min(dt / M, 1000 / hz) : dt / M;
+
+        VkCommandBuffer c = copyCmd[s];
+        FG_VK(begin(c));
+        transition(f, c, virt[index].i, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        copy(c, virt[index].i, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, ip->real(s), VK_IMAGE_LAYOUT_GENERAL);
+        transition(f, c, virt[index].i, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
+        FG_VK(f.EndCommandBuffer(c));
+        si.commandBufferCount = 1; si.pCommandBuffers = &c; si.signalSemaphoreCount = 1; si.pSignalSemaphores = &slot[s].copied;
+        FG_VK(f.ResetFences(d->h, 1, &virt[index].copied));
+        FG_VK(f.QueueSubmit(q, 1, &si, virt[index].copied));
+        idle.push_back(index);
+
+        FG_VK(begin(slot[s].c));
+        ip->record(slot[s].c, s, M, cfg.perf, 2 * cfg.ui, M > 1 ? step / dt : 0);
+        FG_VK(submit(slot[s].c, slot[s].copied, VK_NULL_HANDLE, slot[s].done));
+        frame++;
+        { std::lock_guard l(m); pending = { s, M, step }; has = true; }
+        cv.notify_all();
+
+        // Tope del juego. Al ras de los Hz se llenaría la cola de la pantalla y subiría el retraso. MangoHud no sirve: va por debajo y contaría los generados.
+        const double cap = userCap > 0 ? userCap : std::min(goal, hz * 0.98) / cfg.mult;
+        if (cap > 0 && cfg.mult > 1 && !cfg.off) {
+            next = std::max(next + span(1000 / cap), Clock::now());
+            std::this_thread::sleep_until(next);
+        }
+        return state;
+    }
+
+    // ---- hilo de presentación
+    void run() {
+        const bool log = settings().log;
+        Clock::time_point t0 = Clock::now(), prev = t0; int real = 0, shown = 0; double sum2 = 0, worst = 0;
+        for (;;) {
+            Pending p;
+            {
+                std::unique_lock l(m);
+                cv.wait(l, [&] { return has || stop; });
+                if (stop) return;
+                p = pending;
+            }
+            VkResult r = wait(slot[p.s].done);
+            // A partir de aquí la GPU ha terminado todo lo del cuadro anterior: el juego puede reutilizar su hueco.
+            { std::lock_guard l(m); has = false; }
+            cv.notify_all();
+            const auto base = Clock::now();
+            for (int k = 1; r >= 0 && k <= p.M; k++) { // generados en base, base + step… y el real al final; 0,3 ms antes, que es lo que tarda en salir tras la espera (medido)
+                std::this_thread::sleep_until(base + span(p.step * (k - 1) - (k > 1 ? 0.3 : 0)));
+                r = show(k < p.M ? ip->generated(p.s, k) : ip->real(p.s));
+                auto t = Clock::now(); double g = ms(t - prev); prev = t; shown++; sum2 += g * g; worst = std::max(worst, g);
+            }
+            if (r != VK_SUCCESS && r != VK_NOT_READY) { std::lock_guard l(m); state = r; }
+            if (r < 0) { cv.notify_all(); return; }
+            real++;
+            if (double e = ms(prev - t0); e >= 1000) {
+                double mean = e / shown;
+                if (FILE* o = fopen(cache("fps").c_str(), "w")) { fprintf(o, settings().off ? "apagado\n" : "%.0f FPS\n", shown * 1000 / e); fclose(o); } // lo enseña MangoHud (ver el lanzador)
+                if (log) LOG("%.1f -> %.1f fps, intervalo %.2f +- %.2f ms, peor %.2f", real * 1000 / e, shown * 1000 / e, mean, std::sqrt(std::max(0.0, sum2 / shown - mean * mean)), worst);
+                t0 = prev; real = shown = 0; sum2 = worst = 0;
+            }
+        }
+    }
+
+    VkResult show(VkImage img) {
+        Blit& b = ring[turn++ % RING];
+        FG_VK(wait(b.done));
+        uint32_t i; VkResult a;
+        do { // espera finita: con la ventana oculta puede no haber imagen y aun así hay que poder cerrar
+            { std::lock_guard l(m); if (stop) return VK_NOT_READY; }
+            a = d->AcquireNextImageKHR(d->h, real, 50'000'000, b.acquired, VK_NULL_HANDLE, &i);
+        } while (a == VK_TIMEOUT || a == VK_NOT_READY);
+        if (a < 0) return a;
+        FG_VK(begin(b.c));
+        transition(f, b.c, out[i], VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        copy(b.c, img, VK_IMAGE_LAYOUT_GENERAL, out[i], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        transition(f, b.c, out[i], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
+        FG_VK(submit(b.c, b.acquired, ready[i], b.done));
+        VkPresentInfoKHR pi{ VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, nullptr, 1, &ready[i], 1, &real, &i, nullptr };
+        std::lock_guard l(d->workM);
+        VkResult r = d->QueuePresentKHR(d->work, &pi);
+        return r == VK_SUCCESS ? a : r;
+    }
+
+    // El juego la sustituye por otra: deja de usar la pantalla.
+    void retire() {
+        { std::lock_guard l(m); stop = true; if (state >= 0) state = VK_ERROR_OUT_OF_DATE_KHR; }
+        cv.notify_all();
+        if (th.joinable()) { th.join(); unlink(cache("fps").c_str()); }
+    }
+
+    ~Swap() {
+        retire();
+        for (auto& v : virt) if (v.copied) wait(v.copied);
+        { std::lock_guard l(d->workM); f.QueueWaitIdle(d->work); }
+        { std::lock_guard l(d->sigM()); f.QueueWaitIdle(d->sig); }
+        for (auto s : ready) f.DestroySemaphore(d->h, s, nullptr);
+        for (auto& s : slot) { f.DestroySemaphore(d->h, s.copied, nullptr); f.DestroyFence(d->h, s.done, nullptr); }
+        for (auto& b : ring) { f.DestroySemaphore(d->h, b.acquired, nullptr); f.DestroyFence(d->h, b.done, nullptr); }
+        for (auto& v : virt) { f.DestroyFence(d->h, v.copied, nullptr); f.DestroyImage(d->h, v.i, nullptr); f.FreeMemory(d->h, v.mem, nullptr); }
+        f.DestroyCommandPool(d->h, calcPool, nullptr);
+        f.DestroyCommandPool(d->h, showPool, nullptr);
+        f.DestroyCommandPool(d->h, gamePool, nullptr);
+    }
+};
+
+static Swap* find(Device* d, VkSwapchainKHR h) { std::shared_lock l(d->m); auto i = d->swaps.find(h); return i == d->swaps.end() ? nullptr : i->second.get(); }
+
+// ---------------------------------------------------------------- instancia
+
+template <class T> static T* chainInfo(const void* p, VkStructureType type) {
+    auto c = (T*)p;
+    while (c && !(c->sType == type && c->function == VK_LAYER_LINK_INFO)) c = (T*)c->pNext;
+    return c;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL CreateInstance(const VkInstanceCreateInfo* ci, const VkAllocationCallbacks* al, VkInstance* out) {
+    auto link = chainInfo<VkLayerInstanceCreateInfo>(ci->pNext, VK_STRUCTURE_TYPE_LOADER_INSTANCE_CREATE_INFO);
+    if (!link) return VK_ERROR_INITIALIZATION_FAILED;
+    auto gipa = link->u.pLayerInfo->pfnNextGetInstanceProcAddr;
+    link->u.pLayerInfo = link->u.pLayerInfo->pNext;
+    FG_VK(((PFN_vkCreateInstance)gipa(nullptr, "vkCreateInstance"))(ci, al, out));
+    auto i = std::make_unique<Instance>();
+    i->h = *out; i->gipa = gipa;
+#define X(n) i->n = (PFN_vk##n)gipa(*out, "vk" #n);
+    INSTANCE_FNS(X)
+#undef X
+    std::unique_lock l(g_m);
+    g_inst[key(*out)] = std::move(i);
+    return VK_SUCCESS;
+}
+
+static VKAPI_ATTR void VKAPI_CALL DestroyInstance(VkInstance h, const VkAllocationCallbacks* al) {
+    if (!h) return;
+    std::unique_ptr<Instance> i;
+    { std::unique_lock l(g_m); auto it = g_inst.find(key(h)); i = std::move(it->second); g_inst.erase(it); }
+    i->DestroyInstance(h, al);
+}
+
+// Colas que nos guardamos: hasta 2 de cómputo. Se le ocultan al juego para que no las pida todas (vkd3d lo hace).
+static uint32_t reserved(Instance* in, VkPhysicalDevice pd, uint32_t& fam) {
+    uint32_t n = 0; in->GetPhysicalDeviceQueueFamilyProperties(pd, &n, nullptr);
+    std::vector<VkQueueFamilyProperties> q(n); in->GetPhysicalDeviceQueueFamilyProperties(pd, &n, q.data());
+    for (VkQueueFlags avoid : { (VkQueueFlags)VK_QUEUE_GRAPHICS_BIT, (VkQueueFlags)0 })
+        for (fam = 0; fam < n; fam++)
+            if ((q[fam].queueFlags & VK_QUEUE_COMPUTE_BIT) && !(q[fam].queueFlags & avoid) && q[fam].queueCount > 1) return std::min(2u, q[fam].queueCount - 1);
+    fam = ~0u;
+    return 0;
+}
+
+static VKAPI_ATTR void VKAPI_CALL GetPhysicalDeviceQueueFamilyProperties(VkPhysicalDevice pd, uint32_t* n, VkQueueFamilyProperties* p) {
+    Instance* in = inst(pd); uint32_t fam, r = reserved(in, pd, fam);
+    in->GetPhysicalDeviceQueueFamilyProperties(pd, n, p);
+    if (p && fam < *n) p[fam].queueCount -= r;
+}
+static void families2(PFN_vkGetPhysicalDeviceQueueFamilyProperties2 next, Instance* in, VkPhysicalDevice pd, uint32_t* n, VkQueueFamilyProperties2* p) {
+    uint32_t fam, r = reserved(in, pd, fam);
+    next(pd, n, p);
+    if (p && fam < *n) p[fam].queueFamilyProperties.queueCount -= r;
+}
+static VKAPI_ATTR void VKAPI_CALL GetPhysicalDeviceQueueFamilyProperties2(VkPhysicalDevice pd, uint32_t* n, VkQueueFamilyProperties2* p) {
+    Instance* in = inst(pd); families2(in->GetPhysicalDeviceQueueFamilyProperties2, in, pd, n, p);
+}
+static VKAPI_ATTR void VKAPI_CALL GetPhysicalDeviceQueueFamilyProperties2KHR(VkPhysicalDevice pd, uint32_t* n, VkQueueFamilyProperties2* p) {
+    Instance* in = inst(pd); families2(in->GetPhysicalDeviceQueueFamilyProperties2KHR, in, pd, n, p);
+}
+
+// Extensiones que cuentan o esperan presentaciones: con cuadros intercalados darían datos falsos.
+static bool hidden(const char* name) {
+    static const char* const list[] = {
+        "VK_KHR_present_id", "VK_KHR_present_id2", "VK_KHR_present_wait", "VK_KHR_present_wait2", "VK_EXT_swapchain_maintenance1", "VK_KHR_swapchain_maintenance1",
+        "VK_NV_low_latency2", "VK_GOOGLE_display_timing", "VK_EXT_present_timing", "VK_EXT_full_screen_exclusive", "VK_KHR_shared_presentable_image", "VK_KHR_swapchain_mutable_format" };
+    for (auto n : list) if (!strcmp(n, name)) return true;
+    return false;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL EnumerateDeviceExtensionProperties(VkPhysicalDevice pd, const char* layer, uint32_t* n, VkExtensionProperties* p) {
+    if (layer && !strcmp(layer, LAYER_NAME)) { *n = 0; return VK_SUCCESS; }
+    Instance* in = inst(pd);
+    if (layer) return in->EnumerateDeviceExtensionProperties(pd, layer, n, p);
+    uint32_t c = 0; FG_VK(in->EnumerateDeviceExtensionProperties(pd, nullptr, &c, nullptr));
+    std::vector<VkExtensionProperties> all(c); FG_VK(in->EnumerateDeviceExtensionProperties(pd, nullptr, &c, all.data()));
+    all.resize(c);
+    all.erase(std::remove_if(all.begin(), all.end(), [](auto& e) { return hidden(e.extensionName); }), all.end());
+    if (!p) { *n = all.size(); return VK_SUCCESS; }
+    const bool cut = *n < all.size();
+    *n = std::min<uint32_t>(*n, all.size());
+    std::copy_n(all.begin(), *n, p);
+    return cut ? VK_INCOMPLETE : VK_SUCCESS;
+}
+
+// ---------------------------------------------------------------- dispositivo
+
+static VKAPI_ATTR VkResult VKAPI_CALL CreateDevice(VkPhysicalDevice pd, const VkDeviceCreateInfo* ci, const VkAllocationCallbacks* al, VkDevice* out) {
+    Instance* in = inst(pd);
+    auto link = chainInfo<VkLayerDeviceCreateInfo>(ci->pNext, VK_STRUCTURE_TYPE_LOADER_DEVICE_CREATE_INFO);
+    if (!in || !link) return VK_ERROR_INITIALIZATION_FAILED;
+    PFN_vkSetDeviceLoaderData setLoader = nullptr;
+    for (auto c = (VkLayerDeviceCreateInfo*)ci->pNext; c; c = (VkLayerDeviceCreateInfo*)c->pNext)
+        if (c->sType == VK_STRUCTURE_TYPE_LOADER_DEVICE_CREATE_INFO && c->function == VK_LOADER_DATA_CALLBACK) setLoader = c->u.pfnSetDeviceLoaderData;
+    auto gipa = link->u.pLayerInfo->pfnNextGetInstanceProcAddr; auto gdpa = link->u.pLayerInfo->pfnNextGetDeviceProcAddr;
+    link->u.pLayerInfo = link->u.pLayerInfo->pNext;
+    auto create = (PFN_vkCreateDevice)gipa(in->h, "vkCreateDevice");
+
+    uint32_t fam, r = reserved(in, pd, fam), first = 0;
+    bool swapchain = false, blocked = !r || !setLoader;
+    for (uint32_t i = 0; i < ci->enabledExtensionCount; i++) {
+        swapchain |= !strcmp(ci->ppEnabledExtensionNames[i], VK_KHR_SWAPCHAIN_EXTENSION_NAME);
+        blocked |= hidden(ci->ppEnabledExtensionNames[i]);
+    }
+    VkPhysicalDeviceFeatures have; in->GetPhysicalDeviceFeatures(pd, &have);
+    blocked |= !have.shaderStorageImageWriteWithoutFormat;
+
+    // Lo mismo que pide el juego, más nuestras colas y la escritura de imágenes sin formato declarado
+    std::vector<VkDeviceQueueCreateInfo> qi(ci->pQueueCreateInfos, ci->pQueueCreateInfos + ci->queueCreateInfoCount);
+    std::vector<uint32_t> fams; std::vector<float> prio;
+    VkDeviceQueueCreateInfo* mine = nullptr;
+    for (auto& q : qi) {
+        if (std::find(fams.begin(), fams.end(), q.queueFamilyIndex) == fams.end()) fams.push_back(q.queueFamilyIndex);
+        if (q.queueFamilyIndex == fam) { mine = &q; blocked |= q.flags != 0; }
+    }
+    if (!swapchain || blocked) {
+        if (swapchain) LOG("sin interpolar: la GPU o el juego no dejan colas o extensiones libres");
+        fam = ~0u;
+    }
+    VkDeviceCreateInfo mod = *ci; VkPhysicalDeviceFeatures feat{}; VkBool32* restore = nullptr; VkBool32 old = 0;
+    if (fam != ~0u) {
+        if (mine) { first = mine->queueCount; prio.assign(mine->pQueuePriorities, mine->pQueuePriorities + first); }
+        prio.resize(first + r, 1.0f);
+        if (!mine) { qi.push_back({ VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, nullptr, 0, fam, 0, nullptr }); mine = &qi.back(); fams.push_back(fam); }
+        mine->queueCount = first + r; mine->pQueuePriorities = prio.data();
+        mod.queueCreateInfoCount = qi.size(); mod.pQueueCreateInfos = qi.data();
+        for (auto s = (VkBaseOutStructure*)ci->pNext; s; s = s->pNext)
+            if (s->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2) restore = &((VkPhysicalDeviceFeatures2*)s)->features.shaderStorageImageWriteWithoutFormat;
+        if (restore) { old = *restore; *restore = VK_TRUE; }
+        else { if (ci->pEnabledFeatures) feat = *ci->pEnabledFeatures; feat.shaderStorageImageWriteWithoutFormat = VK_TRUE; mod.pEnabledFeatures = &feat; }
+    }
+    VkResult res = create(pd, &mod, al, out);
+    if (restore) *restore = old;
+    FG_VK(res);
+
+    auto d = std::make_unique<Device>();
+    d->h = *out; d->pd = pd; d->in = in; d->gdpa = gdpa; d->setLoader = setLoader; d->fam = fam; d->families = fams;
+    d->f.load(*out, gdpa);
+#define X(n) d->n = (PFN_vk##n)gdpa(*out, "vk" #n);
+    SWAP_FNS(X)
+#undef X
+    in->GetPhysicalDeviceMemoryProperties(pd, &d->mp);
+    if (fam != ~0u) {
+        d->f.GetDeviceQueue(*out, fam, first, &d->work); setLoader(*out, d->work);
+        d->sig = d->work;
+        if (r > 1) { d->f.GetDeviceQueue(*out, fam, first + 1, &d->sig); setLoader(*out, d->sig); }
+    }
+    std::unique_lock l(g_m);
+    g_dev[key(*out)] = std::move(d);
+    return VK_SUCCESS;
+}
+
+static VKAPI_ATTR void VKAPI_CALL DestroyDevice(VkDevice h, const VkAllocationCallbacks* al) {
+    if (!h) return;
+    std::unique_ptr<Device> d;
+    { std::unique_lock l(g_m); auto it = g_dev.find(key(h)); d = std::move(it->second); g_dev.erase(it); }
+    d->swaps.clear();
+    d->f.DestroyDevice(h, al);
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL DeviceWaitIdle(VkDevice h) {
+    Device* d = device(h);
+    std::unique_lock a(d->workM), b(d->sigM_); // nadie más puede usar las colas mientras tanto
+    return d->f.DeviceWaitIdle(h);
+}
+
+static VKAPI_ATTR void VKAPI_CALL GetDeviceQueue(VkDevice h, uint32_t fam, uint32_t i, VkQueue* q) {
+    Device* d = device(h); d->f.GetDeviceQueue(h, fam, i, q);
+    std::unique_lock l(d->m); if (*q) d->queues[*q] = fam;
+}
+static VKAPI_ATTR void VKAPI_CALL GetDeviceQueue2(VkDevice h, const VkDeviceQueueInfo2* qi, VkQueue* q) {
+    Device* d = device(h); d->GetDeviceQueue2(h, qi, q);
+    std::unique_lock l(d->m); if (*q) d->queues[*q] = qi->queueFamilyIndex;
+}
+
+// ---------------------------------------------------------------- swapchain
+
+static VkFormat linearFormat(VkFormat f) {
+    switch (f) {
+        case VK_FORMAT_B8G8R8A8_SRGB: return VK_FORMAT_B8G8R8A8_UNORM;
+        case VK_FORMAT_R8G8B8A8_SRGB: return VK_FORMAT_R8G8B8A8_UNORM;
+        case VK_FORMAT_A8B8G8R8_SRGB_PACK32: return VK_FORMAT_A8B8G8R8_UNORM_PACK32;
+        default: return f;
+    }
+}
+
+// Motivo por el que no se puede interpolar, o nulo.
+static const char* unsupported(Device* d, const VkSwapchainCreateInfoKHR& ci, const VkSurfaceCapabilitiesKHR& caps, VkFormat fmt) {
+    VkFormatProperties fp; d->in->GetPhysicalDeviceFormatProperties(d->pd, fmt, &fp);
+    const VkFormatFeatureFlags need = VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT | VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT;
+    VkBool32 ok = VK_FALSE; d->in->GetPhysicalDeviceSurfaceSupportKHR(d->pd, d->fam, ci.surface, &ok);
+    if (ci.imageExtent.width < 64 || ci.imageExtent.height < 64) return "ventana demasiado pequeña";
+    if (ci.imageArrayLayers != 1 || ci.flags) return "swapchain especial";
+    if (ci.imageColorSpace != VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) return "HDR"; // el algoritmo solo está probado en SDR
+    if ((fp.optimalTilingFeatures & need) != need) return "formato no compatible";
+    if (!(caps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_DST_BIT)) return "la pantalla no admite copias";
+    if (!ok) return "la cola de cómputo no puede presentar";
+    return nullptr;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL CreateSwapchainKHR(VkDevice h, const VkSwapchainCreateInfoKHR* ci, const VkAllocationCallbacks* al, VkSwapchainKHR* out) {
+    Device* d = device(h);
+    if (ci->oldSwapchain) if (Swap* s = find(d, ci->oldSwapchain)) s->retire();
+    if (d->fam == ~0u) return d->CreateSwapchainKHR(h, ci, al, out);
+    VkSurfaceCapabilitiesKHR caps; FG_VK(d->in->GetPhysicalDeviceSurfaceCapabilitiesKHR(d->pd, ci->surface, &caps));
+    const VkFormat fmt = linearFormat(ci->imageFormat);
+    const char* why = unsupported(d, *ci, caps, fmt);
+    VkSwapchainCreateInfoKHR mod = *ci;
+    if (!why) {
+        mod.imageUsage = VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        mod.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE; mod.queueFamilyIndexCount = 0;
+        mod.presentMode = VK_PRESENT_MODE_FIFO_KHR; // cada cuadro se ve una vez: así el ritmo es parejo
+        mod.minImageCount = std::max(caps.minImageCount, 3u);
+        if (caps.maxImageCount) mod.minImageCount = std::min(mod.minImageCount, caps.maxImageCount);
+        FG_VK(d->CreateSwapchainKHR(h, &mod, al, out));
+        auto s = std::make_unique<Swap>(d, *out, ci->imageExtent);
+        VkResult r = s->init(*ci, fmt);
+        if (r == VK_SUCCESS) {
+            LOG("activo, %ux%u, x%d, flujo %.2f", ci->imageExtent.width, ci->imageExtent.height, settings().mult, s->scale);
+            std::unique_lock l(d->m); d->swaps[*out] = std::move(s);
+            return r;
+        }
+        s.reset();
+        d->DestroySwapchainKHR(h, *out, al);
+        mod = *ci; mod.oldSwapchain = VK_NULL_HANDLE; // la anterior ya quedó retirada
+        why = "falta memoria o el controlador rechazó algo";
+    }
+    LOG("sin interpolar: %s", why);
+    return d->CreateSwapchainKHR(h, &mod, al, out);
+}
+
+static VKAPI_ATTR void VKAPI_CALL DestroySwapchainKHR(VkDevice h, VkSwapchainKHR sc, const VkAllocationCallbacks* al) {
+    Device* d = device(h); std::unique_ptr<Swap> s;
+    { std::unique_lock l(d->m); auto it = d->swaps.find(sc); if (it != d->swaps.end()) { s = std::move(it->second); d->swaps.erase(it); } }
+    s.reset();
+    d->DestroySwapchainKHR(h, sc, al);
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL GetSwapchainImagesKHR(VkDevice h, VkSwapchainKHR sc, uint32_t* n, VkImage* p) {
+    Device* d = device(h); Swap* s = find(d, sc);
+    if (!s) return d->GetSwapchainImagesKHR(h, sc, n, p);
+    const uint32_t all = s->virt.size();
+    if (!p) { *n = all; return VK_SUCCESS; }
+    *n = std::min(*n, all);
+    for (uint32_t i = 0; i < *n; i++) p[i] = s->virt[i].i;
+    return *n < all ? VK_INCOMPLETE : VK_SUCCESS;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL AcquireNextImageKHR(VkDevice h, VkSwapchainKHR sc, uint64_t t, VkSemaphore sem, VkFence fence, uint32_t* i) {
+    Device* d = device(h); Swap* s = find(d, sc);
+    return s ? s->acquire(t, sem, fence, i) : d->AcquireNextImageKHR(h, sc, t, sem, fence, i);
+}
+static VKAPI_ATTR VkResult VKAPI_CALL AcquireNextImage2KHR(VkDevice h, const VkAcquireNextImageInfoKHR* a, uint32_t* i) {
+    Device* d = device(h); Swap* s = find(d, a->swapchain);
+    return s ? s->acquire(a->timeout, a->semaphore, a->fence, i) : d->AcquireNextImage2KHR(h, a, i);
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL QueuePresentKHR(VkQueue q, const VkPresentInfoKHR* pi) {
+    Device* d = device(q); bool any = false;
+    for (uint32_t i = 0; i < pi->swapchainCount; i++) any |= find(d, pi->pSwapchains[i]) != nullptr;
+    if (!any) return d->QueuePresentKHR(q, pi);
+    uint32_t fam; { std::shared_lock l(d->m); auto it = d->queues.find(q); fam = it == d->queues.end() ? d->families[0] : it->second; }
+    VkResult worst = VK_SUCCESS; uint32_t waits = pi->waitSemaphoreCount; // los consume el primero
+    for (uint32_t i = 0; i < pi->swapchainCount; i++) {
+        VkResult r;
+        if (Swap* s = find(d, pi->pSwapchains[i])) r = s->present(q, fam, waits, pi->pWaitSemaphores, pi->pImageIndices[i]);
+        else {
+            VkPresentInfoKHR one{ VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, nullptr, waits, pi->pWaitSemaphores, 1, &pi->pSwapchains[i], &pi->pImageIndices[i], nullptr };
+            r = d->QueuePresentKHR(q, &one);
+        }
+        waits = 0;
+        if (pi->pResults) pi->pResults[i] = r;
+        if (r < 0 || (r > 0 && worst == VK_SUCCESS)) worst = r;
+    }
+    return worst;
+}
+
+// ---------------------------------------------------------------- tablas
+
+static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL GetInstanceProcAddr(VkInstance h, const char* name);
+static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL GetDeviceProcAddr(VkDevice h, const char* name);
+struct Hook { const char* name; PFN_vkVoidFunction fn; };
+#define X(n) { "vk" #n, (PFN_vkVoidFunction)n },
+static const Hook deviceHooks[] = { X(GetDeviceProcAddr) X(DestroyDevice) X(DeviceWaitIdle) X(GetDeviceQueue) X(GetDeviceQueue2) X(CreateSwapchainKHR) X(DestroySwapchainKHR)
+    X(GetSwapchainImagesKHR) X(AcquireNextImageKHR) X(AcquireNextImage2KHR) X(QueuePresentKHR) };
+static const Hook instanceHooks[] = { X(GetInstanceProcAddr) X(CreateInstance) X(DestroyInstance) X(CreateDevice) X(EnumerateDeviceExtensionProperties)
+    X(GetPhysicalDeviceQueueFamilyProperties) X(GetPhysicalDeviceQueueFamilyProperties2) X(GetPhysicalDeviceQueueFamilyProperties2KHR) };
+#undef X
+
+static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL GetDeviceProcAddr(VkDevice h, const char* name) {
+    Device* d = device(h);
+    PFN_vkVoidFunction next = d->gdpa(h, name);
+    if (next) for (auto& k : deviceHooks) if (!strcmp(k.name, name)) return k.fn; // solo si el juego activó esa función
+    return next;
+}
+
+static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL GetInstanceProcAddr(VkInstance h, const char* name) {
+    Instance* i = h ? inst(h) : nullptr;
+    PFN_vkVoidFunction next = i ? i->gipa(h, name) : nullptr;
+    if (next || !i) {
+        for (auto& k : instanceHooks) if (!strcmp(k.name, name)) return k.fn;
+        for (auto& k : deviceHooks) if (!strcmp(k.name, name)) return k.fn;
+    }
+    return next;
+}
+
+EXPORT VkResult vkNegotiateLoaderLayerInterfaceVersion(VkNegotiateLayerInterface* v) {
+    if (v->loaderLayerInterfaceVersion < 2) return VK_ERROR_INITIALIZATION_FAILED;
+    v->loaderLayerInterfaceVersion = 2;
+    v->pfnGetInstanceProcAddr = GetInstanceProcAddr; v->pfnGetDeviceProcAddr = GetDeviceProcAddr; v->pfnGetPhysicalDeviceProcAddr = nullptr;
+    return VK_SUCCESS;
+}

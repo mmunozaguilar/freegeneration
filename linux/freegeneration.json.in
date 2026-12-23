@@ -1,0 +1,14 @@
+{
+  "file_format_version": "1.2.0",
+  "layer": {
+    "name": "VK_LAYER_FREEGENERATION_fg",
+    "type": "GLOBAL",
+    "library_path": "@LIB@",
+    "api_version": "1.4.0",
+    "implementation_version": "1",
+    "description": "freegeneration",
+    "functions": { "vkNegotiateLoaderLayerInterfaceVersion": "vkNegotiateLoaderLayerInterfaceVersion" },
+    "enable_environment": { "FREEGENERATION": "1" },
+    "disable_environment": { "DISABLE_FREEGENERATION": "1" }
+  }
+}

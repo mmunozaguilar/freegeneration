@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=freegeneration
+Comment=Enciende o apaga la interpolación en la ventana activa
+Exec=@LIB@/fuera
+Icon=video-display
+NoDisplay=true
+StartupNotify=false
+X-KDE-Shortcuts=Ctrl+Alt+S
+X-KDE-Wayland-Interfaces=org_kde_plasma_window_management,zkde_screencast_unstable_v1

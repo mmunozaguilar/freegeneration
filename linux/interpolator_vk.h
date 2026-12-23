@@ -1,0 +1,257 @@
+// Núcleo en Vulkan: las mismas pasadas de ../interpolator.h con el mismo fg.hlsl.
+#pragma once
+#include <vulkan/vulkan.h>
+#include <algorithm>
+#include <cstdint>
+#include <initializer_list>
+#include <vector>
+#include "Luma.h"
+#include "Down.h"
+#include "Search.h"
+#include "Median.h"
+#include "Cut.h"
+#include "Hud.h"
+#include "Render.h"
+
+#define FG_VK(x) do { VkResult r_ = (x); if (r_ != VK_SUCCESS) return r_; } while (0)
+
+#define FG_DEVICE_FNS(X) \
+    X(DestroyDevice) X(GetDeviceQueue) X(QueueSubmit) X(QueueWaitIdle) X(DeviceWaitIdle) \
+    X(CreateImage) X(DestroyImage) X(GetImageMemoryRequirements) X(AllocateMemory) X(FreeMemory) X(BindImageMemory) \
+    X(CreateImageView) X(DestroyImageView) X(CreateSampler) X(DestroySampler) \
+    X(CreateShaderModule) X(DestroyShaderModule) X(CreateComputePipelines) X(DestroyPipeline) \
+    X(CreatePipelineLayout) X(DestroyPipelineLayout) X(CreateDescriptorSetLayout) X(DestroyDescriptorSetLayout) \
+    X(CreateDescriptorPool) X(DestroyDescriptorPool) X(AllocateDescriptorSets) X(UpdateDescriptorSets) \
+    X(CreateCommandPool) X(DestroyCommandPool) X(AllocateCommandBuffers) X(BeginCommandBuffer) X(EndCommandBuffer) \
+    X(CmdPipelineBarrier) X(CmdCopyImage) X(CmdBindPipeline) X(CmdBindDescriptorSets) X(CmdPushConstants) X(CmdDispatch) \
+    X(CreateFence) X(DestroyFence) X(WaitForFences) X(ResetFences) X(CreateSemaphore) X(DestroySemaphore)
+
+struct DevFns {
+#define X(n) PFN_vk##n n = nullptr;
+    FG_DEVICE_FNS(X)
+#undef X
+    void load(VkDevice d, PFN_vkGetDeviceProcAddr get) {
+#define X(n) n = (PFN_vk##n)get(d, "vk" #n);
+        FG_DEVICE_FNS(X)
+#undef X
+    }
+};
+
+inline uint32_t memoryType(const VkPhysicalDeviceMemoryProperties& mp, uint32_t bits, VkMemoryPropertyFlags want) {
+    for (uint32_t i = 0; i < mp.memoryTypeCount; i++)
+        if ((bits >> i & 1) && (mp.memoryTypes[i].propertyFlags & want) == want) return i;
+    for (uint32_t i = 0; i < mp.memoryTypeCount; i++) if (bits >> i & 1) return i;
+    return 0;
+}
+
+inline void barrier(const DevFns& f, VkCommandBuffer c) {
+    VkMemoryBarrier b{ VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT };
+    f.CmdPipelineBarrier(c, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &b, 0, nullptr, 0, nullptr);
+}
+
+inline void transition(const DevFns& f, VkCommandBuffer c, VkImage img, VkImageLayout from, VkImageLayout to) {
+    VkImageMemoryBarrier b{ VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr, VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
+                            from, to, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, img, { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 } };
+    f.CmdPipelineBarrier(c, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
+}
+
+class Interpolator {
+public:
+    static constexpr int SLOTS = 3, MAXM = 4; // cuadros reales vivos a la vez; multiplicador máximo
+
+private:
+    struct Tex { VkImage i = VK_NULL_HANDLE; VkImageView v = VK_NULL_HANDLE; uint32_t w = 0, h = 0; VkFormat f{}; };
+    struct Level { Tex luma[SLOTS], flow[2], tmp[2]; }; // luma[cuadro], flow[sentido]
+    struct Consts { float w, h, lw = 0, lh = 0, t = 0, scale = 1; uint32_t coarsest = 0; float opt = 0; };
+    enum { LUMA, DOWN, SEARCH, MEDIAN, CUT, HUD, RENDER, SHADERS };
+    struct Pass { int shader; VkDescriptorSet set; Consts c; bool wait; }; // wait: lee lo que escribió la pasada anterior
+
+    const DevFns* f = nullptr;
+    VkDevice dev = VK_NULL_HANDLE;
+    VkDescriptorSetLayout dsl = VK_NULL_HANDLE;
+    VkPipelineLayout pl = VK_NULL_HANDLE;
+    VkPipeline pipe[SHADERS] = {};
+    VkSampler smp = VK_NULL_HANDLE;
+    VkDescriptorPool pool = VK_NULL_HANDLE;
+    VkDeviceMemory mem = VK_NULL_HANDLE;
+    Tex color[SLOTS], out[SLOTS][MAXM - 1], hud;
+    std::vector<Level> lv;
+    std::vector<Tex*> all;
+    std::vector<Pass> flow[SLOTS];
+    Pass gen[SLOTS][MAXM - 1];
+
+    VkResult make(Tex& x, uint32_t w, uint32_t h, VkFormat fmt, VkImageUsageFlags use, const std::vector<uint32_t>& shared = {}) {
+        x.w = w; x.h = h; x.f = fmt;
+        VkImageCreateInfo ci{ VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO };
+        ci.imageType = VK_IMAGE_TYPE_2D; ci.format = fmt; ci.extent = { w, h, 1 }; ci.mipLevels = ci.arrayLayers = 1;
+        ci.samples = VK_SAMPLE_COUNT_1_BIT; ci.usage = use;
+        if (shared.size() > 1) { ci.sharingMode = VK_SHARING_MODE_CONCURRENT; ci.queueFamilyIndexCount = shared.size(); ci.pQueueFamilyIndices = shared.data(); }
+        FG_VK(f->CreateImage(dev, &ci, nullptr, &x.i));
+        all.push_back(&x);
+        return VK_SUCCESS;
+    }
+
+    VkResult pass(Pass& p, int shader, Consts c, bool wait, Tex& o, std::initializer_list<Tex*> in) {
+        VkDescriptorSetAllocateInfo ai{ VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, pool, 1, &dsl };
+        p = { shader, VK_NULL_HANDLE, c, wait };
+        FG_VK(f->AllocateDescriptorSets(dev, &ai, &p.set));
+        VkDescriptorImageInfo ii[6]; VkWriteDescriptorSet w[6];
+        for (uint32_t i = 0; i < 6; i++) {
+            Tex* t = i == 5 ? &o : i < in.size() && in.begin()[i] ? in.begin()[i] : *in.begin(); // hueco: algo válido que el shader no lee
+            ii[i] = { VK_NULL_HANDLE, t->v, VK_IMAGE_LAYOUT_GENERAL };
+            w[i] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, p.set, i == 5 ? 7 : i + 1, 0, 1,
+                     i == 5 ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE : VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, &ii[i], nullptr, nullptr };
+        }
+        f->UpdateDescriptorSets(dev, 6, w, 0, nullptr);
+        return VK_SUCCESS;
+    }
+
+    // Los dos sentidos no dependen uno del otro: van en paralelo.
+    VkResult search(int cur, Level& l, Level* from, float scale) {
+        int prev = (cur + SLOTS - 1) % SLOTS;
+        Consts c{ (float)l.tmp[0].w, (float)l.tmp[0].h, (float)l.luma[0].w, (float)l.luma[0].h, 0, scale, !from, 0 };
+        for (int d = 0; d < 2; d++) {
+            Tex &a = l.luma[d ? cur : prev], &b = l.luma[d ? prev : cur];
+            flow[cur].emplace_back();
+            FG_VK(pass(flow[cur].back(), SEARCH, c, !d, l.tmp[d], { &a, &b, from ? &from->flow[d] : nullptr }));
+        }
+        for (int d = 0; d < 2; d++) {
+            flow[cur].emplace_back();
+            FG_VK(pass(flow[cur].back(), MEDIAN, c, !d, l.flow[d], { &l.tmp[d], &l.tmp[d], &l.tmp[d] }));
+        }
+        return VK_SUCCESS;
+    }
+
+    void run(VkCommandBuffer c, const Pass& p) {
+        if (p.wait) barrier(*f, c);
+        f->CmdBindPipeline(c, VK_PIPELINE_BIND_POINT_COMPUTE, pipe[p.shader]);
+        f->CmdBindDescriptorSets(c, VK_PIPELINE_BIND_POINT_COMPUTE, pl, 0, 1, &p.set, 0, nullptr);
+        f->CmdPushConstants(c, pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof p.c, &p.c);
+        f->CmdDispatch(c, ((uint32_t)p.c.w + 7) / 8, ((uint32_t)p.c.h + 7) / 8, 1);
+    }
+
+public:
+    // fmt: formato UNORM o SFLOAT que se pueda muestrear con filtro y escribir como imagen de almacenamiento.
+    // writers: familias de colas que copian los cuadros reales, si no es solo la que calcula.
+    VkResult init(const DevFns& fns, VkDevice device, const VkPhysicalDeviceMemoryProperties& mp, VkFormat fmt, uint32_t w, uint32_t h, float flowScale,
+                  const std::vector<uint32_t>& writers = {}) {
+        f = &fns; dev = device;
+        VkSamplerCreateInfo si{ VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO };
+        si.magFilter = si.minFilter = VK_FILTER_LINEAR;
+        si.addressModeU = si.addressModeV = si.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        FG_VK(f->CreateSampler(dev, &si, nullptr, &smp));
+
+        VkDescriptorSetLayoutBinding b[7];
+        for (uint32_t i = 0; i < 7; i++)
+            b[i] = { i + 1, i < 5 ? VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE : i == 5 ? VK_DESCRIPTOR_TYPE_SAMPLER : VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+                     1, VK_SHADER_STAGE_COMPUTE_BIT, i == 5 ? &smp : nullptr };
+        VkDescriptorSetLayoutCreateInfo li{ VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 7, b };
+        FG_VK(f->CreateDescriptorSetLayout(dev, &li, nullptr, &dsl));
+        VkPushConstantRange pr{ VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(Consts) };
+        VkPipelineLayoutCreateInfo pi{ VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 1, &dsl, 1, &pr };
+        FG_VK(f->CreatePipelineLayout(dev, &pi, nullptr, &pl));
+        const struct { const uint32_t* p; size_t n; const char* e; } code[SHADERS] = {
+            { spvLuma, sizeof spvLuma, "Luma" }, { spvDown, sizeof spvDown, "Down" }, { spvSearch, sizeof spvSearch, "Search" },
+            { spvMedian, sizeof spvMedian, "Median" },
+            { spvCut, sizeof spvCut, "Cut" }, { spvHud, sizeof spvHud, "Hud" }, { spvRender, sizeof spvRender, "Render" } };
+        for (int i = 0; i < SHADERS; i++) {
+            VkShaderModuleCreateInfo mi{ VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0, code[i].n, code[i].p };
+            VkShaderModule m;
+            FG_VK(f->CreateShaderModule(dev, &mi, nullptr, &m));
+            VkComputePipelineCreateInfo ci{ VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO };
+            ci.stage = { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT, m, code[i].e, nullptr };
+            ci.layout = pl;
+            VkResult r = f->CreateComputePipelines(dev, VK_NULL_HANDLE, 1, &ci, nullptr, &pipe[i]);
+            f->DestroyShaderModule(dev, m, nullptr);
+            FG_VK(r);
+        }
+
+        const VkImageUsageFlags rw = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT;
+        const VkImageUsageFlags cp = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        for (int s = 0; s < SLOTS; s++) {
+            FG_VK(make(color[s], w, h, fmt, VK_IMAGE_USAGE_SAMPLED_BIT | cp, writers));
+            for (auto& o : out[s]) FG_VK(make(o, w, h, fmt, VK_IMAGE_USAGE_STORAGE_BIT | cp));
+        }
+        FG_VK(make(hud, w, h, VK_FORMAT_R16_SFLOAT, rw));
+        uint32_t lw = std::max(16u, (uint32_t)(w * flowScale)), lh = std::max(16u, (uint32_t)(h * flowScale));
+        std::vector<VkExtent2D> dim;
+        do { dim.push_back({ lw, lh }); lw = (lw + 1) / 2; lh = (lh + 1) / 2; } while (std::min(lw, lh) >= 16);
+        lv.resize(dim.size()); // antes de make(): `all` guarda punteros
+        for (size_t i = 0; i < lv.size(); i++) {
+            for (auto& x : lv[i].luma) FG_VK(make(x, dim[i].width, dim[i].height, VK_FORMAT_R16_SFLOAT, rw));
+            for (int d = 0; d < 2; d++)
+                for (Tex* x : { &lv[i].flow[d], &lv[i].tmp[d] }) FG_VK(make(*x, (dim[i].width + 3) / 4, (dim[i].height + 3) / 4, VK_FORMAT_R16G16_SFLOAT, rw));
+        }
+
+        // Una sola reserva de memoria para todo
+        uint32_t bits = ~0u; VkDeviceSize total = 0; std::vector<VkDeviceSize> at;
+        for (Tex* x : all) {
+            VkMemoryRequirements r; f->GetImageMemoryRequirements(dev, x->i, &r);
+            total = (total + r.alignment - 1) / r.alignment * r.alignment;
+            at.push_back(total); total += r.size; bits &= r.memoryTypeBits;
+        }
+        if (!bits) return VK_ERROR_FEATURE_NOT_PRESENT;
+        VkMemoryAllocateInfo mi{ VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, total, memoryType(mp, bits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) };
+        FG_VK(f->AllocateMemory(dev, &mi, nullptr, &mem));
+        for (size_t i = 0; i < all.size(); i++) {
+            FG_VK(f->BindImageMemory(dev, all[i]->i, mem, at[i]));
+            VkImageViewCreateInfo vi{ VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, nullptr, 0, all[i]->i, VK_IMAGE_VIEW_TYPE_2D, all[i]->f, {}, { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 } };
+            FG_VK(f->CreateImageView(dev, &vi, nullptr, &all[i]->v));
+        }
+
+        const uint32_t sets = SLOTS * ((uint32_t)lv.size() * 5 + 6 + MAXM - 1);
+        VkDescriptorPoolSize ps[] = { { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, sets * 5 }, { VK_DESCRIPTOR_TYPE_SAMPLER, sets }, { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, sets } };
+        VkDescriptorPoolCreateInfo di{ VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0, sets, 3, ps };
+        FG_VK(f->CreateDescriptorPool(dev, &di, nullptr, &pool));
+        for (int s = 0; s < SLOTS; s++) {
+            for (size_t i = 0; i < lv.size(); i++) {
+                Tex& o = lv[i].luma[s];
+                flow[s].emplace_back();
+                FG_VK(pass(flow[s].back(), i ? DOWN : LUMA, { (float)o.w, (float)o.h }, true, o, { i ? &lv[i - 1].luma[s] : &color[s] }));
+            }
+            for (size_t i = lv.size(); i--;) FG_VK(search(s, lv[i], i + 1 == lv.size() ? nullptr : &lv[i + 1], 2));
+            FG_VK(search(s, lv[0], &lv[0], 1)); // segunda vuelta: los vecinos corrigen los bordes
+            size_t g = 0; while (g + 1 < lv.size() && lv[g + 1].luma[0].h >= 32) g++; // el nivel más parecido a la rejilla de 64x36
+            flow[s].emplace_back();
+            FG_VK(pass(flow[s].back(), CUT, { 1, 1 }, true, lv[0].flow[0], { &lv[g].luma[(s + SLOTS - 1) % SLOTS], &lv[g].luma[s], &lv[g].luma[(s + SLOTS - 2) % SLOTS] }));
+            const Consts full{ (float)w, (float)h, (float)lv[0].luma[0].w, (float)lv[0].luma[0].h };
+            Tex* prev = &color[(s + SLOTS - 1) % SLOTS];
+            flow[s].emplace_back();
+            FG_VK(pass(flow[s].back(), HUD, full, true, hud, { prev, &color[s], &lv[0].flow[0], &lv[0].flow[1] }));
+            for (int k = 0; k < MAXM - 1; k++)
+                FG_VK(pass(gen[s][k], RENDER, full, !k, out[s][k], { prev, &color[s], &lv[0].flow[0], &lv[0].flow[1], &hud }));
+        }
+        return VK_SUCCESS;
+    }
+
+    // Una vez, antes de nada: todo se queda en GENERAL.
+    void prepare(VkCommandBuffer c) { for (Tex* x : all) transition(*f, c, x->i, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL); }
+
+    // El color del hueco s ya está copiado. Calcula el flujo contra el hueco anterior y genera M-1 cuadros.
+    // Con M = 1 solo prepara la luminancia que necesitará el cuadro siguiente.
+    // perf: más barato, algo peor. hud: protección del HUD, 1 = normal. step: qué parte del cuadro real separa dos imágenes en pantalla.
+    void record(VkCommandBuffer c, int s, int M, bool perf, float hud, double step = 0) {
+        if (step <= 0) step = 1.0 / M;
+        const size_t n = lv.size();
+        for (size_t i = 0; i < (M > 1 ? flow[s].size() : n); i++) {
+            if (perf && i >= 5 * n && i < 5 * n + 4) continue; // sin segunda vuelta
+            Pass p = flow[s][i]; p.c.opt = p.shader == HUD ? hud : perf; run(c, p);
+        }
+        for (int k = 1; k < M; k++) { Pass p = gen[s][k - 1]; p.c.t = float(1 - (M - k) * step); p.c.opt = perf; run(c, p); }
+        barrier(*f, c);
+    }
+
+    VkImage real(int s) const { return color[s].i; }
+    VkImage generated(int s, int k) const { return out[s][k - 1].i; } // k = 1 … M-1
+
+    ~Interpolator() {
+        if (!dev) return;
+        for (Tex* x : all) { f->DestroyImageView(dev, x->v, nullptr); f->DestroyImage(dev, x->i, nullptr); }
+        f->FreeMemory(dev, mem, nullptr);
+        f->DestroyDescriptorPool(dev, pool, nullptr);
+        for (auto p : pipe) f->DestroyPipeline(dev, p, nullptr);
+        f->DestroyPipelineLayout(dev, pl, nullptr);
+        f->DestroyDescriptorSetLayout(dev, dsl, nullptr);
+        f->DestroySampler(dev, smp, nullptr);
+    }
+};

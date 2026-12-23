@@ -1,0 +1,46 @@
+cmake_minimum_required(VERSION 3.16)
+project(freegeneration_linux C CXX)
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_VISIBILITY_PRESET hidden)
+if(NOT CMAKE_BUILD_TYPE)
+  set(CMAKE_BUILD_TYPE Release)
+endif()
+add_compile_options(-Wall -Wextra -Wno-missing-field-initializers)
+find_package(Vulkan REQUIRED)
+find_package(Threads REQUIRED)
+find_program(GLSLANG NAMES glslangValidator glslang REQUIRED)
+
+set(hlsl ${CMAKE_CURRENT_SOURCE_DIR}/../fg.hlsl)
+foreach(e Luma Down Search Median Cut Hud Render)
+  set(o ${CMAKE_CURRENT_BINARY_DIR}/${e}.h)
+  add_custom_command(OUTPUT ${o} DEPENDS ${hlsl} VERBATIM
+    COMMAND ${GLSLANG} --quiet -D -V -S comp -e ${e} --shift-texture-binding 1 --shift-sampler-binding 6 --shift-image-binding 7 --shift-UAV-binding 7 --nsf --vn spv${e} ${hlsl} -o ${o})
+  list(APPEND spv ${o})
+endforeach()
+include_directories(${CMAKE_CURRENT_BINARY_DIR})
+
+add_library(freegeneration_capa MODULE layer.cpp ${spv})
+# Sin -static-libgcc: Wine mata hilos con pthread_exit y dos copias del desenrollador acaban en abort() al cerrar el juego.
+target_link_libraries(freegeneration_capa PRIVATE Vulkan::Headers Threads::Threads -static-libstdc++ -Wl,--no-undefined -Wl,--exclude-libs,ALL)
+add_executable(video video.cpp ${spv})
+target_link_libraries(video PRIVATE Vulkan::Vulkan)
+add_dependencies(video freegeneration_capa) # con make -j, los dos generarían los mismos .h a la vez
+
+# Versión externa: captura la ventana y dibuja encima
+find_package(PkgConfig REQUIRED)
+pkg_check_modules(PW REQUIRED IMPORTED_TARGET libpipewire-0.3 wayland-client libdrm)
+pkg_get_variable(WP wayland-protocols pkgdatadir)
+set(P ${CMAKE_CURRENT_SOURCE_DIR}/protocolos)
+foreach(x zkde-screencast=${P}/zkde-screencast-unstable-v1.xml plasma-window=${P}/plasma-window-management.xml layer-shell=${P}/wlr-layer-shell-unstable-v1.xml
+          xdg-shell=${WP}/stable/xdg-shell/xdg-shell.xml xdg-output=${WP}/unstable/xdg-output/xdg-output-unstable-v1.xml
+          viewporter=${WP}/stable/viewporter/viewporter.xml presentation-time=${WP}/stable/presentation-time/presentation-time.xml)
+  string(REPLACE "=" ";" x ${x})
+  list(GET x 0 n)
+  list(GET x 1 xml)
+  add_custom_command(OUTPUT ${n}.h ${n}.c DEPENDS ${xml} COMMAND wayland-scanner client-header ${xml} ${n}.h COMMAND wayland-scanner private-code ${xml} ${n}.c)
+  list(APPEND proto ${n}.h ${n}.c)
+endforeach()
+add_executable(fuera fuera.cpp ${proto} ${spv})
+target_link_libraries(fuera PRIVATE Vulkan::Vulkan PkgConfig::PW)
+add_dependencies(fuera video)

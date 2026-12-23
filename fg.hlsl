@@ -1,0 +1,247 @@
+// Flujo óptico por bloques, de grueso a fino y en los dos sentidos, más mezcla con oclusiones.
+// Lecturas del parche: en Vulkan [loop] impide desenrollar y la GPU las espera de una en una (3,6 ms en vez de 1,1).
+// En D3D no gana nada y FXC tarda 2 s más en compilarlo al arrancar.
+#ifdef VULKAN
+#define LOOP64 [unroll]
+[[vk::push_constant]] cbuffer C {
+#else
+#define LOOP64 [loop]
+cbuffer C : register(b0) {
+#endif
+    float2 size;     // tamaño de la salida de esta pasada (celdas o píxeles)
+    float2 lumaSize; // tamaño del nivel de luma (o del nivel 0 al generar)
+    float  t;        // instante a generar: 0 = cuadro anterior, 1 = cuadro nuevo
+    float  scale;    // factor del vector que llega (2 = viene del nivel grueso)
+    uint   coarsest; // 1 = nivel más grueso, búsqueda exhaustiva
+    float  opt;      // Hud: protección (1 = normal, 0 = ninguna). Search y Render: 1 = FG_Performance
+};
+Texture2D<float4> T0 : register(t0);
+Texture2D<float4> T1 : register(t1);
+Texture2D<float2> F0 : register(t2);
+Texture2D<float2> F1 : register(t3);
+Texture2D<float>  M  : register(t4);
+SamplerState S : register(s0); // lineal, pegado al borde
+RWTexture2D<float>  OutL : register(u0);
+RWTexture2D<float2> OutF : register(u0);
+RWTexture2D<unorm float4> OutC : register(u0);
+
+static const float CELL = 4; // píxeles de luma por celda de flujo
+
+float luma(float3 c) { return dot(c, float3(0.299, 0.587, 0.114)); }
+
+[numthreads(8, 8, 1)] void Luma(uint3 id : SV_DispatchThreadID) {
+    OutL[id.xy] = luma(T0.SampleLevel(S, (id.xy + 0.5) / size, 0).rgb);
+}
+
+[numthreads(8, 8, 1)] void Down(uint3 id : SV_DispatchThreadID) {
+    float2 uv = (id.xy + 0.5) / size, d = 0.5 / size;
+    OutL[id.xy] = 0.25 * (T0.SampleLevel(S, uv + d * float2(-1, -1), 0).r + T0.SampleLevel(S, uv + d * float2(1, -1), 0).r
+                        + T0.SampleLevel(S, uv + d * float2(-1, 1), 0).r + T0.SampleLevel(S, uv + d * float2(1, 1), 0).r);
+}
+
+// ---- búsqueda: T0 = luma origen, T1 = luma destino, F0 = flujo de partida ----
+static float P[64]; // parche 8x8 del origen, una lectura por píxel
+static float U;     // coste de caer fuera de pantalla: la mitad del contraste del parche
+
+float cost(float2 c, float2 v) {
+    float s = 0;
+    LOOP64 for (uint i = 0; i < 32; i++) { // en ajedrez: la mitad de lecturas y casi la misma puntería
+        uint y = i / 4, x = i % 4 * 2 + (y & 1);
+        float2 uv = (c + v + float2(x, y) - 3.5) / lumaSize;
+        // fuera de pantalla no hay prueba: coste fijo, y así manda el vector heredado del nivel grueso
+        s += all(uv == saturate(uv)) ? abs(P[y * 8 + x] - T1.SampleLevel(S, uv, 0).r) : U;
+    }
+    return s / 32;
+}
+
+[numthreads(8, 8, 1)] void Search(uint3 id : SV_DispatchThreadID) {
+    float2 c = (id.xy + 0.5) * CELL; // centro de la celda en píxeles de luma
+    uint i;
+    if (scale == 1) { // segunda vuelta: si los vecinos ya dicen lo mismo, no hay nada que corregir
+        int2 lim; F0.GetDimensions(lim.x, lim.y);
+        float2 v0 = F0[id.xy]; float dif = 0;
+        [unroll] for (i = 0; i < 9; i++) dif = max(dif, distance(v0, F0[clamp(int2(id.xy) + int2(i % 3, i / 3) - 1, 0, lim - 1)]));
+        if (dif < 0.5) { OutF[id.xy] = v0; return; }
+    }
+    float mean = 0; U = 0;
+    LOOP64 for (i = 0; i < 64; i++) { P[i] = T0.SampleLevel(S, (c + float2(i % 8, i / 8) - 3.5) / lumaSize, 0).r; mean += P[i] / 64; }
+    LOOP64 for (i = 0; i < 64; i++) U += abs(P[i] - mean) / 128;
+
+    float2 best = 0;
+    float bc = cost(c, 0) + 0.001; // el vector nulo siempre compite (HUD, fondos quietos) pero pierde los empates en zonas lisas
+    if (coarsest) {
+        [loop] for (int y = -5; y <= 5; y++) [loop] for (int x = -5; x <= 5; x++) {
+            float k = cost(c, float2(x, y)) + 0.0005 * length(float2(x, y));
+            if (k < bc) { bc = k; best = float2(x, y); }
+        }
+    } else {
+        static const float2 N[9] = { {0,0}, {-1,-1}, {1,-1}, {-1,1}, {1,1}, {0,-1}, {0,1}, {-1,0}, {1,0} };
+        int2 lim; F0.GetDimensions(lim.x, lim.y);
+        [loop] for (i = 0; i < 9; i++) {
+            float2 v = F0[clamp(int2((id.xy + 0.5) / scale) + int2(N[i]), 0, lim - 1)] * scale;
+            float k = cost(c, v) + (i ? 0.0005 : 0);
+            if (k < bc) { bc = k; best = v; }
+        }
+        float2 o = best;
+        // la segunda vuelta (scale = 1) ya viene afinada, y a un vector que ya encaja le basta el subpíxel
+        if (scale > 1 && bc > 0.006) [loop] for (i = 1; i < 9; i++) {
+            float k = cost(c, o + N[i]) + 0.0005;
+            if (k < bc) { bc = k; best = o + N[i]; }
+        }
+    }
+    // Lucas-Kanade inverso: precisión de subpíxel
+    float3 H = float3(1e-4, 0, 1e-4);
+    LOOP64 for (i = 0; i < 64; i++) {
+        uint x = i % 8, y = i / 8;
+        float2 g = float2(P[min(x + 1, 7) + y * 8] - P[max(x, 1) - 1 + y * 8], P[x + min(y + 1, 7) * 8] - P[x + (max(y, 1) - 1) * 8]) * 0.5;
+        H += float3(g.x * g.x, g.x * g.y, g.y * g.y);
+    }
+    float inv = 1 / (H.x * H.z - H.y * H.y);
+    [loop] for (uint n = 0; n < (opt ? 1u : 2u); n++) {
+        float2 b = 0;
+        LOOP64 for (i = 0; i < 64; i++) {
+            uint x = i % 8, y = i / 8;
+            float2 g = float2(P[min(x + 1, 7) + y * 8] - P[max(x, 1) - 1 + y * 8], P[x + min(y + 1, 7) * 8] - P[x + (max(y, 1) - 1) * 8]) * 0.5;
+            b += g * (T1.SampleLevel(S, (c + best + float2(x, y) - 3.5) / lumaSize, 0).r - P[i]);
+        }
+        float2 v = best - clamp(float2(H.z * b.x - H.y * b.y, H.x * b.y - H.y * b.x) * inv, -1, 1);
+        float k = cost(c, v);
+        if (k < bc) { bc = k; best = v; }
+    }
+    OutF[id.xy] = best;
+}
+
+// Mediana vectorial 3x3: quita vectores sueltos sin promediar los bordes de los objetos
+[numthreads(8, 8, 1)] void Median(uint3 id : SV_DispatchThreadID) {
+    float2 v[9]; uint i, j;
+    [unroll] for (i = 0; i < 9; i++) v[i] = F0[clamp(int2(id.xy) + int2(i % 3, i / 3) - 1, 0, int2(size) - 1)];
+    float bd = 1e9; float2 best = v[4];
+    [unroll] for (i = 0; i < 9; i++) {
+        float d = i == 4 ? -0.25 : 0;
+        [unroll] for (j = 0; j < 9; j++) d += length(v[i] - v[j]);
+        if (d < bd) { bd = d; best = v[i]; }
+    }
+    OutF[id.xy] = best;
+}
+
+// Cambio de plano, como en LSFG: compara los cuadros en una rejilla de 64x36.
+// T0 = luma anterior, T1 = luma nueva, F0 = luma de dos cuadros antes.
+// Tienen que cambiar el brillo y su reparto por zonas, y de golpe: una cámara rápida cambia igual en cada cuadro.
+// Si hay corte, marca el primer vector del flujo con CUT y Render enseña el cuadro real más cercano.
+static const float CUT = 6e4;
+groupshared int  gHist[256], gBefore[256]; // 4x4 zonas de 16 niveles: suma un cuadro y resta el siguiente
+groupshared uint gLuma, gMoved, gMovedBefore;
+
+[numthreads(64, 1, 1)] void Cut(uint x : SV_GroupIndex) {
+    uint i, d = 0; uint2 m = 0;
+    [unroll] for (i = 0; i < 4; i++) { gHist[x * 4 + i] = 0; gBefore[x * 4 + i] = 0; }
+    if (x == 0) { gLuma = 0; gMoved = 0; gMovedBefore = 0; }
+    GroupMemoryBarrierWithGroupSync();
+    [loop] for (uint y = 0; y < 36; y++) {
+        float2 uv = (float2(x, y) + 0.5) / float2(64, 36);
+        float3 l = 255 * saturate(float3(T0.SampleLevel(S, uv, 0).r, T1.SampleLevel(S, uv, 0).r, F0.SampleLevel(S, uv, 0).x));
+        uint zone = (y / 9 * 4 + x / 16) * 16;
+        InterlockedAdd(gHist[zone + uint(l.x) / 16], 1);
+        InterlockedAdd(gHist[zone + uint(l.y) / 16], -1);
+        InterlockedAdd(gBefore[zone + uint(l.z) / 16], 1);
+        InterlockedAdd(gBefore[zone + uint(l.x) / 16], -1);
+        d += uint(abs(l.x - l.y) * 16);
+    }
+    InterlockedAdd(gLuma, d);
+    GroupMemoryBarrierWithGroupSync();
+    [unroll] for (i = 0; i < 4; i++) m += uint2(abs(int2(gHist[x * 4 + i], gBefore[x * 4 + i])));
+    InterlockedAdd(gMoved, m.x); InterlockedAdd(gMovedBefore, m.y);
+    GroupMemoryBarrierWithGroupSync();
+    // Más de 10/255 de brillo, más del 35 % del reparto y más del doble que en el cuadro de antes.
+    if (x == 0 && gLuma > 10 * 16 * 2304 && gMoved > 0.35 * 2 * 2304 && gMoved > 2 * gMovedBefore) OutF[uint2(0, 0)] = CUT;
+}
+
+// ---- generación: T0/T1 = color anterior/nuevo, F0/F1 = flujo adelante/atrás (celdas del nivel 0) ----
+bool inside(float2 p) { return all(p >= 0) && all(p <= size); }
+float2 cells() { return lumaSize / size / CELL; } // celdas por píxel de salida
+float2 flowNear(Texture2D<float2> F, float2 p) {  // sin mezclar vecinos: respeta los bordes de objeto
+    int2 n; F.GetDimensions(n.x, n.y);
+    return F[clamp(int2(p * cells()), 0, n - 1)] * size / lumaSize;
+}
+float2 flowLin(Texture2D<float2> F, float2 p) {   // suave: giros y zoom sin escalones
+    float2 n; F.GetDimensions(n.x, n.y);
+    return F.SampleLevel(S, p * cells() / n, 0) * size / lumaSize;
+}
+
+// Catmull-Rom en 5 lecturas: como la bilineal, pero sin ablandar la imagen al moverla menos de un píxel
+float3 sharp(Texture2D T, float2 p) {
+    float2 c = floor(p - 0.5) + 0.5, f = p - c;
+    float2 w0 = f * (-0.5 + f * (1 - 0.5 * f)), w1 = 1 + f * f * (1.5 * f - 2.5), w2 = f * (0.5 + f * (2 - 1.5 * f)), w3 = f * f * (0.5 * f - 0.5);
+    float2 w12 = w1 + w2, m = (c + w2 / w12) / size, a = (c - 1) / size, b = (c + 2) / size;
+    float4 r = float4(T.SampleLevel(S, m, 0).rgb, 1) * w12.x * w12.y
+             + float4(T.SampleLevel(S, float2(m.x, a.y), 0).rgb, 1) * w12.x * w0.y + float4(T.SampleLevel(S, float2(a.x, m.y), 0).rgb, 1) * w0.x * w12.y
+             + float4(T.SampleLevel(S, float2(b.x, m.y), 0).rgb, 1) * w3.x * w12.y + float4(T.SampleLevel(S, float2(m.x, b.y), 0).rgb, 1) * w12.x * w3.y;
+    return max(r.rgb / r.a, 0);
+}
+
+// HUD: píxeles pegados a la pantalla que el flujo arrastraría con el fondo. Letras y líneas finas pesan menos
+// que el fondo en su bloque de búsqueda, así que se miran de uno en uno: 1 = el píxel resalta entre sus vecinos,
+// no cambia de un cuadro a otro y el movimiento del flujo no lo explica mejor que estar quieto.
+float far(float3 a, float3 b) { float3 d = abs(a - b); return max(d.r, max(d.g, d.b)); }
+[numthreads(8, 8, 1)] void Hud(uint3 id : SV_DispatchThreadID) {
+    float2 p = id.xy + 0.5;
+    static const float2 R[4] = { {-2,0}, {2,0}, {0,-2}, {0,2} };
+    float3 a = T0[id.xy].rgb, z = T1[id.xy].rgb;
+    // Con todo el entorno casi parado no hay nada que proteger. El flujo propio no vale: sobre un HUD grande ya es cero.
+    float fast = 0;
+    [unroll] for (uint j = 0; j < 4; j++) fast = max(fast, length(flowLin(F0, p + R[j] * 16)));
+    float still = far(a, z);
+    float moved = min(far(a, T1.SampleLevel(S, (p + flowLin(F0, p)) / size, 0).rgb), far(z, T0.SampleLevel(S, (p + flowLin(F1, p)) / size, 0).rgb));
+    if (fast <= 2 || still > moved + 0.01) { OutL[id.xy] = 0; return; }
+    float g = 0; // contraste con el mismo vecino en los dos cuadros: si cambia de lado, es algo fino que pasa por aquí
+    [unroll] for (uint i = 0; i < 4; i++) {
+        float2 q = (p + R[i]) / size; // con enteros, el compilador de Wine lee otro vecino
+        g = max(g, min(far(a, T0.SampleLevel(S, q, 0).rgb), far(z, T1.SampleLevel(S, q, 0).rgb)));
+    }
+    OutL[id.xy] = saturate(2 - still / (0.2 * opt * g + 1e-4)) * saturate((g - still) * opt / 0.06 - 0.5) * saturate(fast / 2 - 1);
+}
+
+[numthreads(8, 8, 1)] void Render(uint3 id : SV_DispatchThreadID) {
+    float2 p = id.xy + 0.5;
+    if (t >= 1) { OutC[id.xy] = float4(T1[id.xy].rgb, 1); return; }
+    if (F0[uint2(0, 0)].x >= CUT * 0.99) { OutC[id.xy] = float4(t < 0.5 ? T0[id.xy].rgb : T1[id.xy].rgb, 1); return; }
+
+    static const float2 D[5] = { {-1.5,-1.5}, {1.5,-1.5}, {-1.5,1.5}, {1.5,1.5}, {0,0} };
+    float2 f = flowLin(F0, p), b = -flowLin(F1, p);
+    bool good = false; float4 acc = 0, sum[3]; float2 done[3]; uint i, j; // lo ya calculado: los 2 primeros y el último distinto
+    [unroll] for (i = 0; i < 3; i++) { done[i] = 1e9; sum[i] = 0; }
+    // Cada píxel prueba 11 movimientos y los promedia según su coste; elegir solo uno mete ruido. Con FG_Performance, solo 3.
+    // Lejos de los bordes casi todos son el mismo: se calcula una vez y cuenta las veces que salga.
+    [loop] for (i = 0; i < 11; i++) {
+        if (good) break; // el primero encaja en color y en los dos flujos: probar más cuesta el doble y no se ve
+        if (opt && i > 1 && i < 10) continue;
+        float2 v = 0; // el último: quieto (HUD)
+        if (i == 0) v = flowLin(F0, p - t * f);
+        else if (i == 1) v = -flowLin(F1, p + (1 - t) * b);
+        else if (i < 6) v = flowNear(F0, p + 2 * D[i - 2]);
+        else if (i < 10) v = -flowNear(F1, p + 2 * D[i - 6]);
+        bool dup = false;
+        [unroll] for (j = 0; j < 3; j++) if (!dup && distance(v, done[j]) < (i == 10 ? 0.1 : 0.75)) { acc += sum[j]; dup = true; }
+        if (dup) continue;
+        float2 a = p - t * v, z = p + (1 - t) * v;
+        // ¿el flujo de cada cuadro confirma este vector? Si solo uno lo hace, el punto está tapado en el otro
+        float tol = 8 + 0.05 * length(v); // holgada: ser estricto aquí estropea destellos y cosas pequeñas
+        float2 c = saturate(2 - float2(length(flowLin(F0, a) - v), length(flowLin(F1, z) + v)) / tol) * float2(inside(a), inside(z));
+        float2 seen = i < 10 ? 1 - float2(M.SampleLevel(S, a / size, 0), M.SampleLevel(S, z / size, 0)) : 1;
+        c *= seen; // el HUD tapa el fondo y no viaja con él
+        float e = 0;
+        [unroll] for (j = 0; j < 5; j++)
+            e += dot(abs(T0.SampleLevel(S, (a + D[j]) / size, 0).rgb - T1.SampleLevel(S, (z + D[j]) / size, 0).rgb), 1.0 / 15);
+        // peso con cola larga: si nada encaja, se promedian todos en vez de elegir uno por píxel y dejar motas
+        float k = 0.01 / (lerp(0.3 + 0.5 * (1 - max(c.x, c.y)), e, c.x * c.y) + (i < 10 ? 0.002 : 0) + 0.01);
+        k *= k;
+        j = min(i, 2); done[j] = v; sum[j] = 0;
+        if (k < 0.02 * acc.a) continue; // no se notaría
+        float2 w = float2(1 - t, t) * (c + 0.1) * (seen + 1e-3); // tapado en un cuadro: el color sale del otro
+        if (i < 2) good = e < 0.012 && c.x * c.y > 0.99;
+        acc += sum[j] = float4((w.x * sharp(T0, a) + w.y * sharp(T1, z)) / (w.x + w.y), 1) * k;
+    }
+    float hud = M[id.xy]; float3 o = acc.rgb / acc.a;
+    if (hud > 0) o = lerp(o, lerp(T0[id.xy].rgb, T1[id.xy].rgb, t), hud);
+    OutC[id.xy] = float4(o, 1);
+}

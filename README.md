@@ -1,0 +1,274 @@
+# freegeneration: generación de cuadros para Windows y Linux
+
+Prototipo tipo Lossless Scaling: calcula flujo óptico en la GPU y presenta cuadros generados entre los reales.
+No lee memoria ni vectores del juego, no toca sus archivos y no elude anticheats.
+
+De serie va por fuera del juego en los dos sistemas: captura la ventana y dibuja encima, en una ventana transparente a los clics.
+No carga nada dentro del juego, salvo que lo pida en Linux con [`FG_Inside=1`](#dentro-del-juego). Aun así, algún anticheat puede rechazar ventanas superpuestas.
+
+- **Windows:** DLL con Windows Graphics Capture y D3D11.
+- **Linux:** programa aparte (`fuera`) para **KDE Plasma 6 en Wayland**, con la captura de KWin y Vulkan.
+
+Los dos comparten el algoritmo (`fg.hlsl`).
+
+## Linux: instalar y usar
+Necesita `cmake`, un compilador de C++, `glslang` y las cabeceras de Vulkan, Wayland y PipeWire. No usa sudo.
+
+    fish linux/instalar.fish
+
+1. Abra el juego en ventana **sin bordes**, con los FPS limitados a Hz ÷ multiplicador (con MangoHud se limitan solos, ver abajo).
+2. Con `freegeneration %command%` en las opciones de lanzamiento de Steam **se enciende solo** cuando la ventana del juego lleva unos
+   2 segundos delante. **Ctrl+Alt+S** lo apaga y lo vuelve a encender; sirve también para programas abiertos sin esa línea.
+3. `FG_Multiplier=3 freegeneration` cambia el multiplicador en marcha. El resto, en [Ajustes](#ajustes).
+
+**FreeSync:** con FreeSync activo a pantalla completa, KWin descarta los cuadros generados. Use el juego sin bordes, o
+ejecute una vez `freegeneration freesync`: desde el siguiente encendido apaga FreeSync en el monitor del juego mientras
+interpola y lo deja como estaba al apagar, al cerrar el juego o si el programa muere. Si se va la luz a medias, lo devuelve
+en el siguiente encendido. Viene desactivado; repetir el comando lo desactiva.
+
+**MangoHud:** va dentro del juego y solo cuenta los cuadros reales. Con esta línea en Steam añade otra, «En pantalla»,
+con los FPS que de verdad salen al monitor («apagado» si no interpola):
+
+    MANGOHUD=1 FG_Multiplier=2 ~/.local/bin/freegeneration %command%
+
+Si no hay `fps_limit` en `MANGOHUD_CONFIG` ni en `MangoHud.conf`, pone Hz de la pantalla principal (con `FG_Adaptive`, `FG_Target_FPS`) ÷ `FG_Multiplier`. En otra pantalla,
+o si cambia el multiplicador en marcha, ponga usted el límite: `MANGOHUD_CONFIG=read_cfg,fps_limit=72`.
+
+### Dentro del juego
+`FG_Inside=1` carga freegeneration dentro del juego, como hace `lsfg-vk`, en vez de capturar la ventana. Tiene menos retraso y vale también a
+pantalla completa. Está apagado de serie.
+
+    MANGOHUD=1 FG_Inside=1 FG_Multiplier=2 ~/.local/bin/freegeneration %command%
+
+- **No lo use en juegos con anticheat:** carga una capa de Vulkan en el proceso del juego y podría costarle la cuenta.
+- Vale para juegos de 64 bits en Vulkan o con Proton (D3D11 y D3D12). Sin HDR. Solo se elige al abrir el juego.
+- Limita sola los FPS del juego a la mitad de los Hz de la pantalla (a un tercio con 3x…) y quita el `fps_limit` de MangoHud, que contaría los generados.
+- Ctrl+Alt+S y los cambios en vivo funcionan igual.
+
+No lo use a la vez que `lsfg-vk`: poner `freegeneration` en la línea de Steam lo desactiva para ese juego, sin tocar nada más.
+KWin solo deja capturar a programas declarados en un `.desktop`; el instalador crea el suyo en `~/.local/share`.
+Para quitarlo todo: `fish linux/instalar.fish quitar`.
+
+Para comparar calidad con un vídeo: `fish probar.fish video.mp4 2` (mitad izquierda original, derecha interpolada).
+
+## Ajustes
+Se escriben delante del comando, como los de LSFG. Da igual usar mayúsculas o minúsculas. En Steam:
+
+    FG_Multiplier=2 FG_Performance=1 ~/.local/bin/freegeneration %command%
+
+| Variable | Valores (de serie) | Qué hace |
+|---|---|---|
+| `FG_Multiplier` | 1 a 4 (2) | Cuadros en pantalla por cada cuadro del juego. 1 = sin generar |
+| `FG_Performance` | 0 o 1 (0) | Un 23 % menos de GPU en 2x, con una pérdida pequeña (medida abajo) |
+| `FG_Flow_Scale` | 0.25 a 1 (0.5) | Resolución a la que busca el movimiento |
+| `FG_UI_Threshold` | 0 a 1 (0.5) | Protección del HUD: 0 = ninguna, 1 = máxima |
+| `FG_Adaptive` | 0 o 1 (0) | Elige solo el multiplicador, siempre entero, para acercarse al objetivo sin pasarlo |
+| `FG_Target_FPS` | `auto` o fps (`auto`) | Objetivo de `FG_Adaptive`. `auto` = Hz de la pantalla |
+| `FG_Inside` | 0 o 1 (0) | Solo Linux y solo en la línea que abre el juego. 1 = [dentro del juego](#dentro-del-juego). No usar con anticheat |
+| `FG_FreeSync` | 0 o 1 | Solo Linux. 0 = apagarlo mientras interpola, 1 = no tocarlo. Sin ponerlo, manda `freegeneration freesync` |
+| `FG_Log` | 0 o 1 (0) | Solo Linux. Medidas cada segundo en `journalctl --user` |
+
+- Cada juego empieza con lo de su línea; lo que no se diga queda de serie.
+- **Con el juego abierto**, en una terminal: `FG_Multiplier=3 freegeneration` cambia solo eso, al momento (`FG_Flow_Scale` reinicia la
+  interpolación un instante; `FG_FreeSync` vale desde el próximo encendido). `freegeneration` a secas enseña los ajustes.
+- Un valor malo o un nombre mal escrito no impide abrir el juego: sale un aviso y se usa el de serie.
+- `freegeneration 3` y `freegeneration 2 %command%` siguen valiendo: son atajos de `FG_Multiplier`.
+- **En Windows** son variables de entorno del programa que carga la DLL y se leen al cargarla: `set FG_Multiplier=3` antes de `host.exe`.
+
+Opciones de LSFG que aquí no existen: HDR y fp16, versión del algoritmo, DLL y *shaders* propios, perfiles y archivo de configuración, y las
+que tocan la presentación del juego (`PACING_MODE`, `OVERRIDE_PRESENT_MODE`, `DEDICATED_PRESENT`, `GPU_HEADROOM`…), porque lo normal es ir por fuera.
+`TARGET_CAP` lo cubre el tope de MangoHud de arriba.
+
+## Windows: compilar y usar
+Windows 10 1903 o posterior, Visual Studio 2022 con «Desarrollo para el escritorio con C++» y SDK de Windows 11.
+
+    cmake -S . -B build -A x64
+    cmake --build build --config Release
+    build\Release\host.exe 2 0.5
+
+Tiene 5 s para enfocar el juego, en ventana o sin bordes. Enter en la consola para salir.
+
+| Función | Qué hace |
+|---|---|
+| `HRESULT Init()` | Trabaja sobre la ventana activa. `S_FALSE` si ya estaba en marcha. Si el juego se cierra, se puede volver a llamar |
+| `void SetMultiplier(int)` | 1 a 4 cuadros mostrados por cada real (por defecto 2) |
+| `void SetFlowScale(float)` | Resolución del flujo, 0,25 a 1 (por defecto 0,5) |
+| `void Shutdown()` | Quita el overlay y libera todo. Llámela antes de `FreeLibrary` |
+
+## Archivos
+- `ajustes.h`: las variables `FG_*`, comunes a los dos sistemas.
+- `dllmain.cpp`: API, overlay y ritmo de presentación.
+- `capture.h`: captura (Windows Graphics Capture).
+- `interpolator.h` y `fg.hlsl`: interpolación con compute shaders de D3D11.
+- `host.cpp`: cargador de ejemplo.
+- `test.cpp`: banco de calidad y tiempo de GPU.
+- `linux/fuera.cpp`: el programa de Linux: captura, ritmo y ventana encima.
+- `linux/layer.cpp`: la capa de Vulkan de `FG_Inside=1`. Duerme si no se pide.
+- `linux/interpolator_vk.h`: las mismas pasadas de `interpolator.h`, en Vulkan.
+- `linux/video.cpp` y `probar.fish`: interpolan un vídeo.
+- `linux/freegeneration`: el comando; pasa las `FG_*` a `~/.cache/freegeneration/ajustes`.
+- `linux/prueba.sh`: prueba del comando, los ajustes y el multiplicador adaptativo.
+
+## Cómo funciona
+1. **Captura.** En Linux, KWin entrega solo la ventana del juego. En Windows, WGC con `CreateForWindow` entrega solo la ventana del juego. Desktop Duplication captura el
+   escritorio completo, incluido nuestro overlay, y se realimentaría.
+2. **Flujo.** Pirámide de luminancia. En cada nivel, bloques de 8×8 cada 4 píxeles: búsqueda, dos pasos de
+   Lucas-Kanade y mediana 3×3. Se calcula en los dos sentidos. No es RAFT: una red neuronal costaría más GPU.
+3. **Generación.** Cada píxel prueba 11 movimientos (quieto, los suyos y los de sus vecinos) y los promedia según
+   su coste. Si los dos flujos no coinciden, el punto está tapado en un cuadro y el color sale del otro.
+   Eso reduce los halos en los bordes. El color se lee con Catmull-Rom, que no ablanda la imagen como la lectura bilineal.
+   En un cambio de plano no se mezcla: se enseña el cuadro real más cercano. Cuenta como corte si cambian a la vez la imagen
+   y el movimiento, y el movimiento salta respecto al cuadro anterior; así una cámara rápida no lo dispara.
+4. **Presentación.** Generados en `0, dt/M, …` y el real en `dt·(M−1)/M`, con un temporizador de alta resolución.
+
+## Dependencias en Windows (todas del sistema)
+| Biblioteca | Para qué |
+|---|---|
+| D3D11 (`d3d11`) | Texturas, compute shaders y puente con WGC |
+| DXGI (`dxgi`) | Cadena de presentación *flip*, tearing, cola de 1 cuadro y prioridad de GPU |
+| D3DCompiler (`d3dcompiler_47.dll`) | Compila `fg.hlsl` (va dentro de la DLL) al arrancar |
+| WinRT (`runtimeobject`) | Windows Graphics Capture |
+| DWM (`dwmapi`) | Posición real de la ventana, sin la sombra |
+
+WGC según la versión: quitar el marco amarillo exige Windows 11; capturar a más de 60 FPS en 24H2 exige
+[`MinUpdateInterval`](https://learn.microsoft.com/en-us/uwp/api/windows.graphics.capture.graphicscapturesession),
+que ya se pone a 1 ms ([detalle](https://github.com/robmikh/Win32CaptureSample/issues/82)).
+
+## Comparación con LSFG 4 en Linux (23-dic-2026)
+RX 9070 XT, 2560x1440, 2x. LSFG es `lsfg-vk`, que va dentro del juego. Todo está medido en una pantalla virtual con programas de prueba y con vídeo,
+no en un monitor con un juego comercial.
+
+GPU por cuadro real en la 9070 XT (24 cuadros de vídeo): freegeneration **0,77 ms** (antes 1,37) y 0,59 con `FG_Performance=1` (antes 0,87).
+LSFG dio ~1,52 ms en una medida anterior con otra escena, en la que freegeneration daba 1,50. Se deja de probar movimientos cuando el primero
+ya encaja; en escenas que no encajan ahorra menos. En la gráfica integrada: 55,4 → 27,3 ms y 31,9 → 21,0.
+
+**Bordes finos** (dibujados sobre foto, 1440p 2x, media de 5 movimientos), PSNR en el borde / en el resto: antes 27,68 / 46,97, ahora **29,93 / 48,51**, LSFG
+26,15 / 43,32. Salían dentados porque una línea fina en movimiento lento se tomaba por HUD quieto. Con cámara muy rápida (60 px por cuadro) LSFG sigue
+ganando: 14,69 dB frente a 11,3.
+
+**Retraso añadido dentro del juego**, mediana en ms hasta que la imagen puede salir en un monitor FreeSync de 180 Hz. El monitor está simulado a partir de
+los instantes de entrega. De 1 a 4 tandas cortas por caso:
+
+| Caso | LSFG | `FG_Inside=1` |
+|---|---|---|
+| 60 → 120 | 7,1–7,5 | **6,9–7,0** (antes 9,5) |
+| 60 → 120, GPU cargada | 8,1 | **7,6–7,8** (antes 10,0) |
+| 88 → 176 | 7,2–7,5 | **7,0–7,1** |
+| 88 → 176, GPU cargada | 8,0 | **7,4** |
+| 60 → 3x | 13,1–13,2 | **12,9** |
+| 45 → 4x | **18,6** | 18,7 |
+
+- La ventaja es pequeña (0,1–0,6 ms). Sin contar el monitor, LSFG entrega antes (1,6–5,6 ms frente a 6,7–7,6 en 2x), pero saca los cuadros tan juntos que el monitor los hace esperar.
+- **Movimiento** (desviación entre lo que se ve y cuándo se ve): a 60 → 120, LSFG 33 % y freegeneration 0–3 %; a 88 → 176, empate (3–4 % y 2–3 %);
+  a 3x y 4x gana LSFG (0 % frente a 3–4 %).
+- **Cómo se consigue:** el cuadro real sale en cuanto la pantalla lo admite y cada generado se calcula para el instante en que se verá. Por eso a 60 → 120 los
+  cuadros duran distinto (5,6 y 11,1 ms), pero el movimiento va recto.
+- **Por fuera** (KDE virtual de 180 Hz), de captura a pantalla: 11,1 ms en régimen a 60 → 120 y 90 → 180; 16,7 a 3x; 22–28 a 4x. Sigue detrás de LSFG. En frío, o tras
+  un tropiezo, puede estar en 16,7 ms unos segundos (22,2 a 3x); antes podía quedarse así hasta cerrar. 11,1 son dos refrescos, el mínimo práctico a 180 Hz.
+
+**Imagen, 20 tríos de un solo juego** (Longshot, 1080p), PSNR total / en zonas móviles. Ganamos en 17 de 20:
+
+| LSFG | Versión anterior | Ahora |
+|---|---|---|
+| 40,14 / 31,93 | 41,32 / 33,83 | **41,45 / 33,88** |
+
+Los tres que gana LSFG (por 0,3 a 1,5 dB) tienen partículas y haces translúcidos, estructura repetida entre niebla o suelo mojado a mucha velocidad.
+
+**HUD fijo** (letras, retícula y aros puestos sobre vídeo), PSNR en el HUD / en el resto. Es un HUD simulado: falta medir uno de un juego.
+Tabla anterior al recorte; con él, el HUD cambia menos de 0,25 dB y el resto, como mucho 0,1 a la baja.
+
+| Caso | LSFG (perfil con HUD protegido) | De serie | `FG_Performance=1` |
+|---|---|---|---|
+| Fondo a 40 px por cuadro | **44,59** / 45,76 | 44,22 / **49,93** | 44,22 / 49,27 |
+| Fondo a 12 px por cuadro | 50,95 / 53,36 | **51,54** / **58,34** | 52,09 / 57,73 |
+| HrlCastle | 37,48 / **40,22** | **37,71** / 40,05 | 37,74 / 40,04 |
+| Kokiri | 53,11 / 46,41 | **53,41** / **46,50** | 53,40 / 46,35 |
+| FinalBattle | 48,44 / 41,43 | **49,24** / **41,68** | 49,11 / 41,66 |
+| SageRoom | **56,37** / 46,28 | 56,15 / **47,22** | 55,90 / 47,33 |
+
+En negrita, el mejor entre LSFG y el modo de serie: ganamos 9 de 12. `FG_Performance=1` pierde como mucho 0,66 dB frente al de serie en estos clips;
+en bordes con mucho movimiento puede notarse más.
+
+## Mediciones en un monitor real (Linux, versión del 22-dic-2026, anterior a los cambios de arriba)
+Monitor de 2560x1440 a 180 Hz, con vkcube en gamescope. **La versión actual está sin medir en monitor:**
+
+| Caso | FPS en pantalla | Intervalo | De captura a pantalla |
+|---|---|---|---|
+| Sin bordes, 90 → 2x | 180 | 5,56 ±0,00 ms | 19,8 ms |
+| Sin bordes, 60 → 2x | 120 | 8,33 ±2,78 ms (120 no divide a 180 Hz) | 21,8 ms |
+| Sin bordes, 45 → 4x | 180 | ±0,00 ms tras el primer segundo | 37–42 ms |
+| Pantalla completa con FreeSync, 60 y 90 → 2x | 60 y 90: **no interpola** | | 13,9 y 17,5 ms |
+| Pantalla completa sin FreeSync, 90 → 2x | 180 | 5,56 ±0,00 ms | 19,4–23,3 ms |
+| Pantalla completa sin FreeSync, 60 → 2x | 120–121 | ±2,87–2,96 ms | 18,3–18,8 ms |
+
+Con el PC en uso a la vez, una pasada bajó a 165–169 FPS, con un segundo a 110; no se ha investigado. Usaba unos 317 MB de VRAM.
+
+**Filtro Catmull-Rom frente a bilineal**, omitiendo uno de cada dos cuadros de vídeo y comparando con el real (1280x720, 4 clips, 59 cuadros cada uno):
+
+| Clip | PSNR bilineal → Catmull-Rom | Nitidez respecto al cuadro real |
+|---|---|---|
+| HrlCastle | 29,40 → 29,33 dB | 88 → 94 % |
+| Kokiri | 39,40 → 39,34 dB | 82 → 90 % |
+| FinalBattle | 39,20 → 39,05 dB | 79 → 91 % |
+| SageRoom | 46,32 → 47,83 dB | 92 → 98 % |
+
+## Mediciones de la versión Windows (1080p, RX 9070 XT, Wine + DXVK en Linux, 22-dic-2026)
+
+**Ritmo**, con captura falsa a 60 o 40 FPS y el código real de overlay y presentación:
+
+| Caso | FPS de salida | Intervalo p1–p99 | Retardo del cuadro real |
+|---|---|---|---|
+| 60 → 2x | 120,0 | 8,11–8,47 ms | 8,37 ms |
+| 40 → 3x | 120,0 | 8,07–8,54 ms | 16,70 ms |
+| 60 → 4x | 240,0 | 4,11–4,20 ms | 12,53 ms |
+
+**GPU por cuadro real en 2x** (flujo + generar):
+
+| flowScale | ms | Carga a 60 FPS base | PSNR validación |
+|---|---|---|---|
+| 1 | 2,59 | 15,6 % | 40,96 dB |
+| **0,5** | **1,30** | **7,8 %** | **41,01 dB** |
+| 0,35 | 1,05 | 6,3 % | 40,84 dB |
+
+Cada cuadro extra (3x, 4x) suma unos 0,5 ms. En una GPU más lenta la carga sube en proporción.
+
+**Calidad** frente a Lossless Scaling (su DLL, flujo al 100 %, modo calidad). PSNR total / PSNR en zonas móviles / SSIM:
+
+| Conjunto | Este prototipo (0,5) | Lossless |
+|---|---|---|
+| Juego real, ajuste | 39,22 / 32,49 / 0,9685 | 38,64 / 31,60 / 0,9691 |
+| Juego real, validación | 41,01 / 33,09 / 0,9864 | 40,34 / 32,08 / 0,9858 |
+| Sintético | 40,07 / 38,79 / 0,9810 | 36,72 / 35,29 / 0,9631 |
+
+Los conjuntos reales son 17 tríos de **un solo juego** (Longshot): es buena señal, no una prueba general.
+Estas tablas son de la versión del 22-dic-2026, anterior a la actual.
+
+## Latencia frente a calidad
+- **El retardo mínimo es física, no código.** Interpolar exige tener el cuadro siguiente, así que el real espera
+  `dt·(M−1)/M`:
+
+  | FPS base | 2x | 3x | 4x |
+  |---|---|---|---|
+  | 30 | 16,7 ms | 22,2 ms | 25,0 ms |
+  | 60 | **8,3 ms** | 11,1 ms | 12,5 ms |
+  | 90 | 5,6 ms | 7,4 ms | 8,3 ms |
+  | 120 | 4,2 ms | 5,6 ms | 6,3 ms |
+
+  El objetivo de 10 ms en 2x se cumple desde unos 51 FPS base, antes de sumar la captura y la composición de
+  Windows. Esa parte no está medida y puede pasar de 10 ms a 60 FPS base.
+- **Extrapolar** en vez de interpolar quitaría esa espera, pero inventa lo que aún no se ve: más fallos en bordes. No está hecho.
+- **flowScale:** 0,5 da casi la calidad de 1 con la mitad de GPU. Suba a 1 si ve temblar objetos finos; baje a 0,35 en GPU modestas.
+- **Multiplicador:** no pase de los Hz del monitor; Windows descarta los cuadros sobrantes.
+- **Limite los FPS del juego** a Hz ÷ multiplicador: ritmo estable y GPU libre. Con la GPU al 100 %, los generados llegan tarde.
+
+## Límites conocidos
+- **Linux:** solo KDE Plasma en Wayland. Probado a mano en un juego comercial (Clair Obscur), sin medir. Sin probar en la TV ni con otra GPU. Por fuera añade más latencia que
+  dentro del juego (cifras arriba).
+- **`FG_Inside`:** probado con vkcube y con programas mínimos de D3D11 y D3D12 en Wine, no con un juego comercial ni con un anticheat.
+- **Sin probar en Windows:** las mediciones de arriba son anteriores al detector de cambios de plano y al filtro Catmull-Rom. El algoritmo actual compila con mingw-w64 sin avisos y en Wine da casi lo mismo que Linux (71–73 dB, diferencia máxima de 1 nivel en el modo de serie), pero no se ha compilado con MSVC ni capturado un
+  juego real. Wine no tiene Windows Graphics Capture.
+- `FG_Adaptive` y los cambios en vivo están probados con vkcube a 20 fps en un KDE virtual de 60 Hz (gráfica integrada, 1280x720), no con un juego: adaptativo y 3x con `FG_Performance=1` dan 60 fps, 2x da 40. Con 3x sin `FG_Performance` esa gráfica no llega y se queda en 20.
+- Fallan más las partículas, transparencias, niebla oscura junto al borde y líneas finas repetidas.
+- No hay HDR, pantalla completa exclusiva ni elección de GPU en portátiles con dos.
+- El HUD se detecta píxel a píxel por estar quieto y resaltar. Si se mueve, es translúcido o apenas contrasta con el fondo, puede temblar.
+- Si la ventana lleva marco, el marco también se captura y se interpola.
