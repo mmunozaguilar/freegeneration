@@ -60,7 +60,7 @@ es "perfil por dentro" "$(head -n1 "$t/o" | cut -d, -f1) $(ahora)" "1 1 0 FG_FPS
 l SteamGameId=0 ./freegeneration echo 'C:\Mis juegos\Uno.EXE' > "$t/o"; es "sin Steam, por el .exe" "$(ls "$R" | grep Uno)" Uno.EXE
 l FG_MangoHud=1 ./freegeneration; es "FG_MangoHud solo al abrir" "$r" 2
 
-if python3 -c 'import PyQt6.QtWidgets' 2>/dev/null; then # la ventana, sin mostrarla, contra un Steam de mentira
+if python3 -c 'import PyQt6.QtQuick' 2>/dev/null; then # la ventana, sin mostrarla, contra un Steam de mentira
   st=$t/.local/share/Steam; mkdir -p "$st/steamapps" "$st/userdata/1/config" "$t/.local/bin"; cp freegeneration "$t/.local/bin/"
   printf '"libraryfolders"\n{\n"0"\n{\n"path" "%s"\n}\n}' "$st" > "$st/steamapps/libraryfolders.vdf"
   printf '"AppState"\n{\n"appid" "42"\n"name" "El \\"cuarenta\\" y dos"\n}' > "$st/steamapps/appmanifest_42.acf"
@@ -71,23 +71,38 @@ if python3 -c 'import PyQt6.QtWidgets' 2>/dev/null; then # la ventana, sin mostr
   cat > "$t/v.py" <<'PY'
 import sys; sys.path.insert(0, "."); sys.dont_write_bytecode = True
 import ventana as v
-app = v.QApplication([]); w = v.Window()
-names = [w.list.item(i).text() for i in range(w.list.count())]
-assert names[0] == 'El "cuarenta" y dos  (abierto)' and "Mío" in names and not any("Proton" in n for n in names), names
-assert str(0x04030201 << 32 | 0x02000000) in w.lines
-assert w.mult.currentIndex() == 2 and w.limit.value() == 50 and w.perf.isChecked() and "FG_Performance" in w.hint.text()
-before = v.load("42"); w.show_profile(); assert not w.timer.isActive() and v.load("42") == before  # mirar no cambia nada
+from PyQt6.QtCore import QObject, QPointF, Qt
+from PyQt6.QtQuick import QQuickItem
+from PyQt6.QtTest import QTest
+app = v.QGuiApplication([]); b = v.Backend(); engine = v.show(b); assert engine.rootObjects(), "no carga ventana.qml"
+names = [g["name"] for g in b.games]
+assert names[0] == 'El "cuarenta" y dos' and b.live["key"] == "42" and "Mío" in names and not any("Proton" in n for n in names), names
+assert str(0x04030201 << 32 | 0x02000000) in b.lines
+assert b.p["FG_MULTIPLIER"] == 3 and b.p["FG_FPS_LIMIT"] == 50 and b.p["FG_PERFORMANCE"] == 1 and "FG_Performance" in b.steam["text"]
+before = v.load("42"); b.pick(0); QTest.qWait(400); assert not b.timer.isActive() and v.load("42") == before  # mirar no cambia nada
 v.save("42", before | {"FG_LOG": "1"})
-w.flow.setValue(30); w.mult.setCurrentIndex(3); w.list.setCurrentRow(1)  # cambiar de juego guarda lo pendiente
-p = v.load("42"); assert p["FG_FLOW_SCALE"] == "0.3" and p["FG_MULTIPLIER"] == "4" and p["FG_LOG"] == "1", p
+win = engine.rootObjects()[0]
+def click(name):
+    item = next(c for c in win.findChildren(QQuickItem) if c.isVisible() and c.property("text") == name and c.metaObject().indexOfSignal("clicked()") >= 0)
+    QTest.mouseClick(win, Qt.MouseButton.LeftButton, pos=item.mapToScene(QPointF(item.width() / 2, item.height() / 2)).toPoint())
+click("Dentro"); assert b.p["FG_INSIDE"] == 1
+click("Por fuera"); click("Gastar menos GPU"); assert b.p["FG_INSIDE"] == 0 and b.p["FG_PERFORMANCE"] == 0
+click("+"); assert b.p["FG_FPS_LIMIT"] == 51
+b.set("FG_FLOW_SCALE", 0.3); b.set("FG_MULTIPLIER", 4); b.pick(1)  # cambiar de juego guarda lo pendiente
+p = v.load("42"); assert p["FG_FLOW_SCALE"] == "0.3" and p["FG_MULTIPLIER"] == "4" and p["FG_LOG"] == "1" and p["FG_FPS_LIMIT"] == "51", p
 live = (v.CACHE / "ajustes").read_text().split(); assert "FG_MULTIPLIER=4" in live and "FG_FLOW_SCALE=0.3" in live, live  # y lo aplica al juego abierto
-w.list.setCurrentRow(0); w.forget(); assert not (v.PROFILES / "42").exists() and w.mult.currentIndex() == 1
-(v.PROFILES / "42").write_text("FG_MULTIPLIER=dos\nFG_FPS_LIMIT=auto\n\nbasura\n"); w.show_profile(); assert w.mult.currentIndex() == 1 and w.limit.value() == 0
-v.PROFILES = v.Path("/proc/no"); w.perf.setChecked(True); w.store(); assert "No se pudo guardar" in w.statusBar().currentMessage()
+b.pick(0); b.forget(); assert not (v.PROFILES / "42").exists() and b.p["FG_MULTIPLIER"] == 2 and b.rate["free"]
+b.set("FG_INSIDE", 1); hz = b.rate["hz"]; assert b.rate["real"] == int(hz * 0.98 / 2) and b.rate["shown"] == 2 * b.rate["real"], b.rate
+b.forget(); (v.PROFILES / "42").write_text("FG_MULTIPLIER=dos\nFG_FPS_LIMIT=auto\n\nbasura\n"); b.pick(0); assert b.p["FG_MULTIPLIER"] == 2 and b.p["FG_FPS_LIMIT"] == 0
+for h in range(0, 360, 5):  # cualquier arte da colores que se leen
+    img = v.QImage(48, 32, v.QImage.Format.Format_RGB32); img.fill(v.QColor.fromHsv(h, 255, 255)); c = v.palette(img, "")
+    assert min(v.contrast(c[k], c["raised"]) for k in ("text", "soft")) >= 4.5 and v.contrast(c["accent"], c["base"]) >= 4.5, h
+v.PROFILES = v.Path("/proc/no"); b.set("FG_PERFORMANCE", 1); b.store(); assert "No se pudo guardar" in b.message
+b.timer.stop(); del win, engine
 PY
-  env -i HOME="$t" PATH="$t/bin:$PATH" QT_QPA_PLATFORM=offscreen python3 "$t/v.py" || { mal=1; echo "MAL ventana"; }
+  env -i HOME="$t" PATH="$t/bin:$PATH" QT_QPA_PLATFORM=offscreen QT_QUICK_BACKEND=software QT_FORCE_STDERR_LOGGING=1 python3 "$t/v.py" || { mal=1; echo "MAL ventana"; }
   kill "$(cut -d' ' -f1 "$t/.cache/freegeneration/juego")"
-else echo "Ventana sin probar: falta PyQt6"; fi
+else echo "Ventana sin probar: falta PyQt6 con QtQuick"; fi
 
 cat > "$t/p.cpp" <<'C'
 #include "ajustes.h"

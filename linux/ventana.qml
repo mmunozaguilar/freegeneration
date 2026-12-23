@@ -1,0 +1,469 @@
+import QtQuick
+import QtQuick.Controls.Basic
+import QtQuick.Effects
+
+// El arte del juego sale cortado en cuadros: los que dibuja el juego y, entre ellos, los que genera freegeneration.
+ApplicationWindow {
+    id: win
+    readonly property var p: backend.profile
+    readonly property var game: backend.game
+    readonly property var rate: backend.rate
+    readonly property real u: Math.min(width / 1180, height / 760) // todo crece con la ventana: a pantalla completa se lee desde el sofá
+    readonly property real slant: 0.21 // la inclinación de la cursiva del titular
+    readonly property string display: "Open Sans Condensed ExtraBold"
+    readonly property bool any: backend.games.length > 0
+
+    property color base: game.colors.base
+    property color raised: game.colors.raised
+    property color line: game.colors.line
+    property color accent: game.colors.accent
+    property color ink: game.colors.text
+    property color soft: game.colors.soft
+    Behavior on base { ColorAnimation { duration: 350 } }
+    Behavior on raised { ColorAnimation { duration: 350 } }
+    Behavior on accent { ColorAnimation { duration: 350 } }
+
+    title: "freegeneration"
+    width: 1180; height: 760; minimumWidth: 900; minimumHeight: 580
+    visible: true
+    color: base
+    font.family: "Open Sans"; font.pixelSize: 15 * u
+    palette.toolTipBase: raised; palette.toolTipText: ink; palette.windowText: ink; palette.text: ink; palette.buttonText: ink
+
+    onClosing: contentItem.forceActiveFocus() // guarda el número a medio escribir
+
+    function skew(s) { return Qt.matrix4x4(1, s, 0, 0,  0, 1, 0, 0,  0, 0, 1, 0,  0, 0, 0, 1) }
+
+    Shortcut { sequence: "F11"; onActivated: win.visibility = win.visibility === Window.FullScreen ? Window.Windowed : Window.FullScreen }
+    Shortcut { sequence: "Escape"; enabled: win.visibility === Window.FullScreen && !more.opened; onActivated: win.visibility = Window.Windowed }
+    Shortcut { sequences: [StandardKey.Quit]; onActivated: Qt.quit() }
+
+    // ------------------------------------------------------------ piezas
+
+    component Slab: Rectangle { // placa inclinada como los cuadros
+        antialiasing: true
+        transform: Matrix4x4 { matrix: win.skew(-win.slant) }
+    }
+
+    component Ring: Rectangle { // foco del teclado
+        property bool on
+        anchors.fill: parent; anchors.margins: -4 * win.u
+        visible: on; color: "transparent"; border.color: win.ink; border.width: 2 * win.u; radius: 6 * win.u
+    }
+
+    component PlainButton: AbstractButton {
+        id: plain
+        property bool strong
+        implicitHeight: 38 * win.u; implicitWidth: label.implicitWidth + 32 * win.u
+        font.weight: Font.DemiBold
+        background: Rectangle {
+            radius: 4 * win.u
+            color: plain.strong ? win.accent : plain.hovered || plain.down ? win.raised : "transparent"
+            border.width: plain.strong ? 0 : win.u; border.color: win.line
+            opacity: plain.enabled ? 1 : 0.4
+            Ring { on: plain.visualFocus }
+        }
+        contentItem: Text {
+            id: label
+            text: plain.text; font: plain.font; color: plain.strong ? win.base : win.ink; opacity: plain.enabled ? 1 : 0.5
+            horizontalAlignment: Text.AlignHCenter; verticalAlignment: Text.AlignVCenter
+        }
+    }
+
+    component Toggle: Switch {
+        id: toggle
+        property string key
+        property string note
+        property bool inverted
+        checked: (win.p[key] === 1) !== inverted
+        onToggled: backend.set(key, checked !== inverted ? 1 : 0)
+        padding: 0; spacing: 12 * win.u
+        Accessible.name: text; Accessible.description: note
+        indicator: Rectangle {
+            width: 42 * win.u; height: 22 * win.u; radius: height / 2
+            color: toggle.checked ? win.accent : win.raised; border.width: toggle.checked ? 0 : win.u; border.color: win.line
+            opacity: toggle.enabled ? 1 : 0.4
+            Rectangle {
+                width: 16 * win.u; height: width; radius: width / 2; y: 3 * win.u
+                x: toggle.checked ? parent.width - width - 3 * win.u : 3 * win.u
+                color: toggle.checked ? win.base : win.soft
+                Behavior on x { NumberAnimation { duration: 120 } }
+            }
+            Ring { on: toggle.visualFocus; radius: height / 2 }
+        }
+        contentItem: Column {
+            leftPadding: 54 * win.u; opacity: toggle.enabled ? 1 : 0.45
+            Text { text: toggle.text; color: win.ink; font: toggle.font; width: parent.width - parent.leftPadding; wrapMode: Text.Wrap }
+            Text { visible: text; text: toggle.note; color: win.soft; font.family: win.font.family; font.pixelSize: 13 * win.u; width: parent.width - parent.leftPadding; wrapMode: Text.Wrap }
+        }
+    }
+
+    component Step: AbstractButton {
+        id: step
+        width: 42 * win.u; height: parent.height; autoRepeat: true
+        contentItem: Text { text: step.text; color: step.hovered ? win.accent : win.ink; font.pixelSize: 22 * win.u; horizontalAlignment: Text.AlignHCenter; verticalAlignment: Text.AlignVCenter }
+        background: Item { Ring { on: step.visualFocus; anchors.margins: 3 * win.u } }
+    }
+
+    component Amount: Item { // fps, o automático si es 0
+        id: amount
+        property string key
+        property string name
+        property string empty: "Automático"
+        readonly property int value: win.p[key] ?? 0
+        implicitHeight: 44 * win.u
+        function put(v) { backend.set(key, Math.max(0, Math.min(1000, v))) }
+        Rectangle { anchors.fill: parent; radius: 4 * win.u; color: win.raised; border.width: field.activeFocus ? 2 * win.u : 0; border.color: win.ink }
+        Step { text: "−"; Accessible.name: "Menos fps"; enabled: amount.value > 0; opacity: enabled ? 1 : 0.35; onClicked: amount.put(amount.value - 1) }
+        TextField {
+            id: field
+            anchors.fill: parent; anchors.leftMargin: 42 * win.u; anchors.rightMargin: 42 * win.u
+            Accessible.name: amount.name
+            horizontalAlignment: TextInput.AlignHCenter; verticalAlignment: TextInput.AlignVCenter
+            background: null; color: win.ink; selectionColor: win.accent; selectedTextColor: win.base; selectByMouse: true
+            font.weight: Font.DemiBold; font.pixelSize: 16 * win.u
+            inputMethodHints: Qt.ImhDigitsOnly; validator: RegularExpressionValidator { regularExpression: /\d{0,4}|\D*/ }
+            text: amount.value && !activeFocus ? amount.value + " fps" : amount.value ? amount.value : activeFocus ? "" : amount.empty
+            onActiveFocusChanged: if (activeFocus) Qt.callLater(selectAll)
+            onEditingFinished: { amount.put(parseInt(text) || 0); focus = false }
+        }
+        Step { anchors.right: parent.right; text: "+"; Accessible.name: "Más fps"; onClicked: amount.put(amount.value ? amount.value + 1 : win.rate.real || win.rate.advice || 60) }
+    }
+
+    component Percent: Column {
+        id: percent
+        property string key
+        property string name
+        property string note
+        property real from: 0
+        spacing: 4 * win.u
+        Item {
+            width: parent.width; height: title.height
+            Text { id: title; text: percent.name; color: win.ink; font: win.font }
+            Text { anchors.right: parent.right; text: Math.round(slider.value * 100) + " %"; color: win.ink; font: win.font }
+        }
+        Slider {
+            id: slider
+            width: parent.width; height: 26 * win.u; padding: 0
+            from: percent.from; to: 1; stepSize: 0.05; value: win.p[percent.key] ?? 0.5
+            Accessible.name: percent.name
+            onMoved: backend.set(percent.key, value)
+            background: Rectangle {
+                y: (slider.height - height) / 2; width: slider.width; height: 4 * win.u; radius: height / 2; color: win.raised
+                Rectangle { width: slider.visualPosition * parent.width; height: parent.height; radius: height / 2; color: win.accent }
+            }
+            handle: Slab {
+                x: slider.visualPosition * (slider.width - width) + 2 * win.u; y: (slider.height - height) / 2
+                width: 9 * win.u; height: 22 * win.u; radius: 2 * win.u; color: win.ink
+                Ring { on: slider.visualFocus }
+            }
+        }
+        Text { width: parent.width; text: percent.note; color: win.soft; font.family: win.font.family; font.pixelSize: 13 * win.u; wrapMode: Text.Wrap }
+    }
+
+    // ------------------------------------------------------------ los cuadros
+
+    Item {
+        id: hero
+        width: win.width; height: 404 * win.u; clip: true
+        readonly property int asked: win.p.FG_ADAPTIVE ? 4 : (win.p.FG_MULTIPLIER ?? 2)
+        readonly property url art: win.game.hero || win.game.cover
+        property int m: 1
+        readonly property real period: width / 4.4
+        readonly property real sheet: period / 4 // ancho de un cuadro: a 4x se tocan y la imagen queda entera
+
+        onAskedChanged: m = asked
+        onArtChanged: { m = 1; spread.restart() }
+        Component.onCompleted: spread.restart()
+        Timer { id: spread; interval: 180; onTriggered: hero.m = hero.asked }
+
+        Image { id: far; anchors.fill: parent; source: hero.art; sourceSize.width: 320; fillMode: Image.PreserveAspectCrop; visible: false }
+        MultiEffect { anchors.fill: parent; source: far; visible: far.status === Image.Ready; blurEnabled: true; blur: 1; blurMax: 48; saturation: -0.45; autoPaddingEnabled: false }
+        Rectangle { anchors.fill: parent; color: win.base; opacity: 0.72 }
+
+        component Sheet: Item {
+            id: sheet
+            property bool made // generado
+            width: hero.sheet - 2 * win.u; height: hero.height; clip: true
+            transform: Matrix4x4 { matrix: win.skew(-win.slant) }
+            Rectangle { // sin arte: el color del juego, de claro a oscuro
+                anchors.fill: parent; visible: !picture.visible; opacity: 0.95 - 0.7 * Math.min(1, sheet.x / hero.width)
+                gradient: Gradient { GradientStop { position: 0; color: win.accent } GradientStop { position: 1; color: win.raised } }
+            }
+            Image {
+                id: picture
+                x: -sheet.x; width: hero.width; height: hero.height
+                transform: Matrix4x4 { matrix: win.skew(win.slant) }
+                source: hero.art; visible: status === Image.Ready; fillMode: Image.PreserveAspectCrop; verticalAlignment: Image.AlignTop
+            }
+            Rectangle { width: parent.width; height: 5 * win.u; color: sheet.made ? win.accent : win.ink }
+        }
+        Repeater {
+            model: 6
+            Item {
+                id: beat
+                required property int index
+                readonly property real start: index * hero.period - hero.sheet * 0.5
+                Repeater {
+                    model: 3
+                    Sheet { // nace del cuadro real y se abre hasta su instante
+                        id: extra
+                        required property int index
+                        readonly property bool on: index + 1 < hero.m
+                        made: true; opacity: on ? 1 : 0; visible: opacity > 0
+                        x: beat.start + (on ? (index + 1) * hero.period / hero.m : 0)
+                        Behavior on x { NumberAnimation { duration: 420; easing.type: Easing.OutCubic } }
+                        Behavior on opacity { NumberAnimation { duration: 200 } }
+                    }
+                }
+                Sheet { x: beat.start }
+            }
+        }
+
+        Rectangle {
+            anchors { left: parent.left; right: parent.right; bottom: parent.bottom }
+            height: parent.height * 0.66
+            gradient: Gradient {
+                GradientStop { position: 0; color: Qt.alpha(win.base, 0) }
+                GradientStop { position: 0.62; color: Qt.alpha(win.base, 0.72) }
+                GradientStop { position: 1; color: win.base }
+            }
+        }
+
+        // leyenda y juego abierto
+        Rectangle {
+            anchors { right: parent.right; top: parent.top; topMargin: 24 * win.u; rightMargin: 40 * win.u }
+            width: legend.width + 28 * win.u; height: 34 * win.u; radius: 4 * win.u; color: Qt.alpha(win.base, 0.86)
+            Row {
+                id: legend
+                anchors.centerIn: parent; spacing: 8 * win.u
+                component Key: Slab { width: 8 * win.u; height: 14 * win.u; anchors.verticalCenter: parent.verticalCenter }
+                component Word: Text { color: win.ink; font.family: win.font.family; font.pixelSize: 13 * win.u; anchors.verticalCenter: parent.verticalCenter }
+                Key { color: win.ink }
+                Word { text: "Del juego"; rightPadding: 12 * win.u }
+                Key { color: win.accent }
+                Word { text: "Generados" }
+            }
+        }
+        Rectangle {
+            visible: win.any && backend.live.key === win.game.key
+            anchors { left: parent.left; top: parent.top; topMargin: 24 * win.u; leftMargin: 40 * win.u }
+            width: now.width + 28 * win.u; height: 34 * win.u; radius: 4 * win.u; color: win.accent
+            Text {
+                id: now
+                anchors.centerIn: parent; color: win.base; font.family: win.font.family; font.pixelSize: 14 * win.u; font.weight: Font.Bold
+                text: backend.live.fps === "apagado" ? "Abierto, interpolación apagada" : backend.live.fps ? "Abierto: " + backend.live.fps + " en pantalla" : "Abierto ahora"
+            }
+        }
+
+        Column {
+            anchors { left: parent.left; bottom: parent.bottom; leftMargin: 40 * win.u; bottomMargin: 6 * win.u }
+            spacing: 14 * win.u
+            Image {
+                id: logo
+                source: win.game.logo; visible: status === Image.Ready
+                width: 300 * win.u; height: 132 * win.u; fillMode: Image.PreserveAspectFit; horizontalAlignment: Image.AlignLeft; verticalAlignment: Image.AlignBottom
+                Accessible.role: Accessible.Heading; Accessible.name: win.game.name
+                layer.enabled: true; layer.effect: MultiEffect { shadowEnabled: true; shadowColor: win.base; shadowBlur: 0.8; shadowVerticalOffset: 0; shadowScale: 1.02 }
+            }
+            Text {
+                visible: !logo.visible
+                text: win.any ? win.game.name : "Todavía no hay juegos"; color: win.ink
+                font.family: win.display; font.italic: true; font.pixelSize: 58 * win.u; width: hero.width - 80 * win.u; elide: Text.ElideRight
+            }
+            Row {
+                spacing: 18 * win.u
+                Text {
+                    readonly property string mark: "<font color='" + win.accent + "'>"
+                    textFormat: Text.StyledText
+                    text: !win.any ? "Abra uno con «freegeneration» delante y saldrá aquí."
+                        : win.rate.text ? win.rate.text
+                        : win.rate.shown === win.rate.real ? "El juego dibuja " + win.rate.real + ", usted ve los mismos"
+                        : "El juego dibuja " + win.rate.real + ", usted ve " + mark + win.rate.shown + "</font>"
+                    color: win.ink; font.family: win.display; font.italic: true; font.pixelSize: 44 * win.u
+                }
+                PlainButton {
+                    visible: win.rate.advice > 0; strong: true; anchors.verticalCenter: parent.verticalCenter
+                    text: "Limitar a " + win.rate.advice + " para ir suave"; onClicked: backend.set("FG_FPS_LIMIT", win.rate.advice)
+                }
+                Text {
+                    visible: win.rate.hz > 0 && win.rate.shown > win.rate.hz; anchors.verticalCenter: parent.verticalCenter
+                    text: "Más de los " + win.rate.hz + " Hz de su pantalla"; color: win.accent; font.family: win.font.family; font.pixelSize: 15 * win.u; font.weight: Font.DemiBold
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ controles
+
+    Row {
+        id: controls
+        visible: win.any
+        anchors { top: hero.bottom; topMargin: 22 * win.u; left: parent.left; leftMargin: 40 * win.u; right: parent.right; rightMargin: 40 * win.u }
+        height: 104 * win.u; spacing: 34 * win.u
+
+        Row {
+            id: multipliers
+            leftPadding: win.slant * height; spacing: 6 * win.u; height: parent.height
+            Repeater {
+                model: 5
+                AbstractButton {
+                    id: speed
+                    required property int index
+                    readonly property bool automatic: index === 4
+                    readonly property int m: index + 1
+                    width: (automatic ? 92 : 78) * win.u; height: multipliers.height
+                    checkable: true; autoExclusive: true
+                    checked: automatic ? win.p.FG_ADAPTIVE === 1 : !win.p.FG_ADAPTIVE && win.p.FG_MULTIPLIER === m
+                    onClicked: { if (!automatic) backend.set("FG_MULTIPLIER", m); backend.set("FG_ADAPTIVE", automatic ? 1 : 0) }
+                    Accessible.role: Accessible.RadioButton
+                    Accessible.name: automatic ? "Multiplicador automático" : m === 1 ? "Sin generar" : "Multiplicador " + m + "x"
+                    background: Slab {
+                        color: speed.checked ? win.accent : speed.hovered ? Qt.lighter(win.raised, 1.35) : win.raised
+                        Behavior on color { ColorAnimation { duration: 120 } }
+                        Ring { on: speed.visualFocus; radius: 0 }
+                    }
+                    contentItem: Item {
+                        Text {
+                            x: (parent.width - width) / 2 - 7 * win.u; y: 14 * win.u
+                            text: speed.automatic ? "Auto" : speed.m + "x"; color: speed.checked ? win.base : win.ink
+                            font.family: win.display; font.italic: true; font.pixelSize: (speed.automatic ? 32 : 40) * win.u
+                        }
+                        Row { // la cadencia: uno del juego y los generados
+                            x: (parent.width - width) / 2 - 14 * win.u; y: 74 * win.u; spacing: 4 * win.u
+                            Repeater {
+                                model: 4
+                                Slab {
+                                    required property int index
+                                    width: 7 * win.u; height: 14 * win.u
+                                    color: speed.checked ? win.base : index ? win.accent : win.ink
+                                    opacity: speed.automatic ? 1 - index * 0.24 : index < speed.m ? 1 : 0.18
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        Column {
+            id: middle
+            width: 236 * win.u; spacing: 8 * win.u
+            Text { text: "Límite del juego"; color: win.soft; font: win.font }
+            Amount { width: parent.width; key: "FG_FPS_LIMIT"; name: "Límite de fps del juego"; empty: win.rate.free ? "Sin límite" : "Automático" }
+            Toggle { width: parent.width; key: "FG_PERFORMANCE"; text: "Gastar menos GPU" }
+        }
+
+        Row {
+            id: modes
+            width: parent.width - x; height: parent.height; spacing: 10 * win.u
+            component Mode: AbstractButton {
+                id: mode
+                property int value
+                property string note
+                width: (modes.width - modes.spacing) / 2; height: modes.height
+                checkable: true; autoExclusive: true; checked: win.p.FG_INSIDE === value
+                onClicked: backend.set("FG_INSIDE", value)
+                Accessible.role: Accessible.RadioButton; Accessible.name: text; Accessible.description: note
+                background: Rectangle {
+                    radius: 4 * win.u; color: mode.hovered || mode.checked ? win.raised : "transparent"
+                    border.width: (mode.checked ? 2 : 1) * win.u; border.color: mode.checked ? win.accent : win.line
+                    Ring { on: mode.visualFocus }
+                }
+                contentItem: Column {
+                    padding: 12 * win.u; spacing: 3 * win.u
+                    Text { text: mode.text; color: win.ink; font.family: win.font.family; font.pixelSize: 16 * win.u; font.weight: Font.Bold }
+                    Text { text: mode.note; color: win.soft; width: mode.width - 24 * win.u; wrapMode: Text.Wrap; font.family: win.font.family; font.pixelSize: 13 * win.u }
+                }
+            }
+            Mode { value: 1; text: "Dentro"; note: "Menos retraso. Con anticheat no: puede costarle la cuenta." }
+            Mode { value: 0; text: "Por fuera"; note: "No toca el juego: captura su ventana." }
+        }
+    }
+
+    // ------------------------------------------------------------ juegos
+
+    ListView {
+        id: shelf
+        anchors { top: controls.bottom; topMargin: 20 * win.u; left: parent.left; right: parent.right; bottom: feet.top }
+        orientation: ListView.Horizontal; spacing: 12 * win.u
+        leftMargin: 40 * win.u; rightMargin: 40 * win.u
+        model: backend.games
+        activeFocusOnTab: true; keyNavigationEnabled: true; highlightMoveDuration: 200
+        onCurrentIndexChanged: if (currentIndex >= 0 && win.any) backend.pick(currentIndex)
+        Accessible.role: Accessible.List; Accessible.name: "Juegos"
+        delegate: Item {
+            id: card
+            required property int index
+            required property var modelData
+            readonly property bool chosen: ListView.isCurrentItem
+            width: height * 2 / 3; height: shelf.height - 14 * win.u; y: 4 * win.u
+            Accessible.role: Accessible.ListItem; Accessible.name: modelData.name; Accessible.selected: chosen
+            Rectangle {
+                anchors.fill: parent; color: win.raised; clip: true
+                Text {
+                    anchors.fill: parent; anchors.margins: 8 * win.u; text: card.modelData.name; color: win.ink; wrapMode: Text.WrapAtWordBoundaryOrAnywhere
+                    font.family: win.display; font.italic: true; font.pixelSize: 17 * win.u; verticalAlignment: Text.AlignBottom; elide: Text.ElideRight
+                }
+                Image { anchors.fill: parent; source: card.modelData.cover; sourceSize.height: 400; asynchronous: true; mipmap: true; fillMode: Image.PreserveAspectCrop }
+                Rectangle { anchors.fill: parent; color: win.base; opacity: card.chosen || touch.containsMouse ? 0 : 0.3; Behavior on opacity { NumberAnimation { duration: 120 } } }
+            }
+            Rectangle {
+                visible: card.chosen; anchors.fill: parent; anchors.margins: -4 * win.u; color: "transparent"
+                border.width: 3 * win.u; border.color: shelf.activeFocus ? win.ink : win.accent
+            }
+            MouseArea { id: touch; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: { shelf.forceActiveFocus(Qt.MouseFocusReason); shelf.currentIndex = card.index } }
+            ToolTip.visible: touch.containsMouse; ToolTip.text: modelData.name; ToolTip.delay: 600
+        }
+    }
+
+    Item {
+        id: feet
+        anchors { left: parent.left; right: parent.right; bottom: parent.bottom; leftMargin: 40 * win.u; rightMargin: 40 * win.u }
+        height: 58 * win.u; visible: win.any
+        Text {
+            anchors { left: parent.left; right: buttons.left; rightMargin: 20 * win.u; verticalCenter: parent.verticalCenter }
+            text: backend.message || backend.steam.text
+            color: backend.message || !backend.steam.ok ? win.ink : win.soft; font.family: win.font.family; font.pixelSize: 14 * win.u; wrapMode: Text.Wrap; maximumLineCount: 2; elide: Text.ElideRight
+            Accessible.role: Accessible.StatusBar; Accessible.name: text
+        }
+        Row {
+            id: buttons
+            anchors { right: parent.right; verticalCenter: parent.verticalCenter }
+            spacing: 10 * win.u
+            PlainButton { visible: !backend.steam.ok; strong: true; text: "Copiar línea para Steam"; onClicked: backend.copy() }
+            PlainButton { text: "Más ajustes"; onClicked: more.open() }
+        }
+    }
+
+    Drawer {
+        id: more
+        objectName: "more"
+        edge: Qt.RightEdge; width: 432 * win.u; height: win.height
+        leftPadding: 32 * win.u; rightPadding: leftPadding; topPadding: leftPadding; bottomPadding: leftPadding // «padding» a secas lo pisa el estilo
+        background: Rectangle { color: win.base; Rectangle { width: win.u; height: parent.height; color: win.line } }
+        Overlay.modal: Rectangle { color: Qt.alpha("black", 0.55) }
+        Column {
+            width: parent.width; spacing: 24 * win.u
+            Item {
+                width: parent.width; height: 40 * win.u
+                Text { anchors.verticalCenter: parent.verticalCenter; text: "Más ajustes"; color: win.ink; font.family: win.display; font.italic: true; font.pixelSize: 30 * win.u }
+                PlainButton { anchors.right: parent.right; text: "Cerrar"; focus: true; onClicked: more.close() }
+            }
+            Percent { width: parent.width; key: "FG_FLOW_SCALE"; name: "Detalle del movimiento"; from: 0.25; note: "Más detalle sigue mejor lo fino y gasta más GPU." }
+            Percent { width: parent.width; key: "FG_UI_THRESHOLD"; name: "Protección del HUD"; note: "Súbala si los marcadores del juego tiemblan." }
+            Column {
+                width: parent.width; spacing: 8 * win.u; opacity: win.p.FG_ADAPTIVE ? 1 : 0.45; enabled: win.p.FG_ADAPTIVE === 1
+                Text { text: "Fps que busca Auto"; color: win.ink; font: win.font }
+                Amount { width: parent.width; key: "FG_TARGET_FPS"; name: "Fps que busca Auto" }
+            }
+            Toggle { width: parent.width; key: "FG_MANGOHUD"; text: "Abrir con MangoHud" }
+            Toggle { width: parent.width; key: "FG_FREESYNC"; inverted: true; enabled: !win.p.FG_INSIDE; text: "Apagar FreeSync al interpolar"; note: "Solo por fuera." }
+            Row {
+                spacing: 10 * win.u
+                PlainButton { text: "Copiar línea para Steam"; onClicked: backend.copy() }
+                PlainButton { text: "Valores de serie"; enabled: win.game.saved; onClicked: backend.forget() }
+            }
+        }
+    }
+}

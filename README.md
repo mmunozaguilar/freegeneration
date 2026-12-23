@@ -35,7 +35,9 @@ Si no hay `fps_limit` en `MANGOHUD_CONFIG` ni en `MangoHud.conf`, pone Hz de la 
 o si cambia el multiplicador en marcha, ponga usted el límite: `MANGOHUD_CONFIG=read_cfg,fps_limit=72`.
 
 ### Ventana de ajustes y perfiles
-«freegeneration» en el menú de aplicaciones, o `freegeneration ventana` (necesita PyQt6: en Arch, `python-pyqt6`). Un perfil por juego: se guarda
+«freegeneration» en el menú de aplicaciones, o `freegeneration ventana` (necesita PyQt6 con QtQuick: en Arch, `python-pyqt6` y
+`qt6-declarative`). Las franjas de arriba enseñan los cuadros del juego y los generados; los colores salen del arte de cada juego, y F11 la
+pone a pantalla completa. Un perfil por juego: se guarda
 solo y, si el juego está abierto, se aplica al momento. En Steam basta con esta línea, igual para todos los juegos:
 
     ~/.local/bin/freegeneration %command%
@@ -117,7 +119,7 @@ Tiene 5 s para enfocar el juego, en ventana o sin bordes. Enter en la consola pa
 - `linux/layer.cpp`: la capa de Vulkan de `FG_Inside=1`. Duerme si no se pide.
 - `linux/interpolator_vk.h`: las mismas pasadas de `interpolator.h`, en Vulkan.
 - `linux/video.cpp` y `probar.fish`: interpolan un vídeo.
-- `linux/ventana.py`: la ventana de ajustes.
+- `linux/ventana.py` y `ventana.qml`: la ventana de ajustes (datos y aspecto).
 - `linux/freegeneration`: el comando; carga el perfil del juego y pasa las `FG_*` a `~/.cache/freegeneration/ajustes`.
 - `linux/prueba.sh`: prueba del comando, los ajustes y el multiplicador adaptativo.
 

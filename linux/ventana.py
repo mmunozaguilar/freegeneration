@@ -1,11 +1,10 @@
 #!/usr/bin/env python3
-# Ventana de ajustes: un perfil por juego en ~/.config/freegeneration/perfiles, que lee el lanzador «freegeneration».
-import os, re, struct, subprocess, sys
+# Ventana de ajustes (el aspecto está en ventana.qml): un perfil por juego en ~/.config/freegeneration/perfiles, que lee el lanzador «freegeneration».
+import os, re, struct, subprocess, sys, zlib
 from pathlib import Path
-from PyQt6.QtCore import QEvent, QObject, Qt, QTimer
-from PyQt6.QtGui import QGuiApplication, QIcon
-from PyQt6.QtWidgets import (QApplication, QCheckBox, QComboBox, QFormLayout, QGroupBox, QHBoxLayout, QLabel, QLineEdit,
-                             QListWidget, QListWidgetItem, QMainWindow, QPushButton, QSlider, QSpinBox, QVBoxLayout, QWidget)
+from PyQt6.QtCore import QObject, QTimer, QUrl, pyqtProperty, pyqtSignal, pyqtSlot
+from PyQt6.QtGui import QColor, QGuiApplication, QIcon, QImage, QSurfaceFormat
+from PyQt6.QtQml import QQmlApplicationEngine
 
 HOME = Path.home()
 PROFILES = Path(os.environ.get("XDG_CONFIG_HOME") or HOME / ".config") / "freegeneration/perfiles"
@@ -53,6 +52,47 @@ def steam_games(steam):
     return games
 
 
+def art(steam, key):
+    """Imágenes del juego que Steam ya tiene en el disco. Manda la que haya elegido el usuario."""
+    app = str(int(key) >> 32 or key) if key.isdigit() else ""
+    found = {}
+    if app:
+        cache = steam / "appcache/librarycache" / app
+        for kind, custom, names in (("cover", "p", ("library_600x900.jpg", "library_capsule.jpg")), ("hero", "_hero", ("library_hero.jpg",)), ("logo", "_logo", ("logo.png",))):
+            files = [f for f in (steam / "userdata").glob(f"*/config/grid/{app}{custom}.*") if f.suffix in (".png", ".jpg", ".jpeg", ".webp")]
+            files += [f for n in names for f in cache.rglob(n)]
+            if files: found[kind] = str(files[0])
+    return found
+
+
+def contrast(a, b):
+    def light(c): return sum(w * (v / 12.92 if v <= 0.04045 else ((v + 0.055) / 1.055) ** 2.4) for w, v in zip((0.2126, 0.7152, 0.0722), c.getRgbF()))
+    x, y = sorted((light(a), light(b))); return (y + 0.05) / (x + 0.05)
+
+
+def readable(logo, base):
+    """Hay logos hechos para fondo claro: si casi todo lo que pintan se pierde sobre la ventana, mejor el nombre escrito."""
+    small = QImage(logo).scaled(64, 32)
+    inks = [c for x in range(small.width()) for y in range(small.height()) if (c := small.pixelColor(x, y)).alphaF() > 0.6]
+    return bool(inks) and sum(contrast(c, base) < 2 for c in inks) < len(inks) * 0.65
+
+
+def palette(image, name):
+    """Colores de la ventana a partir del arte: el tono que más pinta, con la claridad ajustada para que se lea."""
+    bins = [[0.0, 0.0] for _ in range(24)]
+    small = QImage(image).scaled(48, 32) if image else QImage()
+    for x in range(small.width()):
+        for y in range(small.height()):
+            h, s, v, _ = small.pixelColor(x, y).getHsvF()
+            if s > 0.25 and v > 0.2: b = bins[int(h * 24) % 24]; b[0] += s * v; b[1] += h * s * v
+    weight, total = max(bins)
+    hue = min(total / weight, 1) if weight > 3 else zlib.crc32(name.encode()) % 360 / 360
+    base = QColor.fromHslF(hue, 0.30, 0.075)
+    accent = next(c for c in (QColor.fromHslF(hue, 0.85, l / 100) for l in range(50, 101)) if contrast(c, base) >= 6.5)
+    return {"base": base, "raised": QColor.fromHslF(hue, 0.24, 0.15), "line": QColor.fromHslF(hue, 0.18, 0.40), "accent": accent,
+            "text": QColor.fromHslF(hue, 0.25, 0.95), "soft": QColor.fromHslF(hue, 0.14, 0.72)}
+
+
 # ---------------------------------------------------------------- perfiles
 
 def load(key):
@@ -76,172 +116,159 @@ def running():
     except (OSError, ValueError): return None
 
 
-# ---------------------------------------------------------------- ventana
+# ---------------------------------------------------------------- lo que ve ventana.qml
 
-class IgnoreWheel(QObject):  # la rueda pasaría por encima de un control y lo cambiaría sin querer
-    def eventFilter(self, _, event): return event.type() == QEvent.Type.Wheel
+class Backend(QObject):
+    changed = pyqtSignal()  # perfil o juego elegido
+    listed = pyqtSignal()
+    told = pyqtSignal()     # mensaje y estado del juego abierto
 
-
-class Window(QMainWindow):
     def __init__(self, steam=HOME / ".local/share/Steam"):
         super().__init__()
-        self.setWindowTitle("freegeneration")
-        self.resize(860, 620)
-        self.steam, self.key, self.loading, self.lines = steam, None, False, {}
-
-        self.list = QListWidget(); self.list.setAccessibleName("Juegos"); self.list.setMaximumWidth(280)
-        self.mode = QComboBox(); self.mode.addItems(["Por fuera: captura la ventana", "Dentro del juego: menos retraso"])
-        self.warning = QLabel("⚠ Dentro del juego: no lo use en juegos con anticheat, podría costarle la cuenta."); self.warning.setWordWrap(True)
-        self.mult = QComboBox(); self.mult.addItems(["Sin generar", "2x", "3x", "4x"])
-        self.limit = QSpinBox(); self.limit.setRange(0, 1000); self.limit.setSpecialValueText("Automático"); self.limit.setSuffix(" fps")
-        self.limit.setKeyboardTracking(False)
-        self.result = QLabel(); self.result.setWordWrap(True)
-        self.adaptive = QCheckBox("Elegir solo el multiplicador para llegar a")
-        self.target = QSpinBox(); self.target.setRange(0, 1000); self.target.setSpecialValueText("los Hz de la pantalla"); self.target.setSuffix(" fps")
-        self.target.setAccessibleName("Objetivo de fps"); self.target.setKeyboardTracking(False)
-        self.perf = QCheckBox("Rendimiento: gasta menos GPU, con algo menos de calidad")
-        self.flow, flow = self.slider(25, 100)
-        self.ui, ui = self.slider(0, 100)
-        self.hud = QCheckBox("Abrir el juego con MangoHud")
-        self.freesync = QCheckBox("Apagar FreeSync mientras interpola (solo por fuera)")
-
-        row = QHBoxLayout(); row.addWidget(self.adaptive); row.addWidget(self.target, 1)
-        frames = QGroupBox("Cuadros"); f = QFormLayout(frames)
-        f.addRow("Modo", self.mode); f.addRow(self.warning); f.addRow("Multiplicador", self.mult)
-        f.addRow("Límite del juego", self.limit); f.addRow(self.result); f.addRow(row)
-        quality = QGroupBox("Calidad y GPU"); f = QFormLayout(quality)
-        f.addRow(self.perf); f.addRow("Detalle del movimiento", flow); f.addRow("Protección del HUD", ui)
-        screen = QGroupBox("Pantalla"); f = QFormLayout(screen)
-        f.addRow(self.hud); f.addRow(self.freesync)
-
-        self.hint = QLabel(); self.hint.setWordWrap(True)
-        line = QLineEdit(LINE); line.setReadOnly(True); line.setAccessibleName("Línea para Steam")
-        copy = QPushButton("Copiar"); copy.clicked.connect(lambda: (QGuiApplication.clipboard().setText(LINE), self.say("Copiada. Péguela en Steam: Propiedades → Opciones de lanzamiento.")))
-        self.reset = QPushButton("Volver a lo de serie"); self.reset.clicked.connect(self.forget)
-        steam_box = QGroupBox("Steam"); v = QVBoxLayout(steam_box); v.addWidget(self.hint)
-        row = QHBoxLayout(); row.addWidget(line, 1); row.addWidget(copy); v.addLayout(row)
-
-        self.panel = QWidget(); v = QVBoxLayout(self.panel); v.setContentsMargins(0, 0, 0, 0)
-        for w in (frames, quality, screen, steam_box): v.addWidget(w)
-        v.addStretch(); v.addWidget(self.reset, alignment=Qt.AlignmentFlag.AlignRight)
-        center = QWidget(); h = QHBoxLayout(center); h.addWidget(self.list); h.addWidget(self.panel, 1)
-        self.setCentralWidget(center)
-
-        self.timer = QTimer(self, singleShot=True, interval=300); self.timer.timeout.connect(self.store)
-        self.wheel = IgnoreWheel(self)
-        for w in (self.mode, self.mult): w.currentIndexChanged.connect(self.changed)
-        for w in (self.limit, self.target, self.flow, self.ui): w.valueChanged.connect(self.changed)
-        for w in (self.adaptive, self.perf, self.hud, self.freesync): w.toggled.connect(self.changed)
-        for w in (self.mode, self.mult, self.limit, self.target, self.flow, self.ui): w.installEventFilter(self.wheel)
-        self.list.currentItemChanged.connect(self.pick)
-        self.fill()
-
-    def slider(self, low, high):
-        s = QSlider(Qt.Orientation.Horizontal); s.setRange(low, high); s.setPageStep(5)
-        text = QLabel(); text.setMinimumWidth(45); s.valueChanged.connect(lambda v: text.setText(f"{v} %"))
-        box = QWidget(); h = QHBoxLayout(box); h.setContentsMargins(0, 0, 0, 0); h.addWidget(s, 1); h.addWidget(text)
-        return s, box
-
-    def say(self, text): self.statusBar().showMessage(text, 8000)
-
-    def fill(self):
-        games = steam_games(self.steam)
+        self.key, self.p, self._message, self._live = "", {}, "", {}
+        games = steam_games(steam)
         self.lines = {k: line for k, (_, line) in games.items()}
         names = {k: name for k, (name, _) in games.items()}
         if PROFILES.is_dir():
             for f in PROFILES.iterdir():
                 if not f.name.startswith("."): names.setdefault(f.name, f.name)
         now = running()
+        self._games = []
         for key, name in sorted(names.items(), key=lambda g: (g[0] != now, g[1].lower())):
-            item = QListWidgetItem(name + ("  (abierto)" if key == now else "")); item.setData(Qt.ItemDataRole.UserRole, key)
-            self.list.addItem(item)
-        self.panel.setEnabled(bool(names))
-        if names: self.list.setCurrentRow(0)
-        else: self.say("No hay juegos. Abra uno con «freegeneration» delante y saldrá aquí.")
+            files = art(steam, key); name = re.sub(r"(?i)\.exe$", "", name)
+            urls = {k: QUrl.fromLocalFile(files[k]).toString() if k in files else "" for k in ("cover", "hero", "logo")}
+            self._games.append({"key": key, "name": name, "file": files.get("hero") or files.get("cover"), **urls})
+        self.timer = QTimer(self, singleShot=True, interval=300); self.timer.timeout.connect(self.store)
+        self.watch = QTimer(self, interval=1000); self.watch.timeout.connect(self.look); self.watch.start()
+        self.quiet = QTimer(self, singleShot=True, interval=7000); self.quiet.timeout.connect(lambda: self.say(""))
+        if self._games: self.pick(0)
+        self.look()
 
-    def pick(self, item):
-        if self.timer.isActive(): self.timer.stop(); self.store()  # lo último del juego anterior
-        if not item: return
-        self.key = item.data(Qt.ItemDataRole.UserRole)
-        self.show_profile()
+    def say(self, text):
+        self._message = text; self.told.emit()
+        if text: self.quiet.start()
 
-    def show_profile(self):
+    def look(self):
+        key = running(); fps = ""
+        if key:
+            try: fps = (CACHE / "fps").read_text().strip()
+            except OSError: pass
+        live = {"key": key or "", "fps": fps}
+        if live != self._live: self._live = live; self.told.emit()
+
+    @pyqtSlot(int)
+    def pick(self, i):
+        self.flush()  # lo último del juego anterior
+        g = self._games[i]
+        if "colors" not in g:
+            g["colors"] = palette(g["file"], g["name"])
+            if g["logo"] and not readable(QUrl(g["logo"]).toLocalFile(), g["colors"]["base"]): g["logo"] = ""
+        self.key, self.index = g["key"], i
+        self.read()
+
+    def read(self):
         p = load(self.key)
-        def number(name, default):
-            try: return float(p.get(name, default))
+        def number(name, default, low, high):
+            try: return min(max(float(p.get(name, default)), low), high)
             except ValueError: return default  # escrito a mano: «auto» o una errata
-        self.loading = True
-        self.mode.setCurrentIndex(number("FG_INSIDE", 0) == 1)
-        self.mult.setCurrentIndex(int(number("FG_MULTIPLIER", 2)) - 1)
-        self.limit.setValue(int(number("FG_FPS_LIMIT", 0)))
-        self.adaptive.setChecked(number("FG_ADAPTIVE", 0) == 1)
-        self.target.setValue(int(number("FG_TARGET_FPS", 0)))
-        self.perf.setChecked(number("FG_PERFORMANCE", 0) == 1)
-        self.flow.setValue(round(number("FG_FLOW_SCALE", 0.5) * 100))
-        self.ui.setValue(round(number("FG_UI_THRESHOLD", 0.5) * 100))
-        self.hud.setChecked(number("FG_MANGOHUD", 0) == 1)
-        self.freesync.setChecked(number("FG_FREESYNC", 0 if (CACHE / "freesync").exists() else 1) == 0)
-        self.loading = False
-        self.refresh()
+        self.p = {"FG_INSIDE": int(number("FG_INSIDE", 0, 0, 1)), "FG_MULTIPLIER": int(number("FG_MULTIPLIER", 2, 1, 4)),
+                  "FG_FPS_LIMIT": int(number("FG_FPS_LIMIT", 0, 0, 1000)), "FG_ADAPTIVE": int(number("FG_ADAPTIVE", 0, 0, 1)),
+                  "FG_TARGET_FPS": int(number("FG_TARGET_FPS", 0, 0, 1000)), "FG_PERFORMANCE": int(number("FG_PERFORMANCE", 0, 0, 1)),
+                  "FG_FLOW_SCALE": number("FG_FLOW_SCALE", 0.5, 0.25, 1), "FG_UI_THRESHOLD": number("FG_UI_THRESHOLD", 0.5, 0, 1),
+                  "FG_MANGOHUD": int(number("FG_MANGOHUD", 0, 0, 1)), "FG_FREESYNC": int(number("FG_FREESYNC", 0 if (CACHE / "freesync").exists() else 1, 0, 1))}
+        self.changed.emit()
 
-    def values(self):
-        return {"FG_INSIDE": self.mode.currentIndex(), "FG_MULTIPLIER": self.mult.currentIndex() + 1, "FG_FPS_LIMIT": self.limit.value(),
-                "FG_ADAPTIVE": int(self.adaptive.isChecked()), "FG_TARGET_FPS": self.target.value() or "auto", "FG_PERFORMANCE": int(self.perf.isChecked()),
-                "FG_FLOW_SCALE": self.flow.value() / 100, "FG_UI_THRESHOLD": self.ui.value() / 100, "FG_MANGOHUD": int(self.hud.isChecked()),
-                "FG_FREESYNC": int(not self.freesync.isChecked())}
+    @pyqtSlot(str, float)
+    def set(self, name, value):
+        value = round(value, 2) if name in ("FG_FLOW_SCALE", "FG_UI_THRESHOLD") else int(value)
+        if self.p[name] == value: return
+        self.p[name] = value
+        self.changed.emit(); self.timer.start()
 
-    def changed(self):
-        if self.loading: return
-        self.refresh(); self.timer.start()
+    def values(self): return {k: "auto" if k == "FG_TARGET_FPS" and not v else str(v) for k, v in self.p.items()}
 
-    def refresh(self):
-        inside, m, limit = self.mode.currentIndex() == 1, self.mult.currentIndex() + 1, self.limit.value()
-        self.warning.setVisible(inside); self.freesync.setEnabled(not inside); self.target.setEnabled(self.adaptive.isChecked())
-        hz = round(QGuiApplication.primaryScreen().refreshRate())
-        if self.adaptive.isChecked(): text = "El multiplicador cambia solo según los fps del juego."
-        elif limit: text = f"{limit} fps del juego → {limit * m} en pantalla."
-        elif m == 1: text = "Sin límite."
-        elif inside: text = f"Automático: {int(hz * 0.98 / m)} fps del juego → {int(hz * 0.98 / m) * m} en pantalla."
-        elif self.hud.isChecked(): text = f"Automático: {hz // m} fps del juego → {hz // m * m} en pantalla."
-        else: text = f"Por fuera y sin MangoHud no hay límite automático: ponga {hz // m} para ir suave."
-        if limit and not self.adaptive.isChecked() and limit * m > hz: text += f" ⚠ Pasa de los {hz} Hz de la pantalla."
-        self.result.setText(text)
-
-        line = self.lines.get(self.key); own = re.findall(r"(?i)\b(FG_\w+|MANGOHUD(?:_CONFIG)?)=", line or "")
-        if line is None: self.hint.setText("No es un juego de Steam: ábralo con «freegeneration» delante.")
-        elif not re.search(r"(freegeneration|interpolador)\b", line): self.hint.setText("Falta poner esta línea en las opciones de lanzamiento del juego:")
-        elif own: self.hint.setText(f"Su línea de Steam fija {', '.join(own)}, y eso manda sobre esta ventana. Cámbiela por esta:")
-        else: self.hint.setText("✓ La línea de Steam ya está puesta.")
-        self.reset.setEnabled((PROFILES / self.key).is_file())
+    def flush(self):
+        if self.timer.isActive(): self.timer.stop(); self.store()
 
     def store(self):
-        values = {k: str(v) for k, v in self.values().items()}
-        try: save(self.key, load(self.key) | values)  # conserva lo que la ventana no enseña, como FG_LOG
+        try: save(self.key, load(self.key) | self.values())  # conserva lo que la ventana no enseña, como FG_LOG
         except OSError as e: self.say(f"No se pudo guardar: {e}"); return
-        self.reset.setEnabled(True)
-        self.apply(values, "Guardado")
+        self.changed.emit()
+        self.apply("Guardado")
 
-    def apply(self, values, done):
+    def apply(self, done):
         if running() != self.key: self.say(f"{done}. Vale al abrir el juego."); return
         env = {k: v for k, v in os.environ.items() if not k.upper().startswith("FG_")}
-        r = subprocess.run([COMMAND], env=env | {k: v for k, v in values.items() if k not in ONLY_AT_START}, capture_output=True, text=True)
-        self.say(f"{done} y aplicado al juego. El modo, MangoHud y el límite por fuera cambian al volver a abrirlo." if r.returncode == 0
+        r = subprocess.run([COMMAND], env=env | {k: v for k, v in self.values().items() if k not in ONLY_AT_START}, capture_output=True, text=True)
+        self.say(f"{done} y aplicado. Dentro o por fuera, MangoHud y el límite por fuera cambian al volver a abrir el juego." if r.returncode == 0
                  else f"{done}, pero no se aplicó al juego abierto: {r.stderr.strip()}")
 
+    @pyqtSlot()
     def forget(self):
         self.timer.stop()
         try: (PROFILES / self.key).unlink(missing_ok=True)
         except OSError as e: self.say(f"No se pudo borrar: {e}"); return
-        self.show_profile()
-        self.apply({k: str(v) for k, v in self.values().items()}, "Perfil quitado")
+        self.read(); self.apply("Ajustes de serie")
 
-    def closeEvent(self, event):
-        if self.timer.isActive(): self.timer.stop(); self.store()
-        event.accept()
+    @pyqtSlot()
+    def copy(self):
+        QGuiApplication.clipboard().setText(LINE)
+        self.say("Línea copiada. Péguela en Steam: Propiedades del juego, Opciones de lanzamiento.")
+
+    @pyqtProperty("QVariantList", notify=listed)
+    def games(self): return [{k: g[k] for k in ("key", "name", "cover")} for g in self._games]
+
+    @pyqtProperty("QVariantMap", notify=changed)
+    def game(self):
+        if not self._games: return {"key": "", "name": "", "cover": "", "hero": "", "logo": "", "colors": palette(None, "freegeneration"), "saved": False}
+        g = self._games[self.index]
+        return {k: g[k] for k in ("key", "name", "cover", "hero", "logo", "colors")} | {"saved": (PROFILES / self.key).is_file()}
+
+    @pyqtProperty("QVariantMap", notify=changed)
+    def profile(self): return self.p
+
+    @pyqtProperty("QVariantMap", notify=told)
+    def live(self): return self._live
+
+    @pyqtProperty(str, notify=told)
+    def message(self): return self._message
+
+    @pyqtProperty("QVariantMap", notify=changed)
+    def rate(self):
+        """Fps del juego y en pantalla. real = 0 si no se pueden saber de antemano."""
+        if not self.p: return {"real": 0, "shown": 0, "hz": 0, "text": "", "advice": 0, "free": False}
+        inside, m, real = self.p["FG_INSIDE"], self.p["FG_MULTIPLIER"], self.p["FG_FPS_LIMIT"]
+        free = not real and (m == 1 or not inside and not self.p["FG_MANGOHUD"])  # nadie pone el límite automático
+        hz = round(QGuiApplication.primaryScreen().refreshRate()); text = ""; advice = 0
+        if self.p["FG_ADAPTIVE"]: real, text = 0, f"Usted ve hasta {self.p['FG_TARGET_FPS'] or hz}"
+        elif not real and m == 1: text = "Sin generar cuadros"
+        elif not real and inside: real = int(hz * 0.98 / m)  # como layer.cpp
+        elif not real and self.p["FG_MANGOHUD"]: real = hz // m
+        elif not real: text, advice = "El juego va sin límite", hz // m
+        return {"real": real, "shown": real * m, "hz": hz, "text": text, "advice": advice, "free": free}
+
+    @pyqtProperty("QVariantMap", notify=changed)
+    def steam(self):
+        line = self.lines.get(self.key); own = re.findall(r"(?i)\b(FG_\w+|MANGOHUD(?:_CONFIG)?)=", line or "")
+        if line is None: return {"ok": True, "text": "No es de Steam: ábralo con «freegeneration» delante."}
+        if not re.search(r"(freegeneration|interpolador)\b", line): return {"ok": False, "text": "Falta la línea de freegeneration en las opciones de lanzamiento de Steam."}
+        if own: return {"ok": False, "text": f"Su línea de Steam ya fija {', '.join(own)}, y eso manda sobre esta ventana."}
+        return {"ok": True, "text": "Steam ya abre este juego con freegeneration."}
+
+
+def show(backend):
+    engine = QQmlApplicationEngine()
+    engine.rootContext().setContextProperty("backend", backend)
+    engine.load(QUrl.fromLocalFile(str(Path(__file__).resolve().with_name("ventana.qml"))))
+    return engine
 
 
 if __name__ == "__main__":
-    app = QApplication(sys.argv)
+    f = QSurfaceFormat.defaultFormat(); f.setSamples(4); f.setStencilBufferSize(8); QSurfaceFormat.setDefaultFormat(f)  # cortes inclinados sin dientes
+    app = QGuiApplication(sys.argv)
     app.setApplicationName("freegeneration"); app.setDesktopFileName("freegeneration-ajustes"); app.setWindowIcon(QIcon.fromTheme("video-display"))
-    window = Window(); window.show()
-    sys.exit(app.exec())
+    backend = Backend(); app.aboutToQuit.connect(backend.flush)
+    engine = show(backend)
+    code = app.exec() if engine.rootObjects() else 1
+    del engine  # antes que el backend, o el QML se queja al cerrar
+    sys.exit(code)

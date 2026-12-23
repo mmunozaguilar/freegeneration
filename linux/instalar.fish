@@ -28,10 +28,10 @@ cmake -S $src -B $build >/dev/null; and cmake --build $build -j --target fuera f
 rm -rf $lib
 mkdir -p $lib (path dirname $bin $app $key); or exit 1
 install -m755 $build/fuera $build/libfreegeneration_capa.so $lib/; or exit 1
-install -m644 $src/ventana.py $lib/; or exit 1
+install -m644 $src/ventana.py $src/ventana.qml $lib/; or exit 1
 install -m755 $src/freegeneration $bin; or exit 1
 string replace @BIN@ $bin <$src/freegeneration-ajustes.desktop.in >$menu; or exit 1
-python3 -c "import PyQt6.QtWidgets" 2>/dev/null; or echo "La ventana de ajustes necesita PyQt6 (en Arch, python-pyqt6). Lo demás funciona sin él." >&2
+python3 -c "import PyQt6.QtQuick" 2>/dev/null; or echo "La ventana de ajustes necesita PyQt6 con QtQuick (en Arch, python-pyqt6 y qt6-declarative). Lo demás funciona sin él." >&2
 string replace @LIB@ $lib <$src/freegeneration.desktop.in >$app; or exit 1
 cp $app $key; or exit 1
 mkdir -p $capas; and string replace @LIB@ $lib/libfreegeneration_capa.so <$src/freegeneration.json.in >$capas/freegeneration.json; or exit 1 # dormida salvo con FG_Inside=1
