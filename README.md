@@ -34,6 +34,15 @@ con los FPS que de verdad salen al monitor («apagado» si no interpola):
 Si no hay `fps_limit` en `MANGOHUD_CONFIG` ni en `MangoHud.conf`, pone Hz de la pantalla principal (con `FG_Adaptive`, `FG_Target_FPS`) ÷ `FG_Multiplier`. En otra pantalla,
 o si cambia el multiplicador en marcha, ponga usted el límite: `MANGOHUD_CONFIG=read_cfg,fps_limit=72`.
 
+### Ventana de ajustes y perfiles
+«freegeneration» en el menú de aplicaciones, o `freegeneration ventana` (necesita PyQt6: en Arch, `python-pyqt6`). Un perfil por juego: se guarda
+solo y, si el juego está abierto, se aplica al momento. En Steam basta con esta línea, igual para todos los juegos:
+
+    ~/.local/bin/freegeneration %command%
+
+Los perfiles son texto (`FG_X=valor`) en `~/.config/freegeneration/perfiles/`, con el número de Steam del juego o, sin Steam, el nombre del
+programa. Lo que diga la línea de Steam manda sobre el perfil. La ventana lee los archivos de Steam, pero no los cambia.
+
 ### Dentro del juego
 `FG_Inside=1` carga freegeneration dentro del juego, como hace `lsfg-vk`, en vez de capturar la ventana. Tiene menos retraso y vale también a
 pantalla completa. Está apagado de serie.
@@ -65,6 +74,8 @@ Se escriben delante del comando, como los de LSFG. Da igual usar mayúsculas o m
 | `FG_Adaptive` | 0 o 1 (0) | Elige solo el multiplicador, siempre entero, para acercarse al objetivo sin pasarlo |
 | `FG_Target_FPS` | `auto` o fps (`auto`) | Objetivo de `FG_Adaptive`. `auto` = Hz de la pantalla |
 | `FG_Inside` | 0 o 1 (0) | Solo Linux y solo en la línea que abre el juego. 1 = [dentro del juego](#dentro-del-juego). No usar con anticheat |
+| `FG_FPS_Limit` | `auto` o fps (`auto`) | Solo Linux. Tope del juego, sin contar los generados; manda sobre el `fps_limit` de MangoHud. Por fuera lo pone MangoHud (si no está activo, se carga sin dibujar nada) y solo vale al abrir el juego |
+| `FG_MangoHud` | 0 o 1 (0) | Solo Linux y solo al abrir el juego. 1 = como `MANGOHUD=1` |
 | `FG_FreeSync` | 0 o 1 | Solo Linux. 0 = apagarlo mientras interpola, 1 = no tocarlo. Sin ponerlo, manda `freegeneration freesync` |
 | `FG_Log` | 0 o 1 (0) | Solo Linux. Medidas cada segundo en `journalctl --user` |
 
@@ -75,7 +86,7 @@ Se escriben delante del comando, como los de LSFG. Da igual usar mayúsculas o m
 - `freegeneration 3` y `freegeneration 2 %command%` siguen valiendo: son atajos de `FG_Multiplier`.
 - **En Windows** son variables de entorno del programa que carga la DLL y se leen al cargarla: `set FG_Multiplier=3` antes de `host.exe`.
 
-Opciones de LSFG que aquí no existen: HDR y fp16, versión del algoritmo, DLL y *shaders* propios, perfiles y archivo de configuración, y las
+Opciones de LSFG que aquí no existen: HDR y fp16, versión del algoritmo, DLL y *shaders* propios, y las
 que tocan la presentación del juego (`PACING_MODE`, `OVERRIDE_PRESENT_MODE`, `DEDICATED_PRESENT`, `GPU_HEADROOM`…), porque lo normal es ir por fuera.
 `TARGET_CAP` lo cubre el tope de MangoHud de arriba.
 
@@ -106,7 +117,8 @@ Tiene 5 s para enfocar el juego, en ventana o sin bordes. Enter en la consola pa
 - `linux/layer.cpp`: la capa de Vulkan de `FG_Inside=1`. Duerme si no se pide.
 - `linux/interpolator_vk.h`: las mismas pasadas de `interpolator.h`, en Vulkan.
 - `linux/video.cpp` y `probar.fish`: interpolan un vídeo.
-- `linux/freegeneration`: el comando; pasa las `FG_*` a `~/.cache/freegeneration/ajustes`.
+- `linux/ventana.py`: la ventana de ajustes.
+- `linux/freegeneration`: el comando; carga el perfil del juego y pasa las `FG_*` a `~/.cache/freegeneration/ajustes`.
 - `linux/prueba.sh`: prueba del comando, los ajustes y el multiplicador adaptativo.
 
 ## Cómo funciona
@@ -264,7 +276,7 @@ Estas tablas son de la versión del 22-dic-2026, anterior a la actual.
 ## Límites conocidos
 - **Linux:** solo KDE Plasma en Wayland. Probado a mano en un juego comercial (Clair Obscur), sin medir. Sin probar en la TV ni con otra GPU. Por fuera añade más latencia que
   dentro del juego (cifras arriba).
-- **`FG_Inside`:** probado con vkcube y con programas mínimos de D3D11 y D3D12 en Wine, no con un juego comercial ni con un anticheat.
+- **`FG_Inside`:** probado con vkcube y con programas mínimos de D3D11 y D3D12 en Wine, y a mano en Clair Obscur, sin medir. Nunca con un anticheat.
 - **Sin probar en Windows:** las mediciones de arriba son anteriores al detector de cambios de plano y al filtro Catmull-Rom. El algoritmo actual compila con mingw-w64 sin avisos y en Wine da casi lo mismo que Linux (71–73 dB, diferencia máxima de 1 nivel en el modo de serie), pero no se ha compilado con MSVC ni capturado un
   juego real. Wine no tiene Windows Graphics Capture.
 - `FG_Adaptive` y los cambios en vivo están probados con vkcube a 20 fps en un KDE virtual de 60 Hz (gráfica integrada, 1280x720), no con un juego: adaptativo y 3x con `FG_Performance=1` dan 60 fps, 2x da 40. Con 3x sin `FG_Performance` esa gráfica no llega y se queda en 20.

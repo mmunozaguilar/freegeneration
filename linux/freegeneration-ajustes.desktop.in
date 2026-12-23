@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=freegeneration
+GenericName=Generación de cuadros
+Comment=Ajustes de generación de cuadros, un perfil por juego
+Exec=@BIN@ ventana
+Icon=video-display
+Categories=Game;Settings;
+Keywords=fps;interpolación;LSFG;

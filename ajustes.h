@@ -19,6 +19,7 @@ struct Settings {
     float ui = 0.5f;        // protección del HUD: 0 nada, 1 máxima
     bool adaptive = false;  // elige el multiplicador entero que más se acerca al objetivo
     int target = 0;         // objetivo de adaptive, en fps; 0 = los Hz de la pantalla
+    int limit = 0;          // fps del juego, sin contar los generados; 0 = automático. Solo lo aplica la capa de Linux
     int freesync = -1;      // 0 = apagarlo mientras interpola, 1 = no tocarlo, -1 = lo que diga «freegeneration freesync»
     bool inside = false;    // solo Linux: la capa de Vulkan dentro del juego en vez del programa aparte
     bool off = false;       // no es una variable: con inside, el atajo la ha apagado
@@ -35,6 +36,7 @@ struct Settings {
         else if (is("FG_UI_THRESHOLD", 0, 1, false)) ui = v;
         else if (is("FG_ADAPTIVE", 0, 1, true)) adaptive = v;
         else if (is("FG_TARGET_FPS", 0, 1000, true)) target = (int)v;
+        else if (is("FG_FPS_LIMIT", 0, 1000, true)) limit = (int)v;
         else if (is("FG_FREESYNC", 0, 1, true)) freesync = (int)v;
         else if (is("FG_INSIDE", 0, 1, true)) inside = v;
         else if (is("FG_LOG", 0, 1, true)) log = v;

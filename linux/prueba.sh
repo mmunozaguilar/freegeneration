@@ -46,6 +46,49 @@ es "dentro" "$(cut -c1-9 "$t/o") $(grep -o 'fps_limit=[0-9]*' "$t/o") $(ls "$t/a
 l FG_Inside=1 MANGOHUD=1 MANGOHUD_CONFIG=read_cfg,fps_limit=72 ./freegeneration sh -c 'echo $FREEGENERATION_CAP ${MANGOHUD_CONFIG##*fps_limit=}' > "$t/o"; es "tope propio dentro" "$(cut -d, -f1 "$t/o")" "72 0"
 l FREEGENERATION=1 ./freegeneration sh -c "$Q" > "$t/o"; es "por fuera la capa duerme" "$(cat "$t/o")" "[] [] "
 
+# Perfiles por juego
+R=$t/.config/freegeneration/perfiles; mkdir -p "$R"; rm -f "$R"/*; H='echo "[$MANGOHUD] $MANGOHUD_CONFIG"'
+printf 'FG_INSIDE=0\nFG_MULTIPLIER=3\nFG_FPS_LIMIT=50\nFG_PERFORMANCE=1' > "$R/42" # sin salto final, como si se editara a mano
+l SteamGameId=42 ./freegeneration sh -c "$H" > "$t/o"; es "perfil" "$(ahora)" "FG_FPS_LIMIT=50 FG_INSIDE=0 FG_MULTIPLIER=3 FG_PERFORMANCE=1"; es "límite por fuera, sin dibujar" "$(cat "$t/o")" "[1] no_display,fps_limit=50"
+l SteamGameId=42 FG_Multiplier=2 ./freegeneration true; es "la línea manda sobre el perfil" "$(ahora)" "FG_FPS_LIMIT=50 FG_INSIDE=0 FG_MULTIPLIER=2 FG_PERFORMANCE=1"
+l SteamGameId=42 MANGOHUD=1 MANGOHUD_CONFIG=read_cfg,fps_limit=77 ./freegeneration sh -c "$H" > "$t/o"; es "FG_FPS_Limit manda sobre fps_limit" "$(grep -o 'fps_limit=[0-9]*' "$t/o" | tail -n1)" fps_limit=50
+l MANGOHUD=1 MANGOHUD_CONFIG=no_display ./freegeneration sh -c "$H" > "$t/o"; es "no_display propio conserva el tope" "$(grep -o 'fps_limit=[0-9]*' "$t/o")" fps_limit=90
+l SteamGameId=43 ./freegeneration true; es "otro juego no lo hereda" "$(ahora)" ""; es "sin perfil no se crea otro" "$(ls "$R" | grep -c 43)" 0
+printf 'FG_INSIDE=1\nFG_FPS_LIMIT=80\nFG_MANGOHUD=1\nFG_NADA=1\n' > "$R/44"; rm -f "$t/avisos"
+l SteamGameId=44 ./freegeneration sh -c 'echo "$FREEGENERATION $MANGOHUD ${MANGOHUD_CONFIG##*fps_limit=}"; cat "$HOME/.cache/freegeneration/juego"; echo $$' > "$t/o"
+es "perfil por dentro" "$(head -n1 "$t/o" | cut -d, -f1) $(ahora)" "1 1 0 FG_FPS_LIMIT=80 FG_INSIDE=1 FG_MANGOHUD=1"; es "juego abierto" "$(sed -n 2p "$t/o")" "$(sed -n 3p "$t/o") 44"; es "perfil con errata avisa" "$(grep -c FG_NADA "$t/avisos")" 1
+l SteamGameId=0 ./freegeneration echo 'C:\Mis juegos\Uno.EXE' > "$t/o"; es "sin Steam, por el .exe" "$(ls "$R" | grep Uno)" Uno.EXE
+l FG_MangoHud=1 ./freegeneration; es "FG_MangoHud solo al abrir" "$r" 2
+
+if python3 -c 'import PyQt6.QtWidgets' 2>/dev/null; then # la ventana, sin mostrarla, contra un Steam de mentira
+  st=$t/.local/share/Steam; mkdir -p "$st/steamapps" "$st/userdata/1/config" "$t/.local/bin"; cp freegeneration "$t/.local/bin/"
+  printf '"libraryfolders"\n{\n"0"\n{\n"path" "%s"\n}\n}' "$st" > "$st/steamapps/libraryfolders.vdf"
+  printf '"AppState"\n{\n"appid" "42"\n"name" "El \\"cuarenta\\" y dos"\n}' > "$st/steamapps/appmanifest_42.acf"
+  printf '"AppState"\n{\n"appid" "7"\n"name" "Proton 11.0"\n}' > "$st/steamapps/appmanifest_7.acf"
+  printf '"UserLocalConfigStore"{"Software"{"Valve"{"Steam"{"apps"{"42"{"x"{"y" ""}"LaunchOptions" "FG_Performance=1 ~/.local/bin/freegeneration %%command%%"}}}}}}' > "$st/userdata/1/config/localconfig.vdf"
+  printf '\0shortcuts\0\0000\0\2appid\0\1\2\3\4\1AppName\0Mío\0\1Exe\0x\0\1LaunchOptions\0\0\b\b\b' > "$st/userdata/1/config/shortcuts.vdf"
+  l SteamGameId=42 ./freegeneration sleep 30 & sleep 0.5
+  cat > "$t/v.py" <<'PY'
+import sys; sys.path.insert(0, "."); sys.dont_write_bytecode = True
+import ventana as v
+app = v.QApplication([]); w = v.Window()
+names = [w.list.item(i).text() for i in range(w.list.count())]
+assert names[0] == 'El "cuarenta" y dos  (abierto)' and "Mío" in names and not any("Proton" in n for n in names), names
+assert str(0x04030201 << 32 | 0x02000000) in w.lines
+assert w.mult.currentIndex() == 2 and w.limit.value() == 50 and w.perf.isChecked() and "FG_Performance" in w.hint.text()
+before = v.load("42"); w.show_profile(); assert not w.timer.isActive() and v.load("42") == before  # mirar no cambia nada
+v.save("42", before | {"FG_LOG": "1"})
+w.flow.setValue(30); w.mult.setCurrentIndex(3); w.list.setCurrentRow(1)  # cambiar de juego guarda lo pendiente
+p = v.load("42"); assert p["FG_FLOW_SCALE"] == "0.3" and p["FG_MULTIPLIER"] == "4" and p["FG_LOG"] == "1", p
+live = (v.CACHE / "ajustes").read_text().split(); assert "FG_MULTIPLIER=4" in live and "FG_FLOW_SCALE=0.3" in live, live  # y lo aplica al juego abierto
+w.list.setCurrentRow(0); w.forget(); assert not (v.PROFILES / "42").exists() and w.mult.currentIndex() == 1
+(v.PROFILES / "42").write_text("FG_MULTIPLIER=dos\nFG_FPS_LIMIT=auto\n\nbasura\n"); w.show_profile(); assert w.mult.currentIndex() == 1 and w.limit.value() == 0
+v.PROFILES = v.Path("/proc/no"); w.perf.setChecked(True); w.store(); assert "No se pudo guardar" in w.statusBar().currentMessage()
+PY
+  env -i HOME="$t" PATH="$t/bin:$PATH" QT_QPA_PLATFORM=offscreen python3 "$t/v.py" || { mal=1; echo "MAL ventana"; }
+  kill "$(cut -d' ' -f1 "$t/.cache/freegeneration/juego")"
+else echo "Ventana sin probar: falta PyQt6"; fi
+
 cat > "$t/p.cpp" <<'C'
 #include "ajustes.h"
 #include <cassert>
@@ -59,7 +102,7 @@ int adaptive(double hz, double fps, int from) { // KWin entrega las capturas en 
 }
 int main() {
     Settings a = settings();
-    assert(a.mult == 3 && a.flow == 0.25f && a.perf && a.ui == 0 && a.adaptive && a.target == 141 && a.freesync == 0 && a.log && !a.inside && !a.off);
+    assert(a.mult == 3 && a.flow == 0.25f && a.perf && a.ui == 0 && a.adaptive && a.target == 141 && a.freesync == 0 && a.limit == 72 && a.log && !a.inside && !a.off);
     assert(!a.set("FG_MULTIPLIER", "5") && !a.set("FG_MULTIPLIER", "2x") && !a.set("FG_MULTIPLIER", "nan") && !a.set("FG_NADA", "1") && !a.set("FG_FLOW_SCALE", "") && a.mult == 3);
     assert(a.set("FG_TARGET_FPS", "auto") && a.target == 0);
     assert(adaptiveMultiplier(1.9, 2) == 2 && adaptiveMultiplier(1.9, 1) == 1 && adaptiveMultiplier(1.8, 2) == 1); // el margen que evita el baile
@@ -70,6 +113,6 @@ int main() {
     }
 }
 C
-l FG_Multiplier=3 FG_Flow_Scale=0.25 FG_Performance=1 FG_UI_Threshold=0 FG_Adaptive_FG=true FG_Target_FPS=141 FG_FreeSync=0 FG_Log=1 ./freegeneration
+l FG_Multiplier=3 FG_Flow_Scale=0.25 FG_Performance=1 FG_UI_Threshold=0 FG_Adaptive_FG=true FG_Target_FPS=141 FG_FreeSync=0 FG_FPS_Limit=72 FG_Log=1 ./freegeneration
 c++ -std=c++17 -Wall -Wextra -I.. "$t/p.cpp" -o "$t/p" && HOME="$t" "$t/p" || mal=1
 [ $mal = 0 ] && echo Bien || exit 1

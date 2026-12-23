@@ -3,6 +3,7 @@
 set -l lib ~/.local/lib/freegeneration
 set -l bin ~/.local/bin/freegeneration
 set -l app ~/.local/share/applications/freegeneration.desktop # KWin solo deja capturar a programas declarados aquí
+set -l menu ~/.local/share/applications/freegeneration-ajustes.desktop # la ventana de ajustes, en el menú
 set -l key ~/.local/share/kglobalaccel/freegeneration.desktop # atajo de teclado
 function soltar -a app # KDE no suelta en caliente el atajo de un .desktop borrado: hay que quitárselo
     busctl --user call org.kde.kglobalaccel /kglobalaccel org.kde.KGlobalAccel unregister ss $app.desktop _launch >/dev/null 2>&1
@@ -15,10 +16,10 @@ end
 set -l capas ~/.local/share/vulkan/implicit_layer.d
 rm -f $capas/{interpolador,freegeneration}.json
 if test "$argv[1]" = quitar
-    rm -rf $lib $bin $app $key
+    rm -rf $lib $bin $app $key $menu
     test -L ~/.local/bin/interpolador; and rm ~/.local/bin/interpolador
     soltar freegeneration
-    echo Quitado.
+    echo "Quitado. Los perfiles de los juegos siguen en ~/.config/freegeneration."
     exit
 end
 set -l src (path dirname (path resolve (status filename)))
@@ -27,7 +28,10 @@ cmake -S $src -B $build >/dev/null; and cmake --build $build -j --target fuera f
 rm -rf $lib
 mkdir -p $lib (path dirname $bin $app $key); or exit 1
 install -m755 $build/fuera $build/libfreegeneration_capa.so $lib/; or exit 1
+install -m644 $src/ventana.py $lib/; or exit 1
 install -m755 $src/freegeneration $bin; or exit 1
+string replace @BIN@ $bin <$src/freegeneration-ajustes.desktop.in >$menu; or exit 1
+python3 -c "import PyQt6.QtWidgets" 2>/dev/null; or echo "La ventana de ajustes necesita PyQt6 (en Arch, python-pyqt6). Lo demás funciona sin él." >&2
 string replace @LIB@ $lib <$src/freegeneration.desktop.in >$app; or exit 1
 cp $app $key; or exit 1
 mkdir -p $capas; and string replace @LIB@ $lib/libfreegeneration_capa.so <$src/freegeneration.json.in >$capas/freegeneration.json; or exit 1 # dormida salvo con FG_Inside=1

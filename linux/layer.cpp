@@ -229,8 +229,8 @@ struct Swap {
         cv.notify_all();
 
         // Tope del juego. Al ras de los Hz se llenaría la cola de la pantalla y subiría el retraso. MangoHud no sirve: va por debajo y contaría los generados.
-        const double cap = userCap > 0 ? userCap : std::min(goal, hz * 0.98) / cfg.mult;
-        if (cap > 0 && cfg.mult > 1 && !cfg.off) {
+        const double asked = cfg.limit ? cfg.limit : userCap, cap = asked > 0 ? asked : std::min(goal, hz * 0.98) / cfg.mult;
+        if (cap > 0 && (asked > 0 || (cfg.mult > 1 && !cfg.off))) { // el que pide el usuario vale también sin interpolar
             next = std::max(next + span(1000 / cap), Clock::now());
             std::this_thread::sleep_until(next);
         }
