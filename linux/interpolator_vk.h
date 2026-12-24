@@ -134,8 +134,9 @@ private:
 public:
     // fmt: formato UNORM o SFLOAT que se pueda muestrear con filtro y escribir como imagen de almacenamiento.
     // writers: familias de colas que copian los cuadros reales, si no es solo la que calcula.
+    // hdr: 0 = SDR, 1 = HDR10, 2 = scRGB (HDR en fg.hlsl).
     VkResult init(const DevFns& fns, VkDevice device, const VkPhysicalDeviceMemoryProperties& mp, VkFormat fmt, uint32_t w, uint32_t h, float flowScale,
-                  const std::vector<uint32_t>& writers = {}) {
+                  const std::vector<uint32_t>& writers = {}, uint32_t hdr = 0) {
         f = &fns; dev = device;
         VkSamplerCreateInfo si{ VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO };
         si.magFilter = si.minFilter = VK_FILTER_LINEAR;
@@ -155,12 +156,13 @@ public:
             { spvLuma, sizeof spvLuma, "Luma" }, { spvDown, sizeof spvDown, "Down" }, { spvSearch, sizeof spvSearch, "Search" },
             { spvMedian, sizeof spvMedian, "Median" },
             { spvCut, sizeof spvCut, "Cut" }, { spvHud, sizeof spvHud, "Hud" }, { spvLayers, sizeof spvLayers, "Layers" }, { spvRender, sizeof spvRender, "Render" } };
+        const VkSpecializationMapEntry se{ 0, 0, sizeof hdr }; const VkSpecializationInfo spec{ 1, &se, sizeof hdr, &hdr };
         for (int i = 0; i < SHADERS; i++) {
             VkShaderModuleCreateInfo mi{ VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0, code[i].n, code[i].p };
             VkShaderModule m;
             FG_VK(f->CreateShaderModule(dev, &mi, nullptr, &m));
             VkComputePipelineCreateInfo ci{ VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO };
-            ci.stage = { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT, m, code[i].e, nullptr };
+            ci.stage = { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT, m, code[i].e, &spec };
             ci.layout = pl;
             VkResult r = f->CreateComputePipelines(dev, VK_NULL_HANDLE, 1, &ci, nullptr, &pipe[i]);
             f->DestroyShaderModule(dev, m, nullptr);

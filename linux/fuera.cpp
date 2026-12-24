@@ -648,7 +648,7 @@ static Window* waitFor(int game) {
         if (still == (settings().inside ? 20 : 4)) {
             if (settings().inside && access(cache("motivo").c_str(), F_OK)) tell("motivo", "por dentro no llegó a arrancar; casi siempre es porque el juego usa OpenGL o es de 32 bits");
             return now;
-        } // por dentro, 10 s de margen a la capa: solo entra si ella no puede (HDR, OpenGL, 32 bits)
+        } // por dentro, 10 s de margen a la capa: solo entra si ella no puede (HLG, OpenGL, 32 bits)
         if ((last = now)) { w = now->w; h = now->hh; }
     }
 }

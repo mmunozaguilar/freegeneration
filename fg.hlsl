@@ -27,12 +27,26 @@ RWTexture2D<float2> OutF : register(u0);
 RWTexture2D<unorm float4> OutC : register(u0);
 RWTexture2D<float4> OutV : register(u0);
 
+#ifdef VULKAN
+[[vk::constant_id(0)]] const uint HDR = 0; // 0 = SDR, 1 = HDR10 (curva PQ), 2 = scRGB (lineal, 1 = 80 nits, admite negativos)
+#else
+static const uint HDR = 0;
+#endif
+static const float PQ = 1.72; // con esto el blanco de referencia, 203 nits, queda cerca de 1 como en SDR
+// Los umbrales de este archivo están ajustados a SDR: todo se compara y se mezcla en una escala parecida.
+float3 enc(float3 c) {
+    if (HDR == 1) return c * PQ;
+    if (HDR == 2) return sign(c) * sqrt(min(abs(c), 125) * (80.0 / 203)); // 125 = 10000 nits: ataja infinitos
+    return c;
+}
+float3 dec(float3 c) { return HDR == 1 ? c / PQ : HDR == 2 ? c * abs(c) * (203.0 / 80) : c; }
+
 static const float CELL = 4; // píxeles de luma por celda de flujo
 
 float luma(float3 c) { return dot(c, float3(0.299, 0.587, 0.114)); }
 
 [numthreads(8, 8, 1)] void Luma(uint3 id : SV_DispatchThreadID) {
-    OutL[id.xy] = luma(T0.SampleLevel(S, (id.xy + 0.5) / size, 0).rgb);
+    OutL[id.xy] = luma(enc(T0.SampleLevel(S, (id.xy + 0.5) / size, 0).rgb));
 }
 
 [numthreads(8, 8, 1)] void Down(uint3 id : SV_DispatchThreadID) {
@@ -165,7 +179,7 @@ groupshared uint gLuma, gMoved, gMovedBefore;
     GroupMemoryBarrierWithGroupSync();
     [loop] for (uint y = 0; y < 36; y++) {
         float2 uv = (float2(x, y) + 0.5) / float2(64, 36);
-        float3 l = 255 * saturate(float3(T0.SampleLevel(S, uv, 0).r, T1.SampleLevel(S, uv, 0).r, F0.SampleLevel(S, uv, 0).x));
+        float3 l = 255 * saturate((HDR ? 0.75 : 1) * float3(T0.SampleLevel(S, uv, 0).r, T1.SampleLevel(S, uv, 0).r, F0.SampleLevel(S, uv, 0).x));
         uint zone = (y / 9 * 4 + x / 16) * 16;
         InterlockedAdd(gHist[zone + uint(l.x) / 16], 1);
         InterlockedAdd(gHist[zone + uint(l.y) / 16], -1);
@@ -199,10 +213,10 @@ float3 sharp(Texture2D T, float2 p) {
     float2 c = floor(p - 0.5) + 0.5, f = p - c;
     float2 w0 = f * (-0.5 + f * (1 - 0.5 * f)), w1 = 1 + f * f * (1.5 * f - 2.5), w2 = f * (0.5 + f * (2 - 1.5 * f)), w3 = f * f * (0.5 * f - 0.5);
     float2 w12 = w1 + w2, m = (c + w2 / w12) / size, a = (c - 1) / size, b = (c + 2) / size;
-    float4 r = float4(T.SampleLevel(S, m, 0).rgb, 1) * w12.x * w12.y
-             + float4(T.SampleLevel(S, float2(m.x, a.y), 0).rgb, 1) * w12.x * w0.y + float4(T.SampleLevel(S, float2(a.x, m.y), 0).rgb, 1) * w0.x * w12.y
-             + float4(T.SampleLevel(S, float2(b.x, m.y), 0).rgb, 1) * w3.x * w12.y + float4(T.SampleLevel(S, float2(m.x, b.y), 0).rgb, 1) * w12.x * w3.y;
-    return max(r.rgb / r.a, 0);
+    float4 r = float4(enc(T.SampleLevel(S, m, 0).rgb), 1) * w12.x * w12.y
+             + float4(enc(T.SampleLevel(S, float2(m.x, a.y), 0).rgb), 1) * w12.x * w0.y + float4(enc(T.SampleLevel(S, float2(a.x, m.y), 0).rgb), 1) * w0.x * w12.y
+             + float4(enc(T.SampleLevel(S, float2(b.x, m.y), 0).rgb), 1) * w3.x * w12.y + float4(enc(T.SampleLevel(S, float2(m.x, b.y), 0).rgb), 1) * w12.x * w3.y;
+    return max(r.rgb / r.a, HDR == 2 ? min(enc(T.SampleLevel(S, m, 0).rgb), 0) : 0); // en scRGB un negativo es un color más vivo, no un error
 }
 
 // HUD: píxeles pegados a la pantalla que el flujo arrastraría con el fondo. Letras y líneas finas pesan menos
@@ -212,20 +226,20 @@ float far(float3 a, float3 b) { float3 d = abs(a - b); return max(d.r, max(d.g, 
 [numthreads(8, 8, 1)] void Hud(uint3 id : SV_DispatchThreadID) {
     float2 p = id.xy + 0.5;
     static const float2 R[8] = { {-2,0}, {2,0}, {0,-2}, {0,2}, {-12,-12}, {12,-12}, {-12,12}, {12,12} };
-    float3 a = T0[id.xy].rgb, z = T1[id.xy].rgb;
+    float3 a = enc(T0[id.xy].rgb), z = enc(T1[id.xy].rgb);
     // Con todo el entorno casi parado no hay nada que proteger. El flujo propio no vale: sobre un HUD grande ya es cero.
     float fast = 0; float2 v = 0; // el movimiento más rápido del entorno: el del fondo si esto es HUD
     [unroll] for (uint j = 0; j < 4; j++) { float2 f = flowLin(F0, p + R[j] * 16); if (length(f) > fast) { fast = length(f); v = f; } }
     float still = far(a, z);
-    float ida = far(a, T1.SampleLevel(S, (p + flowLin(F0, p)) / size, 0).rgb), vuelta = far(z, T0.SampleLevel(S, (p + flowLin(F1, p)) / size, 0).rgb), moved = min(ida, vuelta);
+    float ida = far(a, enc(T1.SampleLevel(S, (p + flowLin(F0, p)) / size, 0).rgb)), vuelta = far(z, enc(T0.SampleLevel(S, (p + flowLin(F1, p)) / size, 0).rgb)), moved = min(ida, vuelta);
     if (fast <= 2 || still > moved + 0.01) { OutL[id.xy] = 0; return; }
     // A 12 px se ve el interior de barras y letras gruesas, pero también el de un objeto que pasa por delante. Para contarlo
     // como HUD, ni el flujo de aquí ni el del entorno, a medio camino, deben explicar el píxel.
-    float otro = min(max(ida, vuelta), far(T0.SampleLevel(S, (p - v / 2) / size, 0).rgb, T1.SampleLevel(S, (p + v / 2) / size, 0).rgb));
+    float otro = min(max(ida, vuelta), far(enc(T0.SampleLevel(S, (p - v / 2) / size, 0).rgb), enc(T1.SampleLevel(S, (p + v / 2) / size, 0).rgb)));
     float g = 0; // contraste con el mismo vecino en los dos cuadros: si cambia de lado, es algo fino que pasa por aquí
     [unroll] for (uint i = 0; i < 8; i++) {
         float2 q = (p + R[i]) / size; // con enteros, el compilador de Wine lee otro vecino
-        g = max(g, min(far(a, T0.SampleLevel(S, q, 0).rgb), far(z, T1.SampleLevel(S, q, 0).rgb)) * (i < 4 ? 1 : saturate((otro - still) / 0.03 - 1)));
+        g = max(g, min(far(a, enc(T0.SampleLevel(S, q, 0).rgb)), far(z, enc(T1.SampleLevel(S, q, 0).rgb))) * (i < 4 ? 1 : saturate((otro - still) / 0.03 - 1)));
     }
     OutL[id.xy] = saturate(2 - still / (0.2 * opt * g + 1e-4)) * saturate((g - still) * opt / 0.06 - 0.5) * saturate(fast / 2 - 1);
 }
@@ -264,26 +278,26 @@ float far(float3 a, float3 b) { float3 d = abs(a - b); return max(d.r, max(d.g, 
     float2 f = flowLin(F0, p), b = -flowLin(F1, p);
     bool good = false; float4 acc = 0, sum[3]; float2 done[3]; uint i, j; // lo ya calculado: los 2 primeros y el último distinto
     [unroll] for (i = 0; i < 3; i++) { done[i] = 1e9; sum[i] = 0; }
-    float hud = M[id.xy]; float3 fijo = lerp(T0[id.xy].rgb, T1[id.xy].rgb, t);
-    if (hud > 0.99) { OutC[id.xy] = float4(fijo, 1); return; }
+    float hud = M[id.xy]; float3 fijo = lerp(enc(T0[id.xy].rgb), enc(T1[id.xy].rgb), t);
+    if (hud > 0.99) { OutC[id.xy] = float4(dec(fijo), 1); return; }
     float4 lay = L[uint2(p * cells()) / 2] * (size / lumaSize).xyxy;
     if (any(lay != 0)) {
         float2 bg = lay.xy, v = lay.zw, a = p - t * v, z = p + (1 - t) * v; float3 e = 0;
         [unroll] for (j = 0; j < 5; j++) {
-            float3 A = T0.SampleLevel(S, (a + D[j]) / size, 0).rgb, Z = T1.SampleLevel(S, (z + D[j]) / size, 0).rgb;
-            e += float3(dot(abs(A - Z), 1.0 / 15), dot(abs(A - T1.SampleLevel(S, (a + bg + D[j]) / size, 0).rgb), 1.0 / 15), dot(abs(Z - T0.SampleLevel(S, (z - bg + D[j]) / size, 0).rgb), 1.0 / 15));
+            float3 A = enc(T0.SampleLevel(S, (a + D[j]) / size, 0).rgb), Z = enc(T1.SampleLevel(S, (z + D[j]) / size, 0).rgb);
+            e += float3(dot(abs(A - Z), 1.0 / 15), dot(abs(A - enc(T1.SampleLevel(S, (a + bg + D[j]) / size, 0).rgb)), 1.0 / 15), dot(abs(Z - enc(T0.SampleLevel(S, (z - bg + D[j]) / size, 0).rgb)), 1.0 / 15));
         }
-        if (e.x < 1 && min(e.y, e.z) - 2 * e.x > 0.015) { OutC[id.xy] = float4(lerp(lerp(sharp(T0, a), sharp(T1, z), t), fijo, hud), 1); return; }
+        if (e.x < 1 && min(e.y, e.z) - 2 * e.x > 0.015) { OutC[id.xy] = float4(dec(lerp(lerp(sharp(T0, a), sharp(T1, z), t), fijo, hud)), 1); return; }
         // Si no, es fondo; y si los dos cuadros no coinciden, uno lo tiene tapado: vale el que se parece a su alrededor
         a = p - t * bg; z = p + (1 - t) * bg;
         if (all(a > 0 && a < size && z > 0 && z < size)) {
-            float3 A = T0.SampleLevel(S, a / size, 0).rgb, Z = T1.SampleLevel(S, z / size, 0).rgb; float2 r = v - bg, d = 0;
+            float3 A = enc(T0.SampleLevel(S, a / size, 0).rgb), Z = enc(T1.SampleLevel(S, z / size, 0).rgb); float2 r = v - bg, d = 0;
             [unroll] for (j = 0; j < 6; j++) {
                 float2 o = r * float(int(j) < 3 ? int(j) - 3 : int(j) - 2) / 4;
-                d += float2(dot(abs(A - T0.SampleLevel(S, (a + o) / size, 0).rgb), 1.0 / 18), dot(abs(Z - T1.SampleLevel(S, (z + o) / size, 0).rgb), 1.0 / 18));
+                d += float2(dot(abs(A - enc(T0.SampleLevel(S, (a + o) / size, 0).rgb)), 1.0 / 18), dot(abs(Z - enc(T1.SampleLevel(S, (z + o) / size, 0).rgb)), 1.0 / 18));
             }
             float m = dot(abs(A - Z), 1.0 / 3);
-            if (m > 0.06 && abs(d.x - d.y) > 0.5 * m) { OutC[id.xy] = float4(lerp(d.x < d.y ? sharp(T0, a) : sharp(T1, z), fijo, hud), 1); return; }
+            if (m > 0.06 && abs(d.x - d.y) > 0.5 * m) { OutC[id.xy] = float4(dec(lerp(d.x < d.y ? sharp(T0, a) : sharp(T1, z), fijo, hud)), 1); return; }
         }
     }
     // Cada píxel prueba 11 movimientos y los promedia según su coste; elegir solo uno mete ruido. Con FG_Performance, solo 3.
@@ -307,7 +321,7 @@ float far(float3 a, float3 b) { float3 d = abs(a - b); return max(d.r, max(d.g, 
         c *= seen; // el HUD tapa el fondo y no viaja con él
         float e = 0;
         [unroll] for (j = 0; j < 5; j++)
-            e += dot(abs(T0.SampleLevel(S, (a + D[j]) / size, 0).rgb - T1.SampleLevel(S, (z + D[j]) / size, 0).rgb), 1.0 / 15);
+            e += dot(abs(enc(T0.SampleLevel(S, (a + D[j]) / size, 0).rgb) - enc(T1.SampleLevel(S, (z + D[j]) / size, 0).rgb)), 1.0 / 15);
         // peso con cola larga: si nada encaja, se promedian todos en vez de elegir uno por píxel y dejar motas
         float k = 0.01 / (lerp(0.3 + 0.5 * (1 - max(c.x, c.y)), e, c.x * c.y) + (i < 10 ? 0.002 : 0) + 0.01);
         k *= k;
@@ -317,5 +331,5 @@ float far(float3 a, float3 b) { float3 d = abs(a - b); return max(d.r, max(d.g, 
         if (i < 2) good = e < 0.012 && c.x * c.y > 0.99;
         acc += sum[j] = float4((w.x * sharp(T0, a) + w.y * sharp(T1, z)) / (w.x + w.y), 1) * k;
     }
-    OutC[id.xy] = float4(lerp(acc.rgb / acc.a, fijo, hud), 1);
+    OutC[id.xy] = float4(dec(lerp(acc.rgb / acc.a, fijo, hud)), 1);
 }

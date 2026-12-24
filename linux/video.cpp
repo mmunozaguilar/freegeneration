@@ -1,5 +1,5 @@
-// Pasa un vídeo crudo por freegeneration: video W H flowScale M [rendimiento 0|1] [umbral HUD 0-1] < base.rgba > salida.rgba
-// Por cada cuadro de entrada (RGBA8) escribe M-1 generados y el real; el primero sale tal cual.
+// Pasa un vídeo crudo por freegeneration: video W H flowScale M [rendimiento 0|1] [umbral HUD 0-1] [HDR 0|1|2] < base.rgba > salida.rgba
+// HDR: 1 = HDR10 en RGB10A2, 2 = scRGB en RGBA16F. Por cada cuadro de entrada (RGBA8 en SDR) escribe M-1 generados y el real; el primero sale tal cual.
 #include "interpolator_vk.h"
 #include <cstdio>
 #include <cstdlib>
@@ -8,9 +8,9 @@
 static void check(VkResult r, const char* what) { if (r != VK_SUCCESS) { fprintf(stderr, "%s: VkResult %d\n", what, r); exit(1); } }
 
 int main(int argc, char** argv) {
-    if (argc < 5) { fputs("uso: video W H flowScale M [rendimiento] [umbral HUD] < entrada > salida\n", stderr); return 1; }
-    const uint32_t W = atoi(argv[1]), H = atoi(argv[2]); const int M = atoi(argv[4]); const float fs = atof(argv[3]);
-    if (W < 64 || H < 64 || M < 2 || M > 4 || !(fs >= 0.25f && fs <= 1)) { fputs("tamaño, flowScale o multiplicador no válidos\n", stderr); return 1; }
+    if (argc < 5) { fputs("uso: video W H flowScale M [rendimiento] [umbral HUD] [HDR] < entrada > salida\n", stderr); return 1; }
+    const uint32_t W = atoi(argv[1]), H = atoi(argv[2]); const int M = atoi(argv[4]); const float fs = atof(argv[3]); const uint32_t hdr = argc > 7 ? atoi(argv[7]) : 0;
+    if (W < 64 || H < 64 || M < 2 || M > 4 || hdr > 2 || !(fs >= 0.25f && fs <= 1)) { fputs("tamaño, flowScale o multiplicador no válidos\n", stderr); return 1; }
 
     VkApplicationInfo app{ VK_STRUCTURE_TYPE_APPLICATION_INFO }; app.apiVersion = VK_API_VERSION_1_1;
     VkInstanceCreateInfo ii{ VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO }; ii.pApplicationInfo = &app;
@@ -34,8 +34,8 @@ int main(int argc, char** argv) {
     double gpuMs = 0; int frames = 0;
     {
         Interpolator ip;
-        check(ip.init(f, dev, mp, VK_FORMAT_R8G8B8A8_UNORM, W, H, fs), "init");
-        const VkDeviceSize size = (VkDeviceSize)W * H * 4;
+        check(ip.init(f, dev, mp, hdr == 2 ? VK_FORMAT_R16G16B16A16_SFLOAT : hdr ? VK_FORMAT_A2B10G10R10_UNORM_PACK32 : VK_FORMAT_R8G8B8A8_UNORM, W, H, fs, {}, hdr), "init");
+        const VkDeviceSize size = (VkDeviceSize)W * H * (hdr == 2 ? 8 : 4);
         VkBuffer buf; VkDeviceMemory mem; unsigned char* map; // [0] entrada y cuadro real, [1…] generados
         VkBufferCreateInfo bi{ VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO }; bi.size = size * M; bi.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
         check(vkCreateBuffer(dev, &bi, nullptr, &buf), "búfer");

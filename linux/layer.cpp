@@ -49,6 +49,11 @@ struct Instance {
 #undef X
 };
 
+// Modo de HDR para Interpolator::init, o -1 si no se sabe tratar.
+static int hdrMode(VkColorSpaceKHR c) {
+    return c == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR ? 0 : c == VK_COLOR_SPACE_HDR10_ST2084_EXT ? 1 : c == VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT ? 2 : -1;
+}
+
 struct Swap;
 struct Device {
     VkDevice h; VkPhysicalDevice pd; Instance* in; PFN_vkGetDeviceProcAddr gdpa; PFN_vkSetDeviceLoaderData setLoader;
@@ -140,7 +145,7 @@ struct Swap {
 
     VkResult init(const VkSwapchainCreateInfoKHR& ci, VkFormat fmt) {
         ip.reset(new Interpolator);
-        FG_VK(ip->init(f, d->h, d->mp, fmt, w, h, scale, d->families));
+        FG_VK(ip->init(f, d->h, d->mp, fmt, w, h, scale, d->families, hdrMode(ci.imageColorSpace)));
         virt.resize(std::max(ci.minImageCount, 3u));
         for (uint32_t i = 0; i < virt.size(); i++) {
             VkImageCreateInfo ii{ VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO };
@@ -597,7 +602,7 @@ static const char* unsupported(Device* d, const VkSwapchainCreateInfoKHR& ci, co
     VkBool32 ok = VK_FALSE; d->in->GetPhysicalDeviceSurfaceSupportKHR(d->pd, d->fam, ci.surface, &ok);
     if (ci.imageExtent.width < 64 || ci.imageExtent.height < 64) return "la ventana del juego es demasiado pequeña";
     if (ci.imageArrayLayers != 1 || ci.flags) return "el juego usa una pantalla especial (3D o protegida)";
-    if (ci.imageColorSpace != VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) return "el juego está en HDR; ponlo en SDR en sus opciones de imagen"; // el algoritmo solo está probado en SDR
+    if (hdrMode(ci.imageColorSpace) < 0) return "el juego usa un tipo de HDR que no es HDR10 ni scRGB; ponlo en SDR en sus opciones de imagen";
     if ((fp.optimalTilingFeatures & need) != need) return "el formato de color del juego no es compatible";
     if (!(caps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_DST_BIT)) return "la pantalla no admite copias";
     if (!ok) return "la tarjeta no deja mostrar cuadros desde su cola de cómputo";

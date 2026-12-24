@@ -55,7 +55,7 @@ Para corregirlo, «Juego con anticheat» en la ventana, o `FG_Inside=0` (por fue
 
 - **En juegos en línea, compruébelo usted:** reconoce los anticheats corrientes (EasyAntiCheat, BattlEye, GameGuard, EQU8, XIGNCODE…) por el nombre
   de sus archivos, y CS2, TF2, Dota 2 y Overwatch 2 por su número. Uno propio con otro nombre no lo ve, y cargar una capa en ese juego podría costarle la cuenta.
-- Dentro vale para juegos de 64 bits en Vulkan o con Proton (D3D11 y D3D12), sin HDR. Si no puede con el juego, a los 10 segundos entra por fuera;
+- Dentro vale para juegos de 64 bits en Vulkan o con Proton (D3D11 y D3D12), en SDR o en HDR (HDR10 y scRGB). Si no puede con el juego, a los 10 segundos entra por fuera;
   en ese caso no limita los FPS: marque «Juego con anticheat» y los limitará la próxima vez.
 - Por dentro limita sola los FPS del juego a la mitad de los Hz de la pantalla (a un tercio con 3x…) y quita el `fps_limit` de MangoHud, que contaría los generados.
 - Ctrl+Alt+S y los cambios en vivo funcionan igual de las dos formas.
@@ -93,7 +93,7 @@ Se escriben delante del comando, como los de LSFG. Da igual usar mayúsculas o m
 - `freegeneration 3` y `freegeneration 2 %command%` siguen valiendo: son atajos de `FG_Multiplier`.
 - **En Windows** son variables de entorno del programa que carga la DLL y se leen al cargarla: `set FG_Multiplier=3` antes de `host.exe`.
 
-Opciones de LSFG que aquí no existen: HDR y fp16, versión del algoritmo, DLL y *shaders* propios, y las
+Opciones de LSFG que aquí no existen: fp16, versión del algoritmo, DLL y *shaders* propios, y las
 que tocan la presentación del juego (`PACING_MODE`, `OVERRIDE_PRESENT_MODE`, `DEDICATED_PRESENT`, `GPU_HEADROOM`…).
 `TARGET_CAP` lo cubre el tope de MangoHud de arriba.
 
@@ -343,6 +343,10 @@ Estas tablas son de la versión del 22-dic-2026, anterior a la actual.
 - Fallan más las partículas, transparencias, niebla oscura junto al borde y líneas finas repetidas.
 - Si la tarjeta tarda más de 5 segundos en responder, freegeneration se apaga y el juego sigue sin interpolar hasta reiniciarlo; la ventana de ajustes dice el motivo.
   Probado con vkcube y atascos provocados en la gráfica integrada, no con un cuelgue real. Si el atasco cae dentro del controlador al presentar, manda el controlador.
-- No hay HDR, pantalla completa exclusiva ni elección de GPU en portátiles con dos.
+- HDR solo por dentro en Linux; por fuera y en Windows sigue siendo SDR. HLG y Dolby Vision no se admiten y la ventana de ajustes lo dice.
+  Probado con un programa mínimo en un KDE virtual de 60 Hz (gráfica integrada, 640x360): HDR10 y scRGB pasan de 27 a 54 fps. Sin probar con un juego ni con una pantalla HDR.
+  En 12 escenas el parecido con el cuadro real es como en SDR (borde: SDR 28,9 dB en objetos y 30,8 en cámara; HDR10 27,4 y 31,3; scRGB 28,3 y 32,3), pero las barras finas repetidas sobre fondo quieto salen peor (31,5 dB en SDR, 29,1 en HDR10 y 24,7 en scRGB).
+  Coste en la RX 9070 XT a 1440p: HDR10 igual que SDR (hasta +0,02 ms por cuadro generado); scRGB, +0,17 a +0,25 ms.
+- No hay pantalla completa exclusiva ni elección de GPU en portátiles con dos.
 - El HUD se detecta píxel a píxel por estar quieto y resaltar de lo que tiene a 2 o 12 px. Si se mueve, es translúcido o apenas contrasta con el fondo, puede temblar.
 - Si la ventana lleva marco, el marco también se captura y se interpola.
