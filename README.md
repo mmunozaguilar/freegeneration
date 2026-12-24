@@ -132,7 +132,8 @@ Tiene 5 s para enfocar el juego, en ventana o sin bordes. Enter en la consola pa
 1. **Captura.** En Linux, KWin entrega solo la ventana del juego. En Windows, WGC con `CreateForWindow` entrega solo la ventana del juego. Desktop Duplication captura el
    escritorio completo, incluido nuestro overlay, y se realimentaría.
 2. **Flujo.** Pirámide de luminancia. En cada nivel, bloques de 8×8 cada 4 píxeles: búsqueda, dos pasos de
-   Lucas-Kanade y mediana 3×3. Se calcula en los dos sentidos. No es RAFT: una red neuronal costaría más GPU.
+   Lucas-Kanade y mediana 3×3. Si nada cercano encaja, prueba también 24 movimientos de zonas más lejanas del nivel anterior, porque una línea fina
+   no se ve en pequeño y heredaría el del fondo. Se calcula en los dos sentidos. No es RAFT: una red neuronal costaría más GPU.
 3. **Generación.** Cada píxel prueba 11 movimientos (quieto, los suyos y los de sus vecinos) y los promedia según
    su coste. Si los dos flujos no coinciden, el punto está tapado en un cuadro y el color sale del otro.
    Eso reduce los halos en los bordes. El color se lee con Catmull-Rom, que no ablanda la imagen como la lectura bilineal.
@@ -160,10 +161,14 @@ no en un monitor con un juego comercial.
 GPU por cuadro real en la 9070 XT (24 cuadros de vídeo): freegeneration **0,77 ms** (antes 1,37) y 0,59 con `FG_Performance=1` (antes 0,87).
 LSFG dio ~1,52 ms en una medida anterior con otra escena, en la que freegeneration daba 1,50. Se deja de probar movimientos cuando el primero
 ya encaja; en escenas que no encajan ahorra menos. En la gráfica integrada: 55,4 → 27,3 ms y 31,9 → 21,0.
+Todo esto es **anterior a la búsqueda lejana**, que en la integrada cuesta entre un 1,4 % (cámara lenta) y un 7 % más (cámara rápida); en la 9070 XT, sin medir.
 
-**Bordes finos** (dibujados sobre foto, 1440p 2x, media de 5 movimientos), PSNR en el borde / en el resto: antes 27,68 / 46,97, ahora **29,93 / 48,51**, LSFG
-26,15 / 43,32. Salían dentados porque una línea fina en movimiento lento se tomaba por HUD quieto. Con cámara muy rápida (60 px por cuadro) LSFG sigue
-ganando: 14,69 dB frente a 11,3.
+**Bordes finos** (dibujados sobre foto, 1440p 2x, media de 5 movimientos), PSNR en el borde / en el resto: antes 27,68 / 46,97, después 29,93 / 48,51, ahora **31,86 / 51,16**, LSFG
+26,15 / 43,32 (medido una vez, no repetido). Salían dentados porque una línea fina en movimiento lento se tomaba por HUD quieto. Con cámara muy rápida (60 px por cuadro) LSFG sigue
+ganando: 14,69 dB frente a 12,21 (antes 11,28).
+Lo último lo da la búsqueda lejana: el objeto que se cruza pasa de 24,81 a 31,94 dB en el borde. En vídeo real no cambia (43,96 → 43,97) y con
+`FG_Performance=1` también mejora de media, aunque dos casos pierden algo (−0,2 dB en el borde de un cruce; 2,7 puntos más de píxeles malos en un rebote).
+El umbral se eligió con estas mismas escenas.
 
 **Retraso añadido dentro del juego**, mediana en ms hasta que la imagen puede salir en un monitor FreeSync de 180 Hz. El monitor está simulado a partir de
 los instantes de entrega. De 1 a 4 tandas cortas por caso. **Medido antes de repartir los cuadros a partes iguales** (ver «Reparto» abajo):
@@ -302,7 +307,7 @@ Estas tablas son de la versión del 22-dic-2026, anterior a la actual.
   dentro del juego (cifras arriba).
 - **Elección automática:** el anticheat, probado con carpetas simuladas; el paso de dentro a por fuera, con un programa mínimo en un KWin virtual. Ningún juego con anticheat probado.
 - **Dentro del juego:** probado con vkcube y con programas mínimos de D3D11 y D3D12 en Wine, y a mano en Clair Obscur, sin medir. Nunca con un anticheat.
-- **Sin probar en Windows:** las mediciones de arriba son anteriores al detector de cambios de plano y al filtro Catmull-Rom. El algoritmo actual compila con mingw-w64 sin avisos y en Wine da casi lo mismo que Linux (71–73 dB, diferencia máxima de 1 nivel en el modo de serie), pero no se ha compilado con MSVC ni capturado un
+- **Sin probar en Windows:** las mediciones de arriba son anteriores al detector de cambios de plano y al filtro Catmull-Rom. El algoritmo actual compila con mingw-w64 sin avisos y en Wine da casi lo mismo que Linux (diferencia máxima de 2 niveles de 255 en tres escenas), pero no se ha compilado con MSVC ni capturado un
   juego real. Wine no tiene Windows Graphics Capture.
 - `FG_Adaptive` y los cambios en vivo están probados con vkcube a 20 fps en un KDE virtual de 60 Hz (gráfica integrada, 1280x720), no con un juego: adaptativo y 3x con `FG_Performance=1` dan 60 fps, 2x da 40. Con 3x sin `FG_Performance` esa gráfica no llega y se queda en 20.
 - Fallan más las partículas, transparencias, niebla oscura junto al borde y líneas finas repetidas.

@@ -82,6 +82,12 @@ float cost(float2 c, float2 v) {
             float k = cost(c, v) + (i ? 0.0005 : 0);
             if (k < bc) { bc = k; best = v; }
         }
+        // Nada encaja: probar lo que se mueve más lejos. Una línea fina no se ve en el nivel grueso y hereda el fondo.
+        if (scale > 1 && bc > 0.02) [loop] for (i = 0; i < 24; i++) {
+            float2 v = F0[clamp(int2((id.xy + 0.5) / scale + N[1 + i % 8] * float(2u << (i / 8))), 0, lim - 1)] * scale;
+            float k = cost(c, v) + 0.002;
+            if (k < bc) { bc = k; best = v; }
+        }
         float2 o = best;
         // la segunda vuelta (scale = 1) ya viene afinada, y a un vector que ya encaja le basta el subpíxel
         if (scale > 1 && bc > 0.006) [loop] for (i = 1; i < 9; i++) {
