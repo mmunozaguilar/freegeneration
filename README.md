@@ -161,7 +161,8 @@ no en un monitor con un juego comercial.
 GPU por cuadro real en la 9070 XT (24 cuadros de vídeo): freegeneration **0,77 ms** (antes 1,37) y 0,59 con `FG_Performance=1` (antes 0,87).
 LSFG dio ~1,52 ms en una medida anterior con otra escena, en la que freegeneration daba 1,50. Se deja de probar movimientos cuando el primero
 ya encaja; en escenas que no encajan ahorra menos. En la gráfica integrada: 55,4 → 27,3 ms y 31,9 → 21,0.
-Todo esto es **anterior a la búsqueda lejana**, que en la integrada cuesta entre un 1,4 % (cámara lenta) y un 7 % más (cámara rápida); en la 9070 XT, sin medir.
+Todo esto es **anterior a la búsqueda lejana**, que en la 9070 XT suma de 0,04 a 0,12 ms por cuadro real
+(mediana de 6 en 4 vídeos y 4 escenas dibujadas: de 0,66–0,88 a 0,70–0,94 ms; con `FG_Performance=1`, de 0,58–0,67 a 0,63–0,74). En la integrada, entre un 1,4 y un 7 % más.
 
 **Bordes finos** (dibujados sobre foto, 1440p 2x, media de 5 movimientos), PSNR en el borde / en el resto: antes 27,68 / 46,97, después 29,93 / 48,51, ahora **31,86 / 51,16**, LSFG
 26,15 / 43,32 (medido una vez, no repetido). Salían dentados porque una línea fina en movimiento lento se tomaba por HUD quieto. Con cámara muy rápida (60 px por cuadro) LSFG sigue
