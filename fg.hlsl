@@ -72,13 +72,24 @@ float cost(float2 c, float2 v) {
     return s / 32 + 0.1 * abs(m);
 }
 
+// Cuánto se distingue el parche de lo que hay a esa distancia en su propio cuadro: casi nada si el dibujo se repite
+float self(float2 c, float2 v) {
+    float s = 0;
+    LOOP64 for (uint i = 0; i < 32; i++) { uint y = i / 4, x = i % 4 * 2 + (y & 1); s += abs(P[y * 8 + x] - T0.SampleLevel(S, (c + v + float2(x, y) - 3.5) / lumaSize, 0).r); }
+    return s / 32;
+}
+
 [numthreads(8, 8, 1)] void Search(uint3 id : SV_DispatchThreadID) {
     float2 c = (id.xy + 0.5) * CELL; // centro de la celda en píxeles de luma
-    uint i;
+    static const float2 N[9] = { {0,0}, {-1,-1}, {1,-1}, {-1,1}, {1,1}, {0,-1}, {0,1}, {-1,0}, {1,0} };
+    uint i; float2 R[16];
     if (scale == 1) { // segunda vuelta: si los vecinos ya dicen lo mismo, no hay nada que corregir
         int2 lim; F0.GetDimensions(lim.x, lim.y);
         float2 v0 = F0[id.xy]; float dif = 0;
         [unroll] for (i = 0; i < 9; i++) dif = max(dif, distance(v0, F0[clamp(int2(id.xy) + int2(i % 3, i / 3) - 1, 0, lim - 1)]));
+        [unroll] for (i = 0; i < 16; i++) { // y lo que se mueve más lejos, para las barras repetidas
+            R[i] = F0[clamp(int2(id.xy) + int2(N[1 + i % 8] * (i < 8 ? 10 : 24)), 0, lim - 1)]; dif = max(dif, distance(v0, R[i]) - 0.5);
+        }
         if (dif < 0.5) { OutF[id.xy] = v0; return; }
     }
     float mean = 0; U = 0;
@@ -93,12 +104,22 @@ float cost(float2 c, float2 v) {
             if (k < bc) { bc = k; best = float2(x, y); }
         }
     } else {
-        static const float2 N[9] = { {0,0}, {-1,-1}, {1,-1}, {-1,1}, {1,1}, {0,-1}, {0,1}, {-1,0}, {1,0} };
         int2 lim; F0.GetDimensions(lim.x, lim.y);
         [loop] for (i = 0; i < 9; i++) {
             float2 v = F0[clamp(int2((id.xy + 0.5) / scale) + int2(N[i]), 0, lim - 1)] * scale;
             float k = cost(c, v) + (i ? 0.0005 : 0);
             if (k < bc) { bc = k; best = v; }
+        }
+        // Barras repetidas: saltar a la de al lado encaja casi igual. Entre empatados gana lo que se mueve alrededor.
+        if (scale == 1) {
+            float2 o = best; float bv = 1e9; uint j;
+            [loop] for (i = 0; i < 17; i++) { // el primero es el que ya está
+                float2 v = i ? R[i - 1] : o; float n = 0; bool dup = i && distance(v, o) < 1.5;
+                [unroll] for (j = 0; j < 16; j++) { bool q = distance(v, R[j]) < 1.5; n += q; dup = dup || (q && j + 1 < i); }
+                if (dup) continue;
+                float k = i ? cost(c, v) : bc, w = k - 0.06 * n / 16;
+                if (w < bv && (!i || self(c, v - o) < U)) { bv = w; bc = k; best = v; }
+            }
         }
         // Nada encaja: probar lo que se mueve más lejos. Una línea fina no se ve en el nivel grueso y hereda el fondo.
         if (scale > 1 && bc > 0.02) [loop] for (i = 0; i < 24; i++) {

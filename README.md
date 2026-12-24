@@ -178,6 +178,11 @@ Gana en 11 de 15. Detrás del objeto encajan a la vez el fondo y el propio objet
 - En una de las dos fotos empeora frente a lo de antes, de 0,8 a 8,9 dB en el borde, aunque sigue por encima de LSFG en 4 de 5. En vídeo real cambia de −0,7 a +0,2 dB.
 - Los umbrales se eligieron con estas mismas escenas.
 
+**Rejas y barandas** (barras cada 30–50 px, 6 escenas dibujadas, 24-dic-2026), PSNR en el borde / en el resto: antes 23,93 / 38,23, ahora **29,51 / 44,39**, LSFG 21,28 / 34,92.
+- El movimiento saltaba a la barra de al lado, que encaja casi igual. Ahora, si el dibujo se repite, gana el movimiento de lo que hay alrededor. En HDR mejora lo mismo.
+- Con barras cada 50 px y el fondo muy rápido sigue mal (16,56 dB; LSFG 14,69). El borde baja hasta 1,3 dB en algunas escenas (la peor, un cruce que parpadea 31,19 → 29,86). Vídeo real, igual (42,72 → 42,71).
+- Cuesta de 0,04 a 0,20 ms por cuadro real en la RX 9070 XT. **Con `FG_Performance=1` no actúa**: se queda en 22,62 / 36,98 en estas escenas, porque ese modo se salta la segunda vuelta.
+
 **Cambios de brillo** (16 escenas dibujadas), PSNR en el borde / en el resto: antes 18,04 / 24,65, ahora **21,72 / 28,59**, LSFG 17,92 / 26,21.
 - Fundidos y parpadeos: por ejemplo, un cruce que funde a negro pasa de 20,89 a 33,41 dB en el borde (LSFG 13,45).
 - Destellos, apagones y focos bruscos (9 de las 16): igual que antes e **igual que LSFG**. Se toman por corte y se enseña el cuadro real. Interpolarlos subía la media a 27,66 / 30,78,
@@ -345,7 +350,7 @@ Estas tablas son de la versión del 22-dic-2026, anterior a la actual.
   Probado con vkcube y atascos provocados en la gráfica integrada, no con un cuelgue real. Si el atasco cae dentro del controlador al presentar, manda el controlador.
 - HDR solo por dentro en Linux; por fuera y en Windows sigue siendo SDR. HLG y Dolby Vision no se admiten y la ventana de ajustes lo dice.
   Probado con un programa mínimo en un KDE virtual de 60 Hz (gráfica integrada, 640x360): HDR10 y scRGB pasan de 27 a 54 fps. Sin probar con un juego ni con una pantalla HDR.
-  En 12 escenas el parecido con el cuadro real es como en SDR (borde: SDR 28,9 dB en objetos y 30,8 en cámara; HDR10 27,4 y 31,3; scRGB 28,3 y 32,3), pero las barras finas repetidas sobre fondo quieto salen peor (31,5 dB en SDR, 29,1 en HDR10 y 24,7 en scRGB).
+  En 12 escenas el parecido con el cuadro real es como en SDR (borde: SDR 28,9 dB en objetos y 30,8 en cámara; HDR10 27,4 y 31,3; scRGB 28,3 y 32,3), pero las líneas finas sobre fondo quieto salen peor (31,5 dB en SDR, 29,1 en HDR10 y 24,7 en scRGB).
   Coste en la RX 9070 XT a 1440p: HDR10 igual que SDR (hasta +0,02 ms por cuadro generado); scRGB, +0,17 a +0,25 ms.
 - No hay pantalla completa exclusiva ni elección de GPU en portátiles con dos.
 - El HUD se detecta píxel a píxel por estar quieto y resaltar de lo que tiene a 2 o 12 px. Si se mueve, es translúcido o apenas contrasta con el fondo, puede temblar.
