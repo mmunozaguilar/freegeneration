@@ -133,7 +133,8 @@ Tiene 5 s para enfocar el juego, en ventana o sin bordes. Enter en la consola pa
    escritorio completo, incluido nuestro overlay, y se realimentaría.
 2. **Flujo.** Pirámide de luminancia. En cada nivel, bloques de 8×8 cada 4 píxeles: búsqueda, dos pasos de
    Lucas-Kanade y mediana 3×3. Si nada cercano encaja, prueba también 24 movimientos de zonas más lejanas del nivel anterior, porque una línea fina
-   no se ve en pequeño y heredaría el del fondo. Se calcula en los dos sentidos. No es RAFT: una red neuronal costaría más GPU.
+   no se ve en pequeño y heredaría el del fondo. Se calcula en los dos sentidos.
+   El cambio medio de luz de cada bloque casi no cuenta, así que un fundido no se confunde con movimiento. No es RAFT: una red neuronal costaría más GPU.
 3. **Generación.** Cada píxel prueba 11 movimientos (quieto, los suyos y los de sus vecinos) y los promedia según
    su coste. Si los dos flujos no coinciden, el punto está tapado en un cuadro y el color sale del otro.
    Eso reduce los halos en los bordes. El color se lee con Catmull-Rom, que no ablanda la imagen como la lectura bilineal.
@@ -173,9 +174,19 @@ El umbral se eligió con estas mismas escenas.
 **Cámara rápida con algo fino delante** (fondo a 45–85 px por cuadro, 15 escenas dibujadas), PSNR en el borde / en el resto: antes 21,41 / 40,65, ahora **24,14 / 42,43**, LSFG 23,45 / 38,74.
 Gana en 11 de 15. Detrás del objeto encajan a la vez el fondo y el propio objeto, y se elegía mal; la pasada `Layers` separa las dos capas por zona. Lo que cuesta y lo que no arregla:
 - GPU por cuadro real en la 9070 XT: de 0,70–0,94 a 0,81–1,15 ms; con `FG_Performance=1`, de 0,64–0,74 a 0,74–1,00.
-- LSFG sigue ganando con la cámara más rápida y ciertas separaciones entre barras (la peor: 14,07 frente a 23,55 dB), y en un vídeo con fundido de brillo (32,87 frente a 38,14 en toda la imagen).
+- LSFG sigue ganando con la cámara más rápida y ciertas separaciones entre barras (la peor: 14,07 frente a 23,55 dB), y en un vídeo con fundido de brillo (cifras abajo).
 - En una de las dos fotos empeora frente a lo de antes, de 0,8 a 8,9 dB en el borde, aunque sigue por encima de LSFG en 4 de 5. En vídeo real cambia de −0,7 a +0,2 dB.
 - Los umbrales se eligieron con estas mismas escenas.
+
+**Cambios de brillo** (16 escenas dibujadas), PSNR en el borde / en el resto: antes 18,04 / 24,65, ahora **21,72 / 28,59**, LSFG 17,92 / 26,21.
+- Fundidos y parpadeos: por ejemplo, un cruce que funde a negro pasa de 20,89 a 33,41 dB en el borde (LSFG 13,45).
+- Destellos, apagones y focos bruscos (9 de las 16): igual que antes e **igual que LSFG**. Se toman por corte y se enseña el cuadro real. Interpolarlos subía la media a 27,66 / 30,78,
+  pero dejaba manchas de luz a la vista y estropeaba el HUD, así que se descartó.
+- LSFG sigue ganando en el vídeo real con fundido (35,11 frente a 38,14 dB; antes 32,87) y en un HUD fijo con cámara rápida: 24,24 frente a 30,78 dB si además funde a negro, 30,36 frente a 33,20 sin fundido.
+- 19 vídeos reales: 42,56 → 42,73 dB (LSFG 41,76). Las 15 escenas rápidas: 24,14 / 42,43 → 25,94 / 42,43, aunque tres pierden entre 2 y 4 dB en el borde.
+  Los 6 bordes finos: 30,05 / 49,60 → 30,37 / 49,17; con `FG_Performance=1` pierden algo (28,41 / 47,02 → 28,18 / 46,19).
+- GPU por cuadro real en la 9070 XT: de 0,83–1,22 a 0,93–1,34 ms; con `FG_Performance=1`, de 0,70–1,03 a 0,79–1,13.
+- Ajustado con estas mismas escenas. Sin medir en un juego real.
 
 **Retraso añadido dentro del juego**, mediana en ms hasta que la imagen puede salir en un monitor FreeSync de 180 Hz. El monitor está simulado a partir de
 los instantes de entrega. De 1 a 4 tandas cortas por caso. **Medido antes de repartir los cuadros a partes iguales** (ver «Reparto» abajo):
@@ -314,7 +325,7 @@ Estas tablas son de la versión del 22-dic-2026, anterior a la actual.
   dentro del juego (cifras arriba).
 - **Elección automática:** el anticheat, probado con carpetas simuladas; el paso de dentro a por fuera, con un programa mínimo en un KWin virtual. Ningún juego con anticheat probado.
 - **Dentro del juego:** probado con vkcube y con programas mínimos de D3D11 y D3D12 en Wine, y a mano en Clair Obscur, sin medir. Nunca con un anticheat.
-- **Sin probar en Windows:** las mediciones de arriba son anteriores al detector de cambios de plano y al filtro Catmull-Rom. El algoritmo actual compila con mingw-w64 sin avisos y en Wine da casi lo mismo que Linux (diferencia máxima de 2 niveles de 255 en tres escenas), pero no se ha compilado con MSVC ni capturado un
+- **Sin probar en Windows:** las mediciones de arriba son anteriores al detector de cambios de plano y al filtro Catmull-Rom. El algoritmo actual compila con mingw-w64 sin avisos y en Wine da casi lo mismo que Linux (diferencia media de 0,045 niveles de 255 o menos en cuatro escenas; en píxeles sueltos llega a 129), pero no se ha compilado con MSVC ni capturado un
   juego real. Wine no tiene Windows Graphics Capture.
 - `FG_Adaptive` y los cambios en vivo están probados con vkcube a 20 fps en un KDE virtual de 60 Hz (gráfica integrada, 1280x720), no con un juego: adaptativo y 3x con `FG_Performance=1` dan 60 fps, 2x da 40. Con 3x sin `FG_Performance` esa gráfica no llega y se queda en 20.
 - Fallan más las partículas, transparencias, niebla oscura junto al borde y líneas finas repetidas.

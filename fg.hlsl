@@ -46,14 +46,16 @@ static float P[64]; // parche 8x8 del origen, una lectura por píxel
 static float U;     // coste de caer fuera de pantalla: la mitad del contraste del parche
 
 float cost(float2 c, float2 v) {
-    float s = 0;
-    LOOP64 for (uint i = 0; i < 32; i++) { // en ajedrez: la mitad de lecturas y casi la misma puntería
+    float d[32], s = 0, m = 0; uint i;
+    LOOP64 for (i = 0; i < 32; i++) { // en ajedrez: la mitad de lecturas y casi la misma puntería
         uint y = i / 4, x = i % 4 * 2 + (y & 1);
         float2 uv = (c + v + float2(x, y) - 3.5) / lumaSize;
         // fuera de pantalla no hay prueba: coste fijo, y así manda el vector heredado del nivel grueso
-        s += all(uv == saturate(uv)) ? abs(P[y * 8 + x] - T1.SampleLevel(S, uv, 0).r) : U;
+        d[i] = all(uv == saturate(uv)) ? P[y * 8 + x] - T1.SampleLevel(S, uv, 0).r : 9;
+        m += d[i] < 9 ? d[i] / 32 : 0;
     }
-    return s / 32;
+    LOOP64 for (i = 0; i < 32; i++) s += d[i] < 9 ? abs(d[i] - m) : U;
+    return s / 32 + 0.1 * abs(m);
 }
 
 [numthreads(8, 8, 1)] void Search(uint3 id : SV_DispatchThreadID) {
@@ -113,12 +115,14 @@ float cost(float2 c, float2 v) {
     }
     float inv = 1 / (H.x * H.z - H.y * H.y);
     [loop] for (uint n = 0; n < (opt ? 1u : 2u); n++) {
-        float2 b = 0;
+        float2 b = 0; float3 e = 0;
         LOOP64 for (i = 0; i < 64; i++) {
             uint x = i % 8, y = i / 8;
             float2 g = float2(P[min(x + 1, 7) + y * 8] - P[max(x, 1) - 1 + y * 8], P[x + min(y + 1, 7) * 8] - P[x + (max(y, 1) - 1) * 8]) * 0.5;
-            b += g * (T1.SampleLevel(S, (c + best + float2(x, y) - 3.5) / lumaSize, 0).r - P[i]);
+            float d = T1.SampleLevel(S, (c + best + float2(x, y) - 3.5) / lumaSize, 0).r - P[i];
+            b += g * d; e += float3(g, d);
         }
+        b -= e.xy * e.z / 64; // sin el cambio de brillo del parche
         float2 v = best - clamp(float2(H.z * b.x - H.y * b.y, H.x * b.y - H.y * b.x) * inv, -1, 1);
         float k = cost(c, v);
         if (k < bc) { bc = k; best = v; }
