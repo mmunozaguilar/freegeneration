@@ -179,7 +179,7 @@ class Backend(QObject):
         if "colors" not in g:
             g["colors"] = palette(g["file"], g["name"])
             if g["logo"] and not readable(QUrl(g["logo"]).toLocalFile(), g["colors"]["base"]): g["logo"] = ""
-        if "seen" not in g:  # limpio, anticheat o desconocido: el mismo examen que al abrir el juego
+        if "seen" not in g:  # limpio, anticheat o desconocido: el mismo examen que al abrir el juego; solo para avisar
             g["seen"] = subprocess.run([COMMAND, "anticheat", self.dirs.get(g["key"], ""), g["key"]], capture_output=True, text=True).stdout.strip() if Path(COMMAND).exists() else ""
         self.key, self.index, self.seen = g["key"], i, g["seen"]
         self.read()
@@ -189,7 +189,7 @@ class Backend(QObject):
         def number(name, default, low, high):
             try: return min(max(float(p.get(name, default)), low), high)
             except ValueError: return default  # escrito a mano: «auto» o una errata
-        self.p = {"FG_INSIDE": int(number("FG_INSIDE", self.seen == "limpio", 0, 1)), "FG_MULTIPLIER": int(number("FG_MULTIPLIER", 2, 1, 4)),
+        self.p = {"FG_INSIDE": int(number("FG_INSIDE", 0, 0, 1)), "FG_MULTIPLIER": int(number("FG_MULTIPLIER", 2, 1, 4)),
                   "FG_FPS_LIMIT": int(number("FG_FPS_LIMIT", 0, 0, 1000)), "FG_ADAPTIVE": int(number("FG_ADAPTIVE", 0, 0, 2)),
                   "FG_TARGET_FPS": int(number("FG_TARGET_FPS", 0, 0, 1000)), "FG_PERFORMANCE": int(number("FG_PERFORMANCE", 0, 0, 1)), "FG_SMOOTH": int(number("FG_SMOOTH", 0, 0, 1)),
                   "FG_FLOW_SCALE": number("FG_FLOW_SCALE", 0.5, 0.25, 1), "FG_UI_THRESHOLD": number("FG_UI_THRESHOLD", 0.5, 0, 1),
@@ -211,7 +211,6 @@ class Backend(QObject):
     def store(self):
         old, new = load(self.key), self.values()
         if "FG_FREESYNC" not in old and self.p["FG_FREESYNC"] == freesync(): del new["FG_FREESYNC"]  # sin tocarlo, sigue al ajuste general
-        if self.p["FG_INSIDE"] == (self.seen == "limpio"): del new["FG_INSIDE"]; old.pop("FG_INSIDE", 0)  # lo que saldría solo no se fija: si el juego estrena anticheat, se nota
         try: save(self.key, old | new)  # conserva lo que la ventana no enseña, como FG_LOG
         except OSError as e: self.say(f"No se pudo guardar: {e}"); return
         self.changed.emit()
@@ -221,7 +220,7 @@ class Backend(QObject):
         if running() != self.key: self.say(f"{done}. Vale al abrir el juego."); return
         env = {k: v for k, v in os.environ.items() if not k.upper().startswith("FG_")}
         r = subprocess.run([COMMAND], env=env | {k: v for k, v in self.values().items() if k not in ONLY_AT_START}, capture_output=True, text=True)
-        self.say(f"{done} y aplicado. El anticheat, MangoHud y el límite por fuera cambian al volver a abrir el juego." if r.returncode == 0
+        self.say(f"{done} y aplicado. Dentro o por fuera, MangoHud y el límite por fuera cambian al volver a abrir el juego." if r.returncode == 0
                  else f"{done}, pero no se aplicó al juego abierto: {r.stderr.strip()}")
 
     @pyqtSlot()
@@ -250,11 +249,10 @@ class Backend(QObject):
 
     @pyqtProperty(str, notify=changed)
     def why(self):
-        """De dónde sale el interruptor del anticheat."""
+        """Qué arriesga el interruptor de ir dentro."""
         if not self.p: return ""
-        if self.p["FG_INSIDE"] != (self.seen == "limpio"):
-            return "Cuidado: este juego trae anticheat y puede costarle la cuenta." if self.seen == "anticheat" else "Puesto por usted."
-        return {"limpio": "No se ha encontrado ninguno.", "anticheat": "Encontrado: freegeneration no entra en el juego."}.get(self.seen, "No se puede comprobar. Apáguelo si no lleva: tendrá menos retraso.")
+        if self.seen == "anticheat": return "Cuidado: este juego trae anticheat y puede costarle la cuenta." if self.p["FG_INSIDE"] else "Este juego trae anticheat: déjelo apagado."
+        return "Menos retraso. No lo use en juegos en línea: puede costarle la cuenta."
 
     @pyqtProperty("QVariantMap", notify=told)
     def live(self): return self._live

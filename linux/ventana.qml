@@ -383,8 +383,8 @@ ApplicationWindow {
         }
 
         Toggle {
-            width: parent.width - x; key: "FG_INSIDE"; inverted: true
-            text: "Juego con anticheat"; note: backend.why
+            width: parent.width - x; key: "FG_INSIDE"
+            text: "Dentro del juego"; note: backend.why
         }
     }
 
@@ -484,7 +484,7 @@ ApplicationWindow {
                 Toggle { width: parent.width; key: "FG_ADAPTIVE"; on: 2; off: 1; text: "Generar solo los que falten"; note: "El juego va a todo lo que pueda y Auto completa el resto." }
             }
             Toggle { width: parent.width; key: "FG_MANGOHUD"; text: "Abrir con MangoHud" }
-            Toggle { width: parent.width; key: "FG_FREESYNC"; inverted: true; enabled: !win.p.FG_INSIDE; text: "Apagar FreeSync al interpolar"; note: "Solo con anticheat." }
+            Toggle { width: parent.width; key: "FG_FREESYNC"; inverted: true; enabled: !win.p.FG_INSIDE; text: "Apagar FreeSync al interpolar"; note: "Solo por fuera." }
             Row {
                 spacing: 10 * win.u
                 PlainButton { text: "Copiar línea para Steam"; onClicked: backend.copy() }

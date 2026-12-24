@@ -50,15 +50,15 @@ l FG_Inside=1 MANGOHUD=1 MANGOHUD_CONFIG=read_cfg,fps_limit=72 ./freegeneration 
 l FREEGENERATION=1 ./freegeneration sh -c "$Q" > "$t/o"; es "por fuera la capa duerme" "$(cat "$t/o")" "[] [] "
 l FG_Inside=0 MANGOHUD=1 ./freegeneration sh -c "$Q" > "$t/o"; es "FG_Inside=0" "$(cut -c1-5 "$t/o") $(grep -o 'fps_limit=[0-9]*' "$t/o") $(ahora)" "[] [] fps_limit=90 "
 
-# Sin decir nada: dentro, salvo anticheat o duda
+# Sin decir nada, por fuera; dentro solo si se pide
 j="$t/Un juego"; mkdir -p "$j/bin"; : > "$j/bin/juego.exe"; : > "$j/bin/oceaca.dat"; I='echo "[$FREEGENERATION]"'
 a() { rm -f "$t/avisos" "$t/auto"; l STEAM_COMPAT_INSTALL_PATH="$j" SteamGameId=99 "$@" ./freegeneration sh -c "$I" > "$t/o"; sleep 0.2; echo "$(cat "$t/o") $(ahora) $(grep -c anticheat "$t/avisos" 2>/dev/null) $(grep -c juego "$t/auto" 2>/dev/null)"; }
-es "limpio, dentro, con fuera de reserva" "$(a X=1)" "[1] FG_INSIDE=1  1"; es "auto a mano" "$(a FG_Inside=AUTO)" "[1] FG_INSIDE=1  1"; es "0 manda" "$(a FG_Inside=0)" "[]   1"; es "solo por dentro" "$(a FG_Inside=solo | sed "s/ [^ ]*$//")" "[1] FG_INSIDE=1 "; [ -s "$t/auto" ] && es "solo no arranca fuera" si no
-es "carpeta que no existe" "$(a STEAM_COMPAT_INSTALL_PATH=/no/existe)" "[]   1"; es "sin carpeta" "$(a STEAM_COMPAT_INSTALL_PATH=)" "[]   1"; es "CS2 por su número" "$(a SteamGameId=730)" "[]  1 1"
-mkdir "$j/cerrada"; chmod 0 "$j/cerrada"; es "carpeta que no se deja leer" "$(a X=1)" "[]   1"; chmod 700 "$j/cerrada"
+es "sin decir nada, por fuera" "$(a X=1)" "[]   1"; es "auto ya no vale, por fuera" "$(a FG_Inside=auto)" "[]  0 1"; es "dentro si se pide, con fuera de reserva" "$(a FG_Inside=1)" "[1] FG_INSIDE=1  1"; es "0 manda" "$(a FG_Inside=0)" "[]   1"; es "solo por dentro" "$(a FG_Inside=solo | sed "s/ [^ ]*$//")" "[1] FG_INSIDE=1 "; [ -s "$t/auto" ] && es "solo no arranca fuera" si no
+es "sin carpeta" "$(a STEAM_COMPAT_INSTALL_PATH= FG_Inside=1)" "[1] FG_INSIDE=1  1"; es "CS2 por su número" "$(a SteamGameId=730 FG_Inside=1)" "[1] FG_INSIDE=1 1 1"
+mkdir "$j/cerrada"; chmod 0 "$j/cerrada"; es "carpeta que no se deja leer" "$(./freegeneration anticheat "$j" 99)" desconocido; chmod 700 "$j/cerrada"
 mv "$c/freegeneration.json" "$t/capa"; es "sin capa, por fuera y sin queja" "$(a X=1)" "[]   1"; mv "$t/capa" "$c/freegeneration.json"
 for f in EasyAntiCheat/EasyAntiCheat_EOS_Setup.exe BattlEye/BEService_x64.exe start_protected_game.exe EAAntiCheat.GameServiceLauncher.exe anti-cheat/x GameGuard.des bin/equ8_conf.json; do
-  mkdir -p "$(dirname "$j/$f")"; : > "$j/$f"; es "anticheat $f" "$(a X=1)" "[]  1 1"; es "1 manda y avisa" "$(a FG_Inside=1)" "[1] FG_INSIDE=1 1 1"
+  mkdir -p "$(dirname "$j/$f")"; : > "$j/$f"; es "anticheat $f" "$(a X=1)" "[]   1"; es "1 manda y avisa" "$(a FG_Inside=1)" "[1] FG_INSIDE=1 1 1"
   rm "$j/$f"; rmdir "$(dirname "$j/$f")" 2>/dev/null; done
 es "limpio otra vez" "$(./freegeneration anticheat "$j" 99)" limpio
 
@@ -111,9 +111,9 @@ put(); assert feet() == normal
 def click(name):
     item = next(c for c in win.findChildren(QQuickItem) if c.isVisible() and c.property("text") == name and c.metaObject().indexOfSignal("clicked()") >= 0)
     QTest.mouseClick(win, Qt.MouseButton.LeftButton, pos=item.mapToScene(QPointF(item.width() / 2, item.height() / 2)).toPoint())
-assert b.seen == "limpio" and b.why == "Puesto por usted."  # el perfil 42 dice 0
-click("Juego con anticheat"); assert b.p["FG_INSIDE"] == 1 and "ninguno" in b.why; b.store(); assert "FG_INSIDE" not in v.load("42")  # lo que saldría solo no se fija
-click("Juego con anticheat"); click("Gastar menos GPU"); assert b.p["FG_INSIDE"] == 0 and b.p["FG_PERFORMANCE"] == 0; b.store(); assert v.load("42")["FG_INSIDE"] == "0"
+assert b.seen == "limpio" and "en línea" in b.why  # que no se encuentre anticheat no promete nada
+click("Dentro del juego"); assert b.p["FG_INSIDE"] == 1; b.store(); assert v.load("42")["FG_INSIDE"] == "1"
+click("Dentro del juego"); click("Gastar menos GPU"); assert b.p["FG_INSIDE"] == 0 and b.p["FG_PERFORMANCE"] == 0; b.store(); assert v.load("42")["FG_INSIDE"] == "0"
 click("Suavizar (más retraso)"); assert b.p["FG_SMOOTH"] == 1
 click("+"); assert b.p["FG_FPS_LIMIT"] == 51
 click("Maximizar"); assert win.visibility() == v.QWindow.Visibility.Maximized; click("Restaurar"); assert win.visibility() == v.QWindow.Visibility.Windowed  # sin barra de título, los botones son suyos
@@ -125,14 +125,14 @@ b.pick(0); b.set("FG_FREESYNC", 0); b.store(); assert v.load("42")["FG_FREESYNC"
 b.set("FG_FREESYNC", 1); b.store(); assert v.load("42")["FG_FREESYNC"] == "1"  # tocado, se queda
 b.set("FG_MULTIPLIER", 1); b.set("FG_ADAPTIVE", 1); assert not b.rate["free"]  # Auto sí pone límite
 b.set("FG_ADAPTIVE", 2); assert not b.rate["free"] and "Usted ve hasta" in b.rate["text"]; b.store(); assert v.load("42")["FG_ADAPTIVE"] == "2"  # y con 2 por dentro lo pone la capa
-b.forget(); assert not (v.PROFILES / "42").exists() and b.p["FG_MULTIPLIER"] == 2 and b.p["FG_INSIDE"] == 1 and not b.rate["free"]
-b.set("FG_INSIDE", 0); assert b.rate["free"]
+b.forget(); assert not (v.PROFILES / "42").exists() and b.p["FG_MULTIPLIER"] == 2 and b.p["FG_INSIDE"] == 0
+assert b.rate["free"]
 b.set("FG_INSIDE", 1); hz = round(app.primaryScreen().refreshRate()); assert b.rate["real"] == int(hz * 0.98 / 2) and b.rate["shown"] == 2 * b.rate["real"], b.rate
 b.set("FG_MULTIPLIER", 4); b.set("FG_FPS_LIMIT", hz // 2); r = b.rate; assert (r["real"], r["shown"]) == (hz // 4, hz // 4 * 4) and "frena" in r["note"], r  # nunca promete más que la pantalla
 b.set("FG_SMOOTH", 1); r = b.rate; assert (r["real"], r["shown"]) == (hz // 2, hz) and r["note"] and "frena" not in r["note"], r
 b.forget(); (v.PROFILES / "42").write_text("FG_MULTIPLIER=dos\nFG_FPS_LIMIT=auto\n\nbasura\n"); b.pick(0); assert b.p["FG_MULTIPLIER"] == 2 and b.p["FG_FPS_LIMIT"] == 0
-(v.HOME / ".local/share/Steam/steamapps/common/Cuarenta y dos/EasyAntiCheat").mkdir(); b2 = v.Backend(); assert b2.p["FG_INSIDE"] == 0 and "Encontrado" in b2.why; b2.set("FG_INSIDE", 1); assert "Cuidado" in b2.why; b2.timer.stop()
-mine = next(i for i, g in enumerate(b2.games) if g["name"] == "Mío"); b2.pick(mine); assert b2.p["FG_INSIDE"] == 0 and "comprobar" in b2.why
+(v.HOME / ".local/share/Steam/steamapps/common/Cuarenta y dos/EasyAntiCheat").mkdir(); b2 = v.Backend(); assert b2.p["FG_INSIDE"] == 0 and "apagado" in b2.why; b2.set("FG_INSIDE", 1); assert "Cuidado" in b2.why; b2.timer.stop()
+mine = next(i for i, g in enumerate(b2.games) if g["name"] == "Mío"); b2.pick(mine); assert b2.p["FG_INSIDE"] == 0 and "en línea" in b2.why
 for h in range(0, 360, 5):  # cualquier arte da colores que se leen
     img = v.QImage(48, 32, v.QImage.Format.Format_RGB32); img.fill(v.QColor.fromHsv(h, 255, 255)); c = v.palette(img, "")
     assert min(v.contrast(c[k], c["raised"]) for k in ("text", "soft")) >= 4.5 and v.contrast(c["accent"], c["base"]) >= 4.5, h
