@@ -84,7 +84,7 @@ if python3 -c 'import PyQt6.QtQuick' 2>/dev/null; then # la ventana, sin mostrar
   l SteamGameId=42 ./freegeneration sleep 30 & sleep 0.5
   cat > "$t/v.py" <<'PY'
 import sys; sys.path.insert(0, "."); sys.dont_write_bytecode = True
-import ventana as v
+import ventana as v; from PyQt6.QtGui import QWindow; v.QWindow = QWindow
 from PyQt6.QtCore import QObject, QPointF, Qt
 from PyQt6.QtQuick import QQuickItem
 from PyQt6.QtTest import QTest
@@ -104,6 +104,7 @@ click("Juego con anticheat"); assert b.p["FG_INSIDE"] == 1 and "ninguno" in b.wh
 click("Juego con anticheat"); click("Gastar menos GPU"); assert b.p["FG_INSIDE"] == 0 and b.p["FG_PERFORMANCE"] == 0; b.store(); assert v.load("42")["FG_INSIDE"] == "0"
 click("Suavizar (más retraso)"); assert b.p["FG_SMOOTH"] == 1
 click("+"); assert b.p["FG_FPS_LIMIT"] == 51
+click("Maximizar"); assert win.visibility() == v.QWindow.Visibility.Maximized; click("Restaurar"); assert win.visibility() == v.QWindow.Visibility.Windowed  # sin barra de título, los botones son suyos
 b.set("FG_FLOW_SCALE", 0.3); b.set("FG_MULTIPLIER", 4); b.pick(1)  # cambiar de juego guarda lo pendiente
 p = v.load("42"); assert p["FG_FLOW_SCALE"] == "0.3" and p["FG_MULTIPLIER"] == "4" and p["FG_LOG"] == "1" and p["FG_FPS_LIMIT"] == "51" and p["FG_SMOOTH"] == "1", p
 live = (v.CACHE / "ajustes").read_text().split(); assert "FG_MULTIPLIER=4" in live and "FG_FLOW_SCALE=0.3" in live, live  # y lo aplica al juego abierto

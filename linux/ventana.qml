@@ -26,12 +26,14 @@ ApplicationWindow {
     title: "freegeneration"
     width: 1180; height: 760; minimumWidth: 900; minimumHeight: 580
     visible: true
+    flags: Qt.Window | Qt.FramelessWindowHint // sin barra de título: se mueve por el arte y se estira por los bordes
     color: base
     font.family: "Open Sans"; font.pixelSize: 15 * u
     palette.toolTipBase: raised; palette.toolTipText: ink; palette.windowText: ink; palette.text: ink; palette.buttonText: ink
 
     onClosing: contentItem.forceActiveFocus() // guarda el número a medio escribir
 
+    function grow() { visibility = visibility === Window.Windowed ? Window.Maximized : Window.Windowed }
     function skew(s) { return Qt.matrix4x4(1, s, 0, 0,  0, 1, 0, 0,  0, 0, 1, 0,  0, 0, 0, 1) }
 
     Shortcut { sequence: "F11"; onActivated: win.visibility = win.visibility === Window.FullScreen ? Window.Windowed : Window.FullScreen }
@@ -97,6 +99,15 @@ ApplicationWindow {
             Text { visible: text; text: toggle.note; color: win.soft; font.family: win.font.family; font.pixelSize: 13 * win.u; width: parent.width - parent.leftPadding; wrapMode: Text.Wrap }
         }
     }
+
+    component Corner: AbstractButton { // minimizar, maximizar y cerrar
+        id: corner
+        property bool closes
+        width: 44 * win.u; height: 34 * win.u; focusPolicy: Qt.TabFocus
+        Accessible.name: text
+        background: Rectangle { radius: 4 * win.u; color: !corner.hovered && !corner.down ? "transparent" : corner.closes ? "#c42b1c" : win.raised; Ring { on: corner.visualFocus; anchors.margins: 2 * win.u } }
+    }
+    component Stroke: Rectangle { anchors.centerIn: parent; width: 13 * win.u; height: Math.max(1, 1.4 * win.u); color: win.ink; antialiasing: true }
 
     component Step: AbstractButton {
         id: step
@@ -230,9 +241,23 @@ ApplicationWindow {
             }
         }
 
-        // leyenda y juego abierto
+        DragHandler { target: null; onActiveChanged: if (active) win.startSystemMove() }
+        TapHandler { onDoubleTapped: win.grow() }
+
+        // botones de la ventana, leyenda y juego abierto
         Rectangle {
+            id: chrome
             anchors { right: parent.right; top: parent.top; topMargin: 24 * win.u; rightMargin: 40 * win.u }
+            width: frame.width; height: 34 * win.u; radius: 4 * win.u; color: Qt.alpha(win.base, 0.86)
+            Row {
+                id: frame
+                Corner { text: "Minimizar"; onClicked: win.showMinimized(); Stroke {} }
+                Corner { text: win.visibility === Window.Windowed ? "Maximizar" : "Restaurar"; onClicked: win.grow(); Stroke { height: width; color: "transparent"; border.color: win.ink; border.width: Math.max(1, 1.4 * win.u) } }
+                Corner { text: "Cerrar"; closes: true; onClicked: win.close(); Stroke { width: 17 * win.u; rotation: 45 } Stroke { width: 17 * win.u; rotation: -45 } }
+            }
+        }
+        Rectangle {
+            anchors { right: chrome.left; top: parent.top; topMargin: 24 * win.u; rightMargin: 10 * win.u }
             width: legend.width + 28 * win.u; height: 34 * win.u; radius: 4 * win.u; color: Qt.alpha(win.base, 0.86)
             Row {
                 id: legend
@@ -413,6 +438,23 @@ ApplicationWindow {
             spacing: 10 * win.u
             PlainButton { visible: !backend.steam.ok; strong: true; text: "Copiar línea para Steam"; onClicked: backend.copy() }
             PlainButton { text: "Más ajustes"; onClicked: more.open() }
+        }
+    }
+
+    Repeater { // bordes y esquinas para estirar la ventana
+        model: [Qt.TopEdge, Qt.BottomEdge, Qt.LeftEdge, Qt.RightEdge, Qt.TopEdge | Qt.LeftEdge, Qt.TopEdge | Qt.RightEdge, Qt.BottomEdge | Qt.LeftEdge, Qt.BottomEdge | Qt.RightEdge]
+        MouseArea {
+            required property int modelData
+            readonly property bool l: modelData & Qt.LeftEdge
+            readonly property bool r: modelData & Qt.RightEdge
+            readonly property bool t: modelData & Qt.TopEdge
+            readonly property bool b: modelData & Qt.BottomEdge
+            readonly property bool both: (l || r) && (t || b)
+            visible: win.visibility === Window.Windowed
+            width: both ? 14 : l || r ? 6 : win.width; height: both ? 14 : t || b ? 6 : win.height
+            x: r ? win.width - width : 0; y: b ? win.height - height : 0
+            cursorShape: both ? (l === t ? Qt.SizeFDiagCursor : Qt.SizeBDiagCursor) : l || r ? Qt.SizeHorCursor : Qt.SizeVerCursor
+            onPressed: win.startSystemResize(modelData)
         }
     }
 
