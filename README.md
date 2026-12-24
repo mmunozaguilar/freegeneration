@@ -318,6 +318,8 @@ Estas tablas son de la versión del 22-dic-2026, anterior a la actual.
   juego real. Wine no tiene Windows Graphics Capture.
 - `FG_Adaptive` y los cambios en vivo están probados con vkcube a 20 fps en un KDE virtual de 60 Hz (gráfica integrada, 1280x720), no con un juego: adaptativo y 3x con `FG_Performance=1` dan 60 fps, 2x da 40. Con 3x sin `FG_Performance` esa gráfica no llega y se queda en 20.
 - Fallan más las partículas, transparencias, niebla oscura junto al borde y líneas finas repetidas.
+- Si la tarjeta tarda más de 5 segundos en responder, freegeneration se apaga y el juego sigue sin interpolar hasta reiniciarlo; la ventana de ajustes dice el motivo.
+  Probado con vkcube y atascos provocados en la gráfica integrada, no con un cuelgue real. Si el atasco cae dentro del controlador al presentar, manda el controlador.
 - No hay HDR, pantalla completa exclusiva ni elección de GPU en portátiles con dos.
 - El HUD se detecta píxel a píxel por estar quieto y resaltar. Si se mueve, es translúcido o apenas contrasta con el fondo, puede temblar.
 - Si la ventana lleva marco, el marco también se captura y se interpola.

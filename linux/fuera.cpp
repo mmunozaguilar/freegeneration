@@ -32,8 +32,10 @@
 
 static int64_t now() { return std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now().time_since_epoch()).count(); } // CLOCK_MONOTONIC, como PipeWire y KWin
 #define LOG(...) (fprintf(stderr, "freegeneration: " __VA_ARGS__), fputc('\n', stderr))
+static void tell(const char* file, const char* why) { if (FILE* f = fopen(cache(file).c_str(), "w")) { fprintf(f, "%s\n", why); fclose(f); } } // lo enseña la ventana
 [[noreturn]] static void die(const char* fmt, ...) {
-    va_list a; va_start(a, fmt); fputs("freegeneration: ", stderr); vfprintf(stderr, fmt, a); fputc('\n', stderr); va_end(a);
+    char why[512]; va_list a; va_start(a, fmt); vsnprintf(why, sizeof why, fmt, a); va_end(a);
+    LOG("%s", why); tell("fallo", why);
     exit(1); // el compositor retira la capa y el juego sigue
 }
 #define VK(x) do { VkResult r_ = (x); if (r_ < 0) die("Vulkan %d en %s", r_, #x); } while (0)
@@ -184,7 +186,10 @@ static void submit(VkCommandBuffer c, VkSemaphore before, VkSemaphore after, VkF
     VK(f.ResetFences(dev, 1, &done));
     VK(f.QueueSubmit(queue, 1, &si, done));
 }
-static void wait(VkFence x) { VK(f.WaitForFences(dev, 1, &x, VK_TRUE, UINT64_MAX)); }
+static void wait(VkFence x) { // con tope: si la GPU se atasca, este proceso se va y el juego sigue
+    const VkResult r = f.WaitForFences(dev, 1, &x, VK_TRUE, 5'000'000'000); VK(r);
+    if (r == VK_TIMEOUT) die("la tarjeta tardó más de 5 segundos en responder; reinicia el juego para volver a intentarlo");
+}
 
 static void initVulkan() {
     const char* ie[] = { VK_KHR_SURFACE_EXTENSION_NAME, VK_KHR_WAYLAND_SURFACE_EXTENSION_NAME };
@@ -640,7 +645,10 @@ static Window* waitFor(int game) {
         Window* now = nullptr;
         for (auto& i : windows) if (active(i) && i.w >= 640 && i.hh >= 360 && ofGame(i.pid, game)) now = &i;
         still = !byLayer() && now && now == last && now->w == w && now->hh == h ? still + 1 : 0;
-        if (still == (settings().inside ? 20 : 4)) return now; // por dentro, 10 s de margen a la capa: solo entra si ella no puede (HDR, OpenGL, 32 bits)
+        if (still == (settings().inside ? 20 : 4)) {
+            if (settings().inside && access(cache("motivo").c_str(), F_OK)) tell("motivo", "por dentro no llegó a arrancar; casi siempre es porque el juego usa OpenGL o es de 32 bits");
+            return now;
+        } // por dentro, 10 s de margen a la capa: solo entra si ella no puede (HDR, OpenGL, 32 bits)
         if ((last = now)) { w = now->w; h = now->hh; }
     }
 }
@@ -679,6 +687,7 @@ int main(int argc, char** argv) { // sin argumentos: el atajo; «--juego PID»: 
     if (argc != 2) freesyncRestore(); // por si el PC se apagó a medias; ya con el candado
     if (!target && argc == 2) exit(0); // se cerró mientras se reiniciaba
     if (!target) die("no hay ventana activa");
+    unlink(cache("fallo").c_str());
     if (outputOf(*target) == nullptr || target->w < 64) die("la ventana no se puede capturar");
 
     mainLoop = pw_main_loop_new(nullptr);

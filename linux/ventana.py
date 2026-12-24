@@ -123,6 +123,16 @@ def running():
 
 # ---------------------------------------------------------------- lo que ve ventana.qml
 
+def why_not(fps):
+    """Lo que dejaron escrito la capa («motivo») y la versión externa («fallo») si algo no puede ser."""
+    def read(name):
+        try: return (CACHE / name).read_text().strip().rstrip(".")
+        except OSError: return ""
+    if (CACHE / "dentro").exists() or fps == "apagado": return ""
+    if fps: return f"Va por fuera del juego, con algo más de retraso: {w}." if (w := read("motivo")) else ""
+    return f"No está generando cuadros: {w}." if (w := read("fallo") or read("motivo")) else ""
+
+
 class Backend(QObject):
     changed = pyqtSignal()  # perfil o juego elegido
     listed = pyqtSignal()
@@ -159,7 +169,7 @@ class Backend(QObject):
         if key:
             try: fps = (CACHE / "fps").read_text().strip()
             except OSError: pass
-        live = {"key": key or "", "fps": fps}
+        live = {"key": key or "", "fps": fps, "why": why_not(fps) if key else ""}
         if live != self._live: self._live = live; self.told.emit()
 
     @pyqtSlot(int)

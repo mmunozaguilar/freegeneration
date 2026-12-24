@@ -428,8 +428,9 @@ ApplicationWindow {
         height: 58 * win.u; visible: win.any
         Text {
             anchors { left: parent.left; right: buttons.left; rightMargin: 20 * win.u; verticalCenter: parent.verticalCenter }
-            text: backend.message || backend.steam.text
-            color: backend.message || !backend.steam.ok ? win.ink : win.soft; font.family: win.font.family; font.pixelSize: 14 * win.u; wrapMode: Text.Wrap; maximumLineCount: 2; elide: Text.ElideRight
+            readonly property string why: backend.live.key === win.game.key ? backend.live.why : ""
+            text: backend.message || why || backend.steam.text
+            color: backend.message || why || !backend.steam.ok ? win.ink : win.soft; font.family: win.font.family; font.pixelSize: 14 * win.u; wrapMode: Text.Wrap; maximumLineCount: 2; elide: Text.ElideRight
             Accessible.role: Accessible.StatusBar; Accessible.name: text
         }
         Row {

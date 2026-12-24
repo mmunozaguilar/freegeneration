@@ -41,9 +41,9 @@ es "marca del juego" "$a" "$b"; es "enciende solo, entorno limpio" "$(cat "$t/au
 l FG_Inside=1 ./freegeneration; es "FG_Inside solo al abrir" "$r $(ahora)" "2 "
 Q='echo "[$FREEGENERATION] [$FREEGENERATION_HZ] $MANGOHUD_CONFIG"'; rm -f "$t/auto" "$t/avisos"
 l FG_Inside=1 ./freegeneration sh -c "$Q" > "$t/o"; sleep 0.3; es "sin capa va por fuera y avisa" "$(cat "$t/o") $(grep -c instalar "$t/avisos") $(grep -c juego "$t/auto")" "[] []  1 1"
-c=$t/.local/share/vulkan/implicit_layer.d; mkdir -p "$c"; : > "$c/freegeneration.json"; rm -f "$t/auto"; : > "$t/.cache/freegeneration/parado"
+c=$t/.local/share/vulkan/implicit_layer.d; mkdir -p "$c"; : > "$c/freegeneration.json"; rm -f "$t/auto"; for f in parado motivo fallo; do : > "$t/.cache/freegeneration/$f"; done
 l FG_Inside=1 MANGOHUD=1 ./freegeneration sh -c "$Q" > "$t/o"; sleep 0.3
-es "dentro" "$(cut -c1-9 "$t/o") $(grep -o 'fps_limit=[0-9]*' "$t/o") $(grep -c juego "$t/auto")$(ls "$t/.cache/freegeneration/parado" 2>/dev/null)" "[1] [180] fps_limit=0 1"
+es "dentro" "$(cut -c1-9 "$t/o") $(grep -o 'fps_limit=[0-9]*' "$t/o") $(grep -c juego "$t/auto")$(cd "$t/.cache/freegeneration" && ls parado motivo fallo 2>/dev/null)" "[1] [180] fps_limit=0 1"
 l FG_Inside=1 MANGOHUD=1 MANGOHUD_CONFIG=read_cfg,fps_limit=72 ./freegeneration sh -c 'echo $FREEGENERATION_CAP ${MANGOHUD_CONFIG##*fps_limit=}' > "$t/o"; es "tope propio dentro" "$(cut -d, -f1 "$t/o")" "72 0"
 l FREEGENERATION=1 ./freegeneration sh -c "$Q" > "$t/o"; es "por fuera la capa duerme" "$(cat "$t/o")" "[] [] "
 l FG_Inside=0 MANGOHUD=1 ./freegeneration sh -c "$Q" > "$t/o"; es "FG_Inside=0" "$(cut -c1-5 "$t/o") $(grep -o 'fps_limit=[0-9]*' "$t/o") $(ahora)" "[] [] fps_limit=90 "
@@ -96,6 +96,16 @@ assert b.p["FG_MULTIPLIER"] == 3 and b.p["FG_FPS_LIMIT"] == 50 and b.p["FG_PERFO
 before = v.load("42"); b.pick(0); QTest.qWait(400); assert not b.timer.isActive() and v.load("42") == before  # mirar no cambia nada
 v.save("42", before | {"FG_LOG": "1"})
 win = engine.rootObjects()[0]
+def feet(): b.look(); return next(c.property("text") for c in win.findChildren(QQuickItem) if c.metaObject().indexOfProperty("why") >= 0)
+def put(**files):
+    for f in ("fps", "dentro", "motivo", "fallo"): (v.CACHE / f).unlink(missing_ok=True)
+    for f, x in files.items(): (v.CACHE / f).write_text(x)
+normal = feet(); put(motivo="usa HDR\n"); assert feet() == "No está generando cuadros: usa HDR."
+put(motivo="usa HDR\n", fallo="se atascó\n"); assert feet() == "No está generando cuadros: se atascó."
+put(motivo="usa HDR\n", fps="120 FPS\n"); assert "por fuera" in feet() and "usa HDR" in feet()
+put(motivo="usa HDR\n", fps="120 FPS\n", dentro=""); assert feet() == normal
+put(motivo="usa HDR\n", fps="apagado\n"); assert feet() == normal
+put(); assert feet() == normal
 def click(name):
     item = next(c for c in win.findChildren(QQuickItem) if c.isVisible() and c.property("text") == name and c.metaObject().indexOfSignal("clicked()") >= 0)
     QTest.mouseClick(win, Qt.MouseButton.LeftButton, pos=item.mapToScene(QPointF(item.width() / 2, item.height() / 2)).toPoint())

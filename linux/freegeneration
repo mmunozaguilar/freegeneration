@@ -92,7 +92,7 @@ fi
 printf '%s\n' "$a" | grep . > "$d/ajustes.nuevo"; mv "$d/ajustes.nuevo" "$d/ajustes" || exit 1
 [ "$juego" ] || exit 0
 export DISABLE_LSFGVK=1 # si no, interpolarían los dos
-rm -f "$d/fps" "$d/parado" "$d/dentro" # restos de un juego que se cerró a lo bruto
+rm -f "$d/fps" "$d/parado" "$d/dentro" "$d/motivo" "$d/fallo" # restos de un juego que se cerró a lo bruto
 hercios() { kscreen-doctor -j 2>/dev/null | python3 -c 'import json,sys
 o=min((o for o in json.load(sys.stdin)["outputs"] if o["enabled"]),key=lambda o:o["priority"])
 print(round(next(m["refreshRate"] for m in o["modes"] if m["id"]==o["currentModeId"])))' 2>/dev/null; }
