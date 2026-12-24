@@ -3,8 +3,8 @@
 Prototipo tipo Lossless Scaling: calcula flujo óptico en la GPU y presenta cuadros generados entre los reales.
 No lee memoria ni vectores del juego, no toca sus archivos y no elude anticheats.
 
-De serie va por fuera del juego en los dos sistemas: captura la ventana y dibuja encima, en una ventana transparente a los clics.
-No carga nada dentro del juego, salvo que lo pida en Linux con [`FG_Inside=1`](#dentro-del-juego). Aun así, algún anticheat puede rechazar ventanas superpuestas.
+En Windows va siempre por fuera del juego: captura la ventana y dibuja encima, en una ventana transparente a los clics.
+En Linux [elige solo](#dentro-o-por-fuera): dentro del juego, que tiene menos retraso, o por fuera si lleva anticheat. Aun así, algún anticheat puede rechazar ventanas superpuestas.
 
 - **Windows:** DLL con Windows Graphics Capture y D3D11.
 - **Linux:** programa aparte (`fuera`) para **KDE Plasma 6 en Wayland**, con la captura de KWin y Vulkan.
@@ -17,7 +17,7 @@ Necesita `cmake`, un compilador de C++, `glslang` y las cabeceras de Vulkan, Way
     fish linux/instalar.fish
 
 1. Abra el juego en ventana **sin bordes**, con los FPS limitados a Hz ÷ multiplicador (con MangoHud se limitan solos, ver abajo).
-2. Con `freegeneration %command%` en las opciones de lanzamiento de Steam **se enciende solo** cuando la ventana del juego lleva unos
+2. Con `freegeneration %command%` en las opciones de lanzamiento de Steam **se enciende solo**: dentro, desde el primer cuadro; por fuera, cuando la ventana del juego lleva unos
    2 segundos delante. **Ctrl+Alt+S** lo apaga y lo vuelve a encender; sirve también para programas abiertos sin esa línea.
 3. `FG_Multiplier=3 freegeneration` cambia el multiplicador en marcha. El resto, en [Ajustes](#ajustes).
 
@@ -45,16 +45,20 @@ solo y, si el juego está abierto, se aplica al momento. En Steam basta con esta
 Los perfiles son texto (`FG_X=valor`) en `~/.config/freegeneration/perfiles/`, con el número de Steam del juego o, sin Steam, el nombre del
 programa. Lo que diga la línea de Steam manda sobre el perfil. La ventana lee los archivos de Steam, pero no los cambia.
 
-### Dentro del juego
-`FG_Inside=1` carga freegeneration dentro del juego, como hace `lsfg-vk`, en vez de capturar la ventana. Tiene menos retraso y vale también a
-pantalla completa. Está apagado de serie.
+### Dentro o por fuera
+Lo decide `freegeneration` cada vez que se abre un juego, mirando los archivos de su carpeta de Steam:
 
-    MANGOHUD=1 FG_Inside=1 FG_Multiplier=2 ~/.local/bin/freegeneration %command%
+- **Sin anticheat:** se carga dentro del juego, como hace `lsfg-vk`. Menos retraso, y vale también a pantalla completa.
+- **Con anticheat, o si no puede mirar** (juegos añadidos a mano, sin Steam): va por fuera, y avisa si encontró uno.
 
-- **No lo use en juegos con anticheat:** carga una capa de Vulkan en el proceso del juego y podría costarle la cuenta.
-- Vale para juegos de 64 bits en Vulkan o con Proton (D3D11 y D3D12). Sin HDR. Solo se elige al abrir el juego.
-- Limita sola los FPS del juego a la mitad de los Hz de la pantalla (a un tercio con 3x…) y quita el `fps_limit` de MangoHud, que contaría los generados.
-- Ctrl+Alt+S y los cambios en vivo funcionan igual.
+Para corregirlo, «Juego con anticheat» en la ventana, o `FG_Inside=0` (por fuera) y `FG_Inside=1` (dentro) en la línea de Steam.
+
+- **En juegos en línea, compruébelo usted:** reconoce los anticheats corrientes (EasyAntiCheat, BattlEye, GameGuard, EQU8, XIGNCODE…) por el nombre
+  de sus archivos, y CS2, TF2, Dota 2 y Overwatch 2 por su número. Uno propio con otro nombre no lo ve, y cargar una capa en ese juego podría costarle la cuenta.
+- Dentro vale para juegos de 64 bits en Vulkan o con Proton (D3D11 y D3D12), sin HDR. Si no puede con el juego, a los 10 segundos entra por fuera;
+  en ese caso no limita los FPS: marque «Juego con anticheat» y los limitará la próxima vez.
+- Por dentro limita sola los FPS del juego a la mitad de los Hz de la pantalla (a un tercio con 3x…) y quita el `fps_limit` de MangoHud, que contaría los generados.
+- Ctrl+Alt+S y los cambios en vivo funcionan igual de las dos formas.
 
 No lo use a la vez que `lsfg-vk`: poner `freegeneration` en la línea de Steam lo desactiva para ese juego, sin tocar nada más.
 KWin solo deja capturar a programas declarados en un `.desktop`; el instalador crea el suyo en `~/.local/share`.
@@ -76,7 +80,7 @@ Se escriben delante del comando, como los de LSFG. Da igual usar mayúsculas o m
 | `FG_Adaptive` | 0 o 1 (0) | Elige solo el multiplicador, siempre entero, para acercarse al objetivo sin pasarlo |
 | `FG_Target_FPS` | `auto` o fps (`auto`) | Objetivo de `FG_Adaptive`. `auto` = Hz de la pantalla |
 | `FG_Smooth` | 0 o 1 (0) | Solo Linux, por fuera y por dentro. Ritmo parejo y tirones más cortos, a cambio de [algo más de retraso](#suavizar) |
-| `FG_Inside` | 0 o 1 (0) | Solo Linux y solo en la línea que abre el juego. 1 = [dentro del juego](#dentro-del-juego). No usar con anticheat |
+| `FG_Inside` | `auto`, 0 o 1 (`auto`) | Solo Linux y solo al abrir el juego. 1 = dentro, 0 = por fuera, `auto` = [lo elige solo](#dentro-o-por-fuera). No use 1 con anticheat |
 | `FG_FPS_Limit` | `auto` o fps (`auto`) | Solo Linux. Tope del juego, sin contar los generados; manda sobre el `fps_limit` de MangoHud. Por fuera lo pone MangoHud (si no está activo, se carga sin dibujar nada) y solo vale al abrir el juego |
 | `FG_MangoHud` | 0 o 1 (0) | Solo Linux y solo al abrir el juego. 1 = como `MANGOHUD=1` |
 | `FG_FreeSync` | 0 o 1 | Solo Linux. 0 = apagarlo mientras interpola, 1 = no tocarlo. Sin ponerlo, manda `freegeneration freesync` |
@@ -90,7 +94,7 @@ Se escriben delante del comando, como los de LSFG. Da igual usar mayúsculas o m
 - **En Windows** son variables de entorno del programa que carga la DLL y se leen al cargarla: `set FG_Multiplier=3` antes de `host.exe`.
 
 Opciones de LSFG que aquí no existen: HDR y fp16, versión del algoritmo, DLL y *shaders* propios, y las
-que tocan la presentación del juego (`PACING_MODE`, `OVERRIDE_PRESENT_MODE`, `DEDICATED_PRESENT`, `GPU_HEADROOM`…), porque lo normal es ir por fuera.
+que tocan la presentación del juego (`PACING_MODE`, `OVERRIDE_PRESENT_MODE`, `DEDICATED_PRESENT`, `GPU_HEADROOM`…).
 `TARGET_CAP` lo cubre el tope de MangoHud de arriba.
 
 ## Windows: compilar y usar
@@ -117,7 +121,7 @@ Tiene 5 s para enfocar el juego, en ventana o sin bordes. Enter en la consola pa
 - `host.cpp`: cargador de ejemplo.
 - `test.cpp`: banco de calidad y tiempo de GPU.
 - `linux/fuera.cpp`: el programa de Linux: captura, ritmo y ventana encima.
-- `linux/layer.cpp`: la capa de Vulkan de `FG_Inside=1`. Duerme si no se pide.
+- `linux/layer.cpp`: la capa de Vulkan que va dentro del juego. Duerme si el lanzador no la despierta. Mientras trabaja deja `~/.cache/freegeneration/dentro`, y `fuera` no entra.
 - `linux/interpolator_vk.h`: las mismas pasadas de `interpolator.h`, en Vulkan.
 - `linux/video.cpp` y `probar.fish`: interpolan un vídeo.
 - `linux/ventana.py` y `ventana.qml`: la ventana de ajustes (datos y aspecto).
@@ -296,7 +300,8 @@ Estas tablas son de la versión del 22-dic-2026, anterior a la actual.
 ## Límites conocidos
 - **Linux:** solo KDE Plasma en Wayland. Probado a mano en un juego comercial (Clair Obscur), sin medir. Sin probar en la TV ni con otra GPU. Por fuera añade más latencia que
   dentro del juego (cifras arriba).
-- **`FG_Inside`:** probado con vkcube y con programas mínimos de D3D11 y D3D12 en Wine, y a mano en Clair Obscur, sin medir. Nunca con un anticheat.
+- **Elección automática:** el anticheat, probado con carpetas simuladas; el paso de dentro a por fuera, con un programa mínimo en un KWin virtual. Ningún juego con anticheat probado.
+- **Dentro del juego:** probado con vkcube y con programas mínimos de D3D11 y D3D12 en Wine, y a mano en Clair Obscur, sin medir. Nunca con un anticheat.
 - **Sin probar en Windows:** las mediciones de arriba son anteriores al detector de cambios de plano y al filtro Catmull-Rom. El algoritmo actual compila con mingw-w64 sin avisos y en Wine da casi lo mismo que Linux (71–73 dB, diferencia máxima de 1 nivel en el modo de serie), pero no se ha compilado con MSVC ni capturado un
   juego real. Wine no tiene Windows Graphics Capture.
 - `FG_Adaptive` y los cambios en vivo están probados con vkcube a 20 fps en un KDE virtual de 60 Hz (gráfica integrada, 1280x720), no con un juego: adaptativo y 3x con `FG_Performance=1` dan 60 fps, 2x da 40. Con 3x sin `FG_Performance` esa gráfica no llega y se queda en 20.

@@ -18,12 +18,12 @@ FG_Target_FPS=auto|N    objetivo de FG_Adaptive; auto = Hz de la pantalla (auto)
 FG_FPS_Limit=auto|N     límite de fps del juego, sin contar los generados (auto)
 FG_MangoHud=0|1         1: abre el juego con MangoHud. Solo al abrir el juego (0)
 FG_FreeSync=0|1         0: apagar FreeSync mientras interpola; 1: no tocarlo (según «freegeneration freesync»)
-FG_Inside=0|1           1: dentro del juego, con menos retraso; no lo use con anticheat. Solo al abrir el juego (0)
+FG_Inside=auto|0|1      1: dentro del juego, con menos retraso; no lo use con anticheat. 0: por fuera. auto: dentro, salvo anticheat o juego que no conoce. Solo al abrir el juego (auto)
 FG_Log=0|1              escribe medidas cada segundo en el registro del sistema (0)'
 fallo() { # en la terminal se para; con un juego detrás avisa y lo abre igual
   echo "freegeneration: $1" >&2
   [ "$juego" ] || exit 2
-  notify-send -a freegeneration freegeneration "$1" 2>/dev/null
+  (notify-send -a freegeneration freegeneration "$1" >/dev/null 2>&1 &) # suelto: si nadie atiende los avisos, tarda, y el juego no debe esperar
 }
 entre() { printf '%s\n' "$2" | grep -qE '^([0-9]+\.?[0-9]*|\.[0-9]+)$' && LC_ALL=C awk -v v="$2" -v a="$1" -v b="$3" 'BEGIN { exit !(v + 0 >= a && v + 0 <= b) }'; }
 ajuste() {
@@ -31,7 +31,8 @@ ajuste() {
   case $k in FG_PERFORMANCE_MODE|FG_PERF) k=FG_PERFORMANCE ;; FG_ADAPTIVE_FG) k=FG_ADAPTIVE ;; esac # como en LSFG
   case $k in
     FG_MULTIPLIER) case $v in [1-4]) ;; *) fallo "$1=$2 no vale: 1, 2, 3 o 4"; return ;; esac ;;
-    FG_PERFORMANCE|FG_SMOOTH|FG_ADAPTIVE|FG_FREESYNC|FG_INSIDE|FG_MANGOHUD|FG_LOG) case $v in 0|1) ;; true) v=1 ;; false) v=0 ;; *) fallo "$1=$2 no vale: 0 o 1"; return ;; esac ;;
+    FG_PERFORMANCE|FG_SMOOTH|FG_ADAPTIVE|FG_FREESYNC|FG_MANGOHUD|FG_LOG) case $v in 0|1) ;; true) v=1 ;; false) v=0 ;; *) fallo "$1=$2 no vale: 0 o 1"; return ;; esac ;;
+    FG_INSIDE) case $v in 0|1|auto) ;; true) v=1 ;; false) v=0 ;; *) fallo "$1=$2 no vale: auto, 0 o 1"; return ;; esac ;;
     FG_FLOW_SCALE) entre 0.25 "$v" 1 || { fallo "$1=$2 no vale: de 0.25 a 1"; return; } ;;
     FG_UI_THRESHOLD) entre 0 "$v" 1 || { fallo "$1=$2 no vale: de 0 a 1"; return; } ;;
     FG_TARGET_FPS) case $v in auto) ;; *[!0-9]*|'') fallo "$1=$2 no vale: auto o un número de fps"; return ;; *) entre 0 "$v" 1000 || { fallo "$1=$2 no vale: hasta 1000"; return; } ;; esac ;;
@@ -42,10 +43,19 @@ ajuste() {
   a=$(printf '%s\n' "$a" | grep -v "^$k="; echo "$k=$v")
 }
 valor() { printf '%s\n' "$a" | sed -n "s/^$1=//p"; }
+# ¿Trae anticheat? Por los archivos de su carpeta y, si lo lleva Steam o el propio juego, por su número: CS2, TF2, Dota 2, Overwatch 2.
+# shortcut: un anticheat propio con otro nombre no se ve; añadirlo aquí o usar FG_Inside=0
+examen() {
+  case $2 in 730|440|570|2357570) echo anticheat; return ;; esac
+  if [ -d "$1" ] && r=$(timeout 5 find "$1/" \( -iname '*anti?cheat*' -o -iname '*anticheat*' -o -iname 'battleye*' -o -iname 'beservice*' -o -iname 'beclient*' -o -iname 'start_protected_game*' \
+    -o -iname 'equ8*' -o -iname 'punkbuster*' -o -iname 'pbsvc*' -o -iname 'xigncode*' -o -iname 'xhunter*' -o -iname 'gameguard*' -o -iname 'nprotect*' -o -iname 'mhyprot*' -o -iname 'uncheater*' \) -print -quit 2>/dev/null)
+  then [ "$r" ] && echo anticheat || echo limpio; else echo desconocido; fi
+}
 
 n=
 case "$1" in
   freesync) if [ -e "$d/freesync" ]; then rm "$d/freesync" && echo "No se tocará FreeSync."; else : > "$d/freesync" && echo "Se apagará FreeSync mientras interpola y se devolverá al apagar. Vale desde el próximo encendido."; fi; exit ;;
+  anticheat) examen "$2" "$3"; exit ;; # lo pregunta la ventana
   ventana) exec python3 "$HOME/.local/lib/freegeneration/ventana.py" ;;
   -h|--help) echo "$uso"; exit ;;
   *[!0-9]*|'') ;;
@@ -68,15 +78,24 @@ fi
 for k in $nombres; do ajuste "$k" "$(printenv "$k")"; done
 [ "$n" ] && ajuste FG_Multiplier "$n"
 [ "$(valor FG_TARGET_FPS)" ] && [ "$(valor FG_ADAPTIVE)" != 1 ] && echo "freegeneration: FG_Target_FPS solo se usa con FG_Adaptive=1" >&2
+if [ "$juego" ]; then # dentro o por fuera se decide aquí, y así queda en «ajustes». Ante la duda, por fuera
+  capa=; [ -f "$HOME/.local/share/vulkan/implicit_layer.d/freegeneration.json" ] && capa=1
+  dentro=$(valor FG_INSIDE); visto=$(examen "$STEAM_COMPAT_INSTALL_PATH" "$clave")
+  case $dentro in
+    1) [ "$capa" ] || { fallo "FG_Inside: falta la capa, repita instalar.fish. Va por fuera"; dentro=; }
+      [ "$dentro$visto" = 1anticheat ] && fallo "Este juego trae anticheat y FG_Inside=1 lo abre por dentro: riesgo de expulsión. Quítelo de la línea de Steam" ;;
+    0) dentro= ;;
+    *) dentro=; case $visto in anticheat) fallo "Este juego trae anticheat: va por fuera" ;; limpio) dentro=$capa ;; esac ;;
+  esac
+  a=$(printf '%s\n' "$a" | grep -v '^FG_INSIDE='; [ "$dentro" ] && echo FG_INSIDE=1)
+fi
 printf '%s\n' "$a" | grep . > "$d/ajustes.nuevo"; mv "$d/ajustes.nuevo" "$d/ajustes" || exit 1
 [ "$juego" ] || exit 0
 export DISABLE_LSFGVK=1 # si no, interpolarían los dos
-rm -f "$d/fps" "$d/parado" # restos de un juego que se cerró a lo bruto
+rm -f "$d/fps" "$d/parado" "$d/dentro" # restos de un juego que se cerró a lo bruto
 hercios() { kscreen-doctor -j 2>/dev/null | python3 -c 'import json,sys
 o=min((o for o in json.load(sys.stdin)["outputs"] if o["enabled"]),key=lambda o:o["priority"])
 print(round(next(m["refreshRate"] for m in o["modes"] if m["id"]==o["currentModeId"])))' 2>/dev/null; }
-dentro=; [ "$(valor FG_INSIDE)" = 1 ] && dentro=1
-if [ "$dentro" ] && [ ! -f "$HOME/.local/share/vulkan/implicit_layer.d/freegeneration.json" ]; then fallo "FG_Inside: falta la capa, repita instalar.fish. Va por fuera"; dentro=; fi
 solo=; tope=$(valor FG_FPS_LIMIT); [ "$tope" = 0 ] && tope=
 if [ -z "$MANGOHUD" ]; then
   if [ "$(valor FG_MANGOHUD)" = 1 ]; then export MANGOHUD=1
@@ -96,13 +115,10 @@ if [ "$MANGOHUD" = 1 ] && [ ! "$solo" ]; then  # la línea sale en la letra secu
   export MANGOHUD_CONFIG="font_size_secondary=18,$c,custom_text=En pantalla,exec=cat $d/fps 2>/dev/null || echo apagado"
 fi
 export FREEGENERATION_JUEGO=$$
-if [ "$dentro" ]; then # la capa solo despierta con esta variable
-  export FREEGENERATION=1 FREEGENERATION_HZ="${FREEGENERATION_HZ:-$(hercios)}"
-  exec "$@"
-fi
-unset FREEGENERATION
+if [ "$dentro" ]; then export FREEGENERATION=1 FREEGENERATION_HZ="${FREEGENERATION_HZ:-$(hercios)}" # la capa solo despierta con esta variable
+else unset FREEGENERATION; fi
 fuera=$HOME/.local/lib/freegeneration/fuera
-if [ -x "$fuera" ]; then # se enciende solo cuando sale la ventana del juego; con el entorno limpio, para que no se le enganche nada de Steam
+if [ -x "$fuera" ]; then # se enciende solo cuando sale la ventana del juego (dentro, solo si la capa no puede con él); con el entorno limpio, para que no se le enganche nada de Steam
   env -i HOME="$HOME" PATH="$PATH" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" WAYLAND_DISPLAY="$WAYLAND_DISPLAY" DBUS_SESSION_BUS_ADDRESS="$DBUS_SESSION_BUS_ADDRESS" \
     ${XDG_CACHE_HOME:+XDG_CACHE_HOME="$XDG_CACHE_HOME"} setsid -f systemd-cat -t freegeneration "$fuera" --juego $$ </dev/null >/dev/null 2>&1
 fi

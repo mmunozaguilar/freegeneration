@@ -32,23 +32,23 @@ def read_vdf(path):
 
 
 def steam_games(steam):
-    """{clave: (nombre, línea de lanzamiento)}. La clave es el SteamGameId que recibe el lanzador."""
+    """{clave: (nombre, línea de lanzamiento, carpeta)}. La clave es el SteamGameId que recibe el lanzador."""
     games = {}
     folders = read_vdf(steam / "steamapps/libraryfolders.vdf").get("libraryfolders", {})
     paths = {str(steam)} | {f["path"] for f in folders.values() if isinstance(f, dict) and "path" in f}
     for path in paths:
         for f in (Path(path) / "steamapps").glob("appmanifest_*.acf"):
             app = read_vdf(f).get("appstate", {}); name = app.get("name", "")
-            if name and not re.match(r"Proton|Steam Linux Runtime|Steamworks|Lossless Scaling$", name): games[app.get("appid")] = (name, "")
+            if name and not re.match(r"Proton|Steam Linux Runtime|Steamworks|Lossless Scaling$", name): games[app.get("appid")] = (name, "", str(f.parent / "common" / app["installdir"]) if app.get("installdir") else "")
     for user in (steam / "userdata").glob("*/config"):
         apps = read_vdf(user / "localconfig.vdf")
         for k in ("userlocalconfigstore", "software", "valve", "steam", "apps"): apps = apps.get(k, {})
         for key, app in apps.items():
-            if key in games and app.get("launchoptions"): games[key] = (games[key][0], app["launchoptions"])
+            if key in games and app.get("launchoptions"): games[key] = (games[key][0], app["launchoptions"], games[key][2])
         try: data = (user / "shortcuts.vdf").read_bytes()
         except OSError: continue
         for m in re.finditer(rb"(?is)\x02appid\0(.{4}).*?\x01appname\0(.*?)\0.*?\x01launchoptions\0(.*?)\0", data):
-            games[str(struct.unpack("<I", m[1])[0] << 32 | 0x02000000)] = (m[2].decode(errors="replace"), m[3].decode(errors="replace"))
+            games[str(struct.unpack("<I", m[1])[0] << 32 | 0x02000000)] = (m[2].decode(errors="replace"), m[3].decode(errors="replace"), "")
     return games
 
 
@@ -132,8 +132,9 @@ class Backend(QObject):
         super().__init__()
         self.key, self.p, self._message, self._live = "", {}, "", {}
         games = steam_games(steam)
-        self.lines = {k: line for k, (_, line) in games.items()}
-        names = {k: name for k, (name, _) in games.items()}
+        self.lines = {k: line for k, (_, line, _) in games.items()}
+        self.dirs = {k: where for k, (_, _, where) in games.items()}
+        names = {k: name for k, (name, _, _) in games.items()}
         if PROFILES.is_dir():
             for f in PROFILES.iterdir():
                 if not f.name.startswith("."): names.setdefault(f.name, f.name)
@@ -168,7 +169,9 @@ class Backend(QObject):
         if "colors" not in g:
             g["colors"] = palette(g["file"], g["name"])
             if g["logo"] and not readable(QUrl(g["logo"]).toLocalFile(), g["colors"]["base"]): g["logo"] = ""
-        self.key, self.index = g["key"], i
+        if "seen" not in g:  # limpio, anticheat o desconocido: el mismo examen que al abrir el juego
+            g["seen"] = subprocess.run([COMMAND, "anticheat", self.dirs.get(g["key"], ""), g["key"]], capture_output=True, text=True).stdout.strip() if Path(COMMAND).exists() else ""
+        self.key, self.index, self.seen = g["key"], i, g["seen"]
         self.read()
 
     def read(self):
@@ -176,7 +179,7 @@ class Backend(QObject):
         def number(name, default, low, high):
             try: return min(max(float(p.get(name, default)), low), high)
             except ValueError: return default  # escrito a mano: «auto» o una errata
-        self.p = {"FG_INSIDE": int(number("FG_INSIDE", 0, 0, 1)), "FG_MULTIPLIER": int(number("FG_MULTIPLIER", 2, 1, 4)),
+        self.p = {"FG_INSIDE": int(number("FG_INSIDE", self.seen == "limpio", 0, 1)), "FG_MULTIPLIER": int(number("FG_MULTIPLIER", 2, 1, 4)),
                   "FG_FPS_LIMIT": int(number("FG_FPS_LIMIT", 0, 0, 1000)), "FG_ADAPTIVE": int(number("FG_ADAPTIVE", 0, 0, 1)),
                   "FG_TARGET_FPS": int(number("FG_TARGET_FPS", 0, 0, 1000)), "FG_PERFORMANCE": int(number("FG_PERFORMANCE", 0, 0, 1)), "FG_SMOOTH": int(number("FG_SMOOTH", 0, 0, 1)),
                   "FG_FLOW_SCALE": number("FG_FLOW_SCALE", 0.5, 0.25, 1), "FG_UI_THRESHOLD": number("FG_UI_THRESHOLD", 0.5, 0, 1),
@@ -198,6 +201,7 @@ class Backend(QObject):
     def store(self):
         old, new = load(self.key), self.values()
         if "FG_FREESYNC" not in old and self.p["FG_FREESYNC"] == freesync(): del new["FG_FREESYNC"]  # sin tocarlo, sigue al ajuste general
+        if self.p["FG_INSIDE"] == (self.seen == "limpio"): del new["FG_INSIDE"]; old.pop("FG_INSIDE", 0)  # lo que saldría solo no se fija: si el juego estrena anticheat, se nota
         try: save(self.key, old | new)  # conserva lo que la ventana no enseña, como FG_LOG
         except OSError as e: self.say(f"No se pudo guardar: {e}"); return
         self.changed.emit()
@@ -207,7 +211,7 @@ class Backend(QObject):
         if running() != self.key: self.say(f"{done}. Vale al abrir el juego."); return
         env = {k: v for k, v in os.environ.items() if not k.upper().startswith("FG_")}
         r = subprocess.run([COMMAND], env=env | {k: v for k, v in self.values().items() if k not in ONLY_AT_START}, capture_output=True, text=True)
-        self.say(f"{done} y aplicado. Dentro o por fuera, MangoHud y el límite por fuera cambian al volver a abrir el juego." if r.returncode == 0
+        self.say(f"{done} y aplicado. El anticheat, MangoHud y el límite por fuera cambian al volver a abrir el juego." if r.returncode == 0
                  else f"{done}, pero no se aplicó al juego abierto: {r.stderr.strip()}")
 
     @pyqtSlot()
@@ -233,6 +237,14 @@ class Backend(QObject):
 
     @pyqtProperty("QVariantMap", notify=changed)
     def profile(self): return self.p
+
+    @pyqtProperty(str, notify=changed)
+    def why(self):
+        """De dónde sale el interruptor del anticheat."""
+        if not self.p: return ""
+        if self.p["FG_INSIDE"] != (self.seen == "limpio"):
+            return "Cuidado: este juego trae anticheat y puede costarle la cuenta." if self.seen == "anticheat" else "Puesto por usted."
+        return {"limpio": "No se ha encontrado ninguno.", "anticheat": "Encontrado: freegeneration no entra en el juego."}.get(self.seen, "No se puede comprobar. Apáguelo si no lleva: tendrá menos retraso.")
 
     @pyqtProperty("QVariantMap", notify=told)
     def live(self): return self._live

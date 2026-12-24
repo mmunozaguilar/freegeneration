@@ -34,7 +34,7 @@ string replace @BIN@ $bin <$src/freegeneration-ajustes.desktop.in >$menu; or exi
 python3 -c "import PyQt6.QtQuick" 2>/dev/null; or echo "La ventana de ajustes necesita PyQt6 con QtQuick (en Arch, python-pyqt6 y qt6-declarative). Lo demás funciona sin él." >&2
 string replace @LIB@ $lib <$src/freegeneration.desktop.in >$app; or exit 1
 cp $app $key; or exit 1
-mkdir -p $capas; and string replace @LIB@ $lib/libfreegeneration_capa.so <$src/freegeneration.json.in >$capas/freegeneration.json; or exit 1 # dormida salvo con FG_Inside=1
+mkdir -p $capas; and string replace @LIB@ $lib/libfreegeneration_capa.so <$src/freegeneration.json.in >$capas/freegeneration.json; or exit 1 # dormida salvo que el lanzador elija ir por dentro
 # Antes se llamaba «interpolador»: pasa sus ajustes, quita su atajo y deja el nombre viejo como enlace para la línea de Steam
 if test -d ~/.local/lib/interpolador
     for f in freesync freesync.antes

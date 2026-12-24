@@ -22,7 +22,7 @@ done
 l ./freegeneration true; es "juego nuevo, de serie" "$(ahora)" ""
 l ./freegeneration > "$t/o"; es "enseña de serie" "$(tail -n1 "$t/o")" "Ahora: todo de serie"
 rm -f "$t/avisos"; l FG_Multiplier=9 FG_Perf=true FG_Flow_Scale=.5 ./freegeneration echo 'dos  espacios' > "$t/o"
-es "con errata, el juego abre" "$r $(cat "$t/o") $(ahora)" "0 dos  espacios FG_FLOW_SCALE=.5 FG_PERFORMANCE=1"; es avisa "$(grep -c FG_Multiplier=9 "$t/avisos")" 1
+sleep 0.2; es "con errata, el juego abre" "$r $(cat "$t/o") $(ahora)" "0 dos  espacios FG_FLOW_SCALE=.5 FG_PERFORMANCE=1"; es avisa "$(grep -c FG_Multiplier=9 "$t/avisos")" 1
 l ./freegeneration 9 true; es "9 no es un programa" "$r" 0
 l ./freegeneration 3 sh -c 'exit 7'; es "código de salida" "$r $(ahora)" "7 FG_MULTIPLIER=3"
 l MANGOHUD=1 FG_Multiplier=3 ./freegeneration $P > "$t/o"; es "tope 180/3" "$(grep -o 'fps_limit=[0-9]*' "$t/o")" fps_limit=60
@@ -43,28 +43,41 @@ Q='echo "[$FREEGENERATION] [$FREEGENERATION_HZ] $MANGOHUD_CONFIG"'; rm -f "$t/au
 l FG_Inside=1 ./freegeneration sh -c "$Q" > "$t/o"; sleep 0.3; es "sin capa va por fuera y avisa" "$(cat "$t/o") $(grep -c instalar "$t/avisos") $(grep -c juego "$t/auto")" "[] []  1 1"
 c=$t/.local/share/vulkan/implicit_layer.d; mkdir -p "$c"; : > "$c/freegeneration.json"; rm -f "$t/auto"; : > "$t/.cache/freegeneration/parado"
 l FG_Inside=1 MANGOHUD=1 ./freegeneration sh -c "$Q" > "$t/o"; sleep 0.3
-es "dentro" "$(cut -c1-9 "$t/o") $(grep -o 'fps_limit=[0-9]*' "$t/o") $(ls "$t/auto" "$t/.cache/freegeneration/parado" 2>/dev/null)" "[1] [180] fps_limit=0 "
+es "dentro" "$(cut -c1-9 "$t/o") $(grep -o 'fps_limit=[0-9]*' "$t/o") $(grep -c juego "$t/auto")$(ls "$t/.cache/freegeneration/parado" 2>/dev/null)" "[1] [180] fps_limit=0 1"
 l FG_Inside=1 MANGOHUD=1 MANGOHUD_CONFIG=read_cfg,fps_limit=72 ./freegeneration sh -c 'echo $FREEGENERATION_CAP ${MANGOHUD_CONFIG##*fps_limit=}' > "$t/o"; es "tope propio dentro" "$(cut -d, -f1 "$t/o")" "72 0"
 l FREEGENERATION=1 ./freegeneration sh -c "$Q" > "$t/o"; es "por fuera la capa duerme" "$(cat "$t/o")" "[] [] "
+l FG_Inside=0 MANGOHUD=1 ./freegeneration sh -c "$Q" > "$t/o"; es "FG_Inside=0" "$(cut -c1-5 "$t/o") $(grep -o 'fps_limit=[0-9]*' "$t/o") $(ahora)" "[] [] fps_limit=90 "
+
+# Sin decir nada: dentro, salvo anticheat o duda
+j="$t/Un juego"; mkdir -p "$j/bin"; : > "$j/bin/juego.exe"; : > "$j/bin/oceaca.dat"; I='echo "[$FREEGENERATION]"'
+a() { rm -f "$t/avisos" "$t/auto"; l STEAM_COMPAT_INSTALL_PATH="$j" SteamGameId=99 "$@" ./freegeneration sh -c "$I" > "$t/o"; sleep 0.2; echo "$(cat "$t/o") $(ahora) $(grep -c anticheat "$t/avisos" 2>/dev/null) $(grep -c juego "$t/auto")"; }
+es "limpio, dentro, con fuera de reserva" "$(a X=1)" "[1] FG_INSIDE=1  1"; es "auto a mano" "$(a FG_Inside=AUTO)" "[1] FG_INSIDE=1  1"; es "0 manda" "$(a FG_Inside=0)" "[]   1"
+es "carpeta que no existe" "$(a STEAM_COMPAT_INSTALL_PATH=/no/existe)" "[]   1"; es "sin carpeta" "$(a STEAM_COMPAT_INSTALL_PATH=)" "[]   1"; es "CS2 por su número" "$(a SteamGameId=730)" "[]  1 1"
+mkdir "$j/cerrada"; chmod 0 "$j/cerrada"; es "carpeta que no se deja leer" "$(a X=1)" "[]   1"; chmod 700 "$j/cerrada"
+mv "$c/freegeneration.json" "$t/capa"; es "sin capa, por fuera y sin queja" "$(a X=1)" "[]   1"; mv "$t/capa" "$c/freegeneration.json"
+for f in EasyAntiCheat/EasyAntiCheat_EOS_Setup.exe BattlEye/BEService_x64.exe start_protected_game.exe EAAntiCheat.GameServiceLauncher.exe anti-cheat/x GameGuard.des bin/equ8_conf.json; do
+  mkdir -p "$(dirname "$j/$f")"; : > "$j/$f"; es "anticheat $f" "$(a X=1)" "[]  1 1"; es "1 manda y avisa" "$(a FG_Inside=1)" "[1] FG_INSIDE=1 1 1"
+  rm "$j/$f"; rmdir "$(dirname "$j/$f")" 2>/dev/null; done
+es "limpio otra vez" "$(./freegeneration anticheat "$j" 99)" limpio
 
 # Perfiles por juego
 R=$t/.config/freegeneration/perfiles; mkdir -p "$R"; rm -f "$R"/*; H='echo "[$MANGOHUD] $MANGOHUD_CONFIG"'
 printf 'FG_INSIDE=0\nFG_MULTIPLIER=3\nFG_FPS_LIMIT=50\nFG_PERFORMANCE=1' > "$R/42" # sin salto final, como si se editara a mano
-l SteamGameId=42 ./freegeneration sh -c "$H" > "$t/o"; es "perfil" "$(ahora)" "FG_FPS_LIMIT=50 FG_INSIDE=0 FG_MULTIPLIER=3 FG_PERFORMANCE=1"; es "límite por fuera, sin dibujar" "$(cat "$t/o")" "[1] no_display,fps_limit=50"
-l SteamGameId=42 FG_Multiplier=2 ./freegeneration true; es "la línea manda sobre el perfil" "$(ahora)" "FG_FPS_LIMIT=50 FG_INSIDE=0 FG_MULTIPLIER=2 FG_PERFORMANCE=1"
+l SteamGameId=42 ./freegeneration sh -c "$H" > "$t/o"; es "perfil" "$(ahora)" "FG_FPS_LIMIT=50 FG_MULTIPLIER=3 FG_PERFORMANCE=1"; es "límite por fuera, sin dibujar" "$(cat "$t/o")" "[1] no_display,fps_limit=50"
+l SteamGameId=42 FG_Multiplier=2 ./freegeneration true; es "la línea manda sobre el perfil" "$(ahora)" "FG_FPS_LIMIT=50 FG_MULTIPLIER=2 FG_PERFORMANCE=1"
 l SteamGameId=42 MANGOHUD=1 MANGOHUD_CONFIG=read_cfg,fps_limit=77 ./freegeneration sh -c "$H" > "$t/o"; es "FG_FPS_Limit manda sobre fps_limit" "$(grep -o 'fps_limit=[0-9]*' "$t/o" | tail -n1)" fps_limit=50
 l MANGOHUD=1 MANGOHUD_CONFIG=no_display ./freegeneration sh -c "$H" > "$t/o"; es "no_display propio conserva el tope" "$(grep -o 'fps_limit=[0-9]*' "$t/o")" fps_limit=90
 l SteamGameId=43 ./freegeneration true; es "otro juego no lo hereda" "$(ahora)" ""; es "sin perfil no se crea otro" "$(ls "$R" | grep -c 43)" 0
 printf 'FG_INSIDE=1\nFG_FPS_LIMIT=80\nFG_MANGOHUD=1\nFG_NADA=1\n' > "$R/44"; rm -f "$t/avisos"
 l SteamGameId=44 ./freegeneration sh -c 'echo "$FREEGENERATION $MANGOHUD ${MANGOHUD_CONFIG##*fps_limit=}"; cat "$HOME/.cache/freegeneration/juego"; echo $$' > "$t/o"
-es "perfil por dentro" "$(head -n1 "$t/o" | cut -d, -f1) $(ahora)" "1 1 0 FG_FPS_LIMIT=80 FG_INSIDE=1 FG_MANGOHUD=1"; es "juego abierto" "$(sed -n 2p "$t/o")" "$(sed -n 3p "$t/o") 44"; es "perfil con errata avisa" "$(grep -c FG_NADA "$t/avisos")" 1
+es "perfil por dentro" "$(head -n1 "$t/o" | cut -d, -f1) $(ahora)" "1 1 0 FG_FPS_LIMIT=80 FG_INSIDE=1 FG_MANGOHUD=1"; es "juego abierto" "$(sed -n 2p "$t/o")" "$(sed -n 3p "$t/o") 44"; sleep 0.2; es "perfil con errata avisa" "$(grep -c FG_NADA "$t/avisos")" 1
 l SteamGameId=0 ./freegeneration echo 'C:\Mis juegos\Uno.EXE' > "$t/o"; es "sin Steam, por el .exe" "$(ls "$R" | grep Uno)" Uno.EXE
 l FG_MangoHud=1 ./freegeneration; es "FG_MangoHud solo al abrir" "$r" 2
 
 if python3 -c 'import PyQt6.QtQuick' 2>/dev/null; then # la ventana, sin mostrarla, contra un Steam de mentira
   st=$t/.local/share/Steam; mkdir -p "$st/steamapps" "$st/userdata/1/config" "$t/.local/bin"; cp freegeneration "$t/.local/bin/"
   printf '"libraryfolders"\n{\n"0"\n{\n"path" "%s"\n}\n}' "$st" > "$st/steamapps/libraryfolders.vdf"
-  printf '"AppState"\n{\n"appid" "42"\n"name" "El \\"cuarenta\\" y dos"\n}' > "$st/steamapps/appmanifest_42.acf"
+  printf '"AppState"\n{\n"appid" "42"\n"name" "El \\"cuarenta\\" y dos"\n"installdir" "Cuarenta y dos"\n}' > "$st/steamapps/appmanifest_42.acf"; mkdir -p "$st/steamapps/common/Cuarenta y dos"
   printf '"AppState"\n{\n"appid" "7"\n"name" "Proton 11.0"\n}' > "$st/steamapps/appmanifest_7.acf"
   printf '"UserLocalConfigStore"{"Software"{"Valve"{"Steam"{"apps"{"42"{"x"{"y" ""}"LaunchOptions" "FG_Performance=1 ~/.local/bin/freegeneration %%command%%"}}}}}}' > "$st/userdata/1/config/localconfig.vdf"
   printf '\0shortcuts\0\0000\0\2appid\0\1\2\3\4\1AppName\0Mío\0\1Exe\0x\0\1LaunchOptions\0\0\b\b\b' > "$st/userdata/1/config/shortcuts.vdf"
@@ -86,8 +99,9 @@ win = engine.rootObjects()[0]
 def click(name):
     item = next(c for c in win.findChildren(QQuickItem) if c.isVisible() and c.property("text") == name and c.metaObject().indexOfSignal("clicked()") >= 0)
     QTest.mouseClick(win, Qt.MouseButton.LeftButton, pos=item.mapToScene(QPointF(item.width() / 2, item.height() / 2)).toPoint())
-click("Dentro"); assert b.p["FG_INSIDE"] == 1
-click("Por fuera"); click("Gastar menos GPU"); assert b.p["FG_INSIDE"] == 0 and b.p["FG_PERFORMANCE"] == 0
+assert b.seen == "limpio" and b.why == "Puesto por usted."  # el perfil 42 dice 0
+click("Juego con anticheat"); assert b.p["FG_INSIDE"] == 1 and "ninguno" in b.why; b.store(); assert "FG_INSIDE" not in v.load("42")  # lo que saldría solo no se fija
+click("Juego con anticheat"); click("Gastar menos GPU"); assert b.p["FG_INSIDE"] == 0 and b.p["FG_PERFORMANCE"] == 0; b.store(); assert v.load("42")["FG_INSIDE"] == "0"
 click("Suavizar (más retraso)"); assert b.p["FG_SMOOTH"] == 1
 click("+"); assert b.p["FG_FPS_LIMIT"] == 51
 b.set("FG_FLOW_SCALE", 0.3); b.set("FG_MULTIPLIER", 4); b.pick(1)  # cambiar de juego guarda lo pendiente
@@ -96,10 +110,13 @@ live = (v.CACHE / "ajustes").read_text().split(); assert "FG_MULTIPLIER=4" in li
 assert "FG_FREESYNC" not in p  # sin tocarlo, sigue al ajuste general
 b.pick(0); b.set("FG_FREESYNC", 0); b.store(); assert v.load("42")["FG_FREESYNC"] == "0"
 b.set("FG_FREESYNC", 1); b.store(); assert v.load("42")["FG_FREESYNC"] == "1"  # tocado, se queda
-b.set("FG_MULTIPLIER", 1); b.set("FG_ADAPTIVE", 1); b.set("FG_INSIDE", 1); assert not b.rate["free"]  # Auto sí pone límite
-b.forget(); assert not (v.PROFILES / "42").exists() and b.p["FG_MULTIPLIER"] == 2 and b.rate["free"]
+b.set("FG_MULTIPLIER", 1); b.set("FG_ADAPTIVE", 1); assert not b.rate["free"]  # Auto sí pone límite
+b.forget(); assert not (v.PROFILES / "42").exists() and b.p["FG_MULTIPLIER"] == 2 and b.p["FG_INSIDE"] == 1 and not b.rate["free"]
+b.set("FG_INSIDE", 0); assert b.rate["free"]
 b.set("FG_INSIDE", 1); hz = b.rate["hz"]; assert b.rate["real"] == int(hz * 0.98 / 2) and b.rate["shown"] == 2 * b.rate["real"], b.rate
 b.forget(); (v.PROFILES / "42").write_text("FG_MULTIPLIER=dos\nFG_FPS_LIMIT=auto\n\nbasura\n"); b.pick(0); assert b.p["FG_MULTIPLIER"] == 2 and b.p["FG_FPS_LIMIT"] == 0
+(v.HOME / ".local/share/Steam/steamapps/common/Cuarenta y dos/EasyAntiCheat").mkdir(); b2 = v.Backend(); assert b2.p["FG_INSIDE"] == 0 and "Encontrado" in b2.why; b2.set("FG_INSIDE", 1); assert "Cuidado" in b2.why; b2.timer.stop()
+mine = next(i for i, g in enumerate(b2.games) if g["name"] == "Mío"); b2.pick(mine); assert b2.p["FG_INSIDE"] == 0 and "comprobar" in b2.why
 for h in range(0, 360, 5):  # cualquier arte da colores que se leen
     img = v.QImage(48, 32, v.QImage.Format.Format_RGB32); img.fill(v.QColor.fromHsv(h, 255, 255)); c = v.palette(img, "")
     assert min(v.contrast(c[k], c["raised"]) for k in ("text", "soft")) >= 4.5 and v.contrast(c["accent"], c["base"]) >= 4.5, h

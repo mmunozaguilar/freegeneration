@@ -11,12 +11,14 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <fcntl.h>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <shared_mutex>
 #include <string>
 #include <thread>
+#include <unistd.h>
 
 #define LAYER_NAME "VK_LAYER_FREEGENERATION_fg"
 #define EXPORT extern "C" __attribute__((visibility("default")))
@@ -275,6 +277,7 @@ struct Swap {
             if (double e = ms(prev - t0); e >= 1000) {
                 double mean = e / shown;
                 if (FILE* o = fopen(cache("fps").c_str(), "w")) { fprintf(o, settings().off ? "apagado\n" : "%.0f FPS\n", shown * 1000 / e); fclose(o); } // lo enseña MangoHud (ver el lanzador)
+                if (int fd = open(cache("dentro").c_str(), O_CREAT | O_CLOEXEC, 0600); fd >= 0) close(fd); // «fuera» no hace falta
                 if (log) LOG("%.1f -> %.1f fps, intervalo %.2f +- %.2f ms, peor %.2f", real * 1000 / e, shown * 1000 / e, mean, std::sqrt(std::max(0.0, sum2 / shown - mean * mean)), worst);
                 t0 = prev; real = shown = 0; sum2 = worst = 0;
             }
@@ -305,7 +308,7 @@ struct Swap {
     void retire() {
         { std::lock_guard l(m); stop = true; if (state >= 0) state = VK_ERROR_OUT_OF_DATE_KHR; }
         cv.notify_all();
-        if (th.joinable()) { th.join(); unlink(cache("fps").c_str()); }
+        if (th.joinable()) { th.join(); unlink(cache("fps").c_str()); unlink(cache("dentro").c_str()); }
     }
 
     ~Swap() {

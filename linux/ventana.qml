@@ -355,30 +355,9 @@ ApplicationWindow {
             Toggle { width: parent.width; key: "FG_SMOOTH"; text: "Suavizar (más retraso)" }
         }
 
-        Row {
-            id: modes
-            width: parent.width - x; height: parent.height; spacing: 10 * win.u
-            component Mode: AbstractButton {
-                id: mode
-                property int value
-                property string note
-                width: (modes.width - modes.spacing) / 2; height: modes.height
-                checkable: true; autoExclusive: true; checked: win.p.FG_INSIDE === value
-                onClicked: backend.set("FG_INSIDE", value)
-                Accessible.role: Accessible.RadioButton; Accessible.name: text; Accessible.description: note
-                background: Rectangle {
-                    radius: 4 * win.u; color: mode.hovered || mode.checked ? win.raised : "transparent"
-                    border.width: (mode.checked ? 2 : 1) * win.u; border.color: mode.checked ? win.accent : win.line
-                    Ring { on: mode.visualFocus }
-                }
-                contentItem: Column {
-                    padding: 12 * win.u; spacing: 3 * win.u
-                    Text { text: mode.text; color: win.ink; font.family: win.font.family; font.pixelSize: 16 * win.u; font.weight: Font.Bold }
-                    Text { text: mode.note; color: win.soft; width: mode.width - 24 * win.u; wrapMode: Text.Wrap; font.family: win.font.family; font.pixelSize: 13 * win.u }
-                }
-            }
-            Mode { value: 1; text: "Dentro"; note: "Menos retraso. Con anticheat no: puede costarle la cuenta." }
-            Mode { value: 0; text: "Por fuera"; note: "No toca el juego: captura su ventana." }
+        Toggle {
+            width: parent.width - x; key: "FG_INSIDE"; inverted: true
+            text: "Juego con anticheat"; note: backend.why
         }
     }
 
@@ -459,7 +438,7 @@ ApplicationWindow {
                 Amount { width: parent.width; key: "FG_TARGET_FPS"; name: "Fps que busca Auto" }
             }
             Toggle { width: parent.width; key: "FG_MANGOHUD"; text: "Abrir con MangoHud" }
-            Toggle { width: parent.width; key: "FG_FREESYNC"; inverted: true; enabled: !win.p.FG_INSIDE; text: "Apagar FreeSync al interpolar"; note: "Solo por fuera." }
+            Toggle { width: parent.width; key: "FG_FREESYNC"; inverted: true; enabled: !win.p.FG_INSIDE; text: "Apagar FreeSync al interpolar"; note: "Solo con anticheat." }
             Row {
                 spacing: 10 * win.u
                 PlainButton { text: "Copiar línea para Steam"; onClicked: backend.copy() }

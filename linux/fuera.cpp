@@ -601,10 +601,13 @@ static void freesyncRestore() {
 
 // ---------------------------------------------------------------- arranque
 
+// La capa crea «dentro» mientras interpola ella: entonces por fuera no se toca nada.
+static bool byLayer() { return settings().inside && !access(cache("dentro").c_str(), F_OK); }
+
 // Con FG_Inside, el atajo apaga y enciende la capa del juego, que escribe «fps» cada segundo mientras dibuja.
 static void toggleInside() {
     struct stat s;
-    if (!settings().inside || stat(cache("fps").c_str(), &s) || time(nullptr) - s.st_mtime > 5) return;
+    if (!byLayer() || stat(cache("fps").c_str(), &s) || time(nullptr) - s.st_mtime > 5) return;
     if (unlink(cache("parado").c_str())) close(open(cache("parado").c_str(), O_CREAT | O_CLOEXEC, 0600));
     exit(0);
 }
@@ -632,12 +635,12 @@ static bool ofGame(uint32_t pid, int game) {
 static Window* waitFor(int game) {
     Window* last = nullptr; int w = 0, h = 0;
     for (int still = 0;; usleep(500'000)) {
-        if (kill(game, 0) && errno == ESRCH) exit(STOPPED); // el juego se cerró
+        if (kill(game, 0) && errno == ESRCH) { unlink(cache("dentro").c_str()); exit(STOPPED); } // el juego se cerró, quizá a lo bruto
         if (wl_display_roundtrip(dpy) < 0 || wl_display_roundtrip(dpy) < 0) exit(STOPPED); // las ventanas nuevas y sus datos
         Window* now = nullptr;
         for (auto& i : windows) if (active(i) && i.w >= 640 && i.hh >= 360 && ofGame(i.pid, game)) now = &i;
-        still = now && now == last && now->w == w && now->hh == h ? still + 1 : 0;
-        if (still == 4) return now;
+        still = !byLayer() && now && now == last && now->w == w && now->hh == h ? still + 1 : 0;
+        if (still == (settings().inside ? 20 : 4)) return now; // por dentro, 10 s de margen a la capa: solo entra si ella no puede (HDR, OpenGL, 32 bits)
         if ((last = now)) { w = now->w; h = now->hh; }
     }
 }
@@ -700,6 +703,10 @@ int main(int argc, char** argv) { // sin argumentos: el atajo; «--juego PID»: 
         if (m & (SPA_IO_ERR | SPA_IO_HUP)) exit(0);
         if (wl_display_prepare_read(dpy) == 0) wl_display_read_events(dpy);
     }, nullptr);
+    if (settings().inside) { // la capa puede despertar más tarde, p. ej. tras un lanzador con ventana propia
+        timespec s{ 1, 0 };
+        pw_loop_update_timer(loop, pw_loop_add_timer(loop, [](void*, uint64_t) { if (byLayer()) exit(0); }, nullptr), &s, &s, false);
+    }
     for (;;) { // Mesa lee del mismo conector: puede haber avisos nuestros ya leídos
         if (wl_display_dispatch_pending(dpy) < 0) die("KWin cerró la conexión: %d", wl_display_get_error(dpy));
         wl_display_flush(dpy);
