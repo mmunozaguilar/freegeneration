@@ -182,7 +182,7 @@ Gana en 11 de 15. Detrás del objeto encajan a la vez el fondo y el propio objet
 - Fundidos y parpadeos: por ejemplo, un cruce que funde a negro pasa de 20,89 a 33,41 dB en el borde (LSFG 13,45).
 - Destellos, apagones y focos bruscos (9 de las 16): igual que antes e **igual que LSFG**. Se toman por corte y se enseña el cuadro real. Interpolarlos subía la media a 27,66 / 30,78,
   pero dejaba manchas de luz a la vista y estropeaba el HUD, así que se descartó.
-- LSFG sigue ganando en el vídeo real con fundido (35,11 frente a 38,14 dB; antes 32,87) y en un HUD fijo con cámara rápida: 24,24 frente a 30,78 dB si además funde a negro, 30,36 frente a 33,20 sin fundido.
+- LSFG sigue ganando en el vídeo real con fundido (35,11 frente a 38,14 dB; antes 32,87).
 - 19 vídeos reales: 42,56 → 42,73 dB (LSFG 41,76). Las 15 escenas rápidas: 24,14 / 42,43 → 25,94 / 42,43, aunque tres pierden entre 2 y 4 dB en el borde.
   Los 6 bordes finos: 30,05 / 49,60 → 30,37 / 49,17; con `FG_Performance=1` pierden algo (28,41 / 47,02 → 28,18 / 46,19).
 - GPU por cuadro real en la 9070 XT: de 0,83–1,22 a 0,93–1,34 ms; con `FG_Performance=1`, de 0,70–1,03 a 0,79–1,13.
@@ -233,7 +233,19 @@ RX 9070 XT, 720p, juego de prueba a 80 FPS y 2x. Tiempo entre imágenes en ms: d
 
 Los tres que gana LSFG (por 0,3 a 1,5 dB) tienen partículas y haces translúcidos, estructura repetida entre niebla o suelo mojado a mucha velocidad.
 
-**HUD fijo** (letras, retícula y aros puestos sobre vídeo), PSNR en el HUD / en el resto. Es un HUD simulado: falta medir uno de un juego.
+**HUD fijo con cámara rápida** (dibujado: texto, barra de vida, aro, mira y panel translúcido, fondo a 24–110 px por cuadro), PSNR en el HUD / en el resto:
+
+| Caso | LSFG | Antes | Ahora |
+|---|---|---|---|
+| 8 escenas con las que se eligió el arreglo | 34,66 / 38,87 | 30,23 / 43,24 | **35,53 / 43,63** |
+| 6 escenas reservadas, no usadas para elegir | 40,51 / 41,83 | 39,80 / **48,57** | **41,49** / 48,45 |
+
+- La separación en capas trataba el HUD quieto como un objeto y mordía las letras. Ya no, y la máscara mira también a 12 px para cubrir letras gruesas y barras.
+- LSFG sigue ganando en algunas escenas: la peor, un HUD con fondo a (40,−20) px, 34,71 frente a 32,93 dB. Queda una franja junto a los paneles translúcidos con cámara rápida.
+- Un objeto fino que pasa sobre fondo quieto pierde 1,4 dB en el borde (32,84 → 31,47; LSFG, 19,52). Los 6 bordes finos: 30,37 → 30,24. Vídeo real, igual (42,73 → 42,72).
+- GPU por cuadro real en la 9070 XT: de 0 a 0,06 ms más. Sin medir en un juego real.
+
+**HUD fijo con cámara normal** (letras, retícula y aros puestos sobre vídeo), PSNR en el HUD / en el resto. Es un HUD simulado: falta medir uno de un juego.
 Tabla anterior al recorte; con él, el HUD cambia menos de 0,25 dB y el resto, como mucho 0,1 a la baja.
 
 | Caso | LSFG (perfil con HUD protegido) | De serie | `FG_Performance=1` |
@@ -332,5 +344,5 @@ Estas tablas son de la versión del 22-dic-2026, anterior a la actual.
 - Si la tarjeta tarda más de 5 segundos en responder, freegeneration se apaga y el juego sigue sin interpolar hasta reiniciarlo; la ventana de ajustes dice el motivo.
   Probado con vkcube y atascos provocados en la gráfica integrada, no con un cuelgue real. Si el atasco cae dentro del controlador al presentar, manda el controlador.
 - No hay HDR, pantalla completa exclusiva ni elección de GPU en portátiles con dos.
-- El HUD se detecta píxel a píxel por estar quieto y resaltar. Si se mueve, es translúcido o apenas contrasta con el fondo, puede temblar.
+- El HUD se detecta píxel a píxel por estar quieto y resaltar de lo que tiene a 2 o 12 px. Si se mueve, es translúcido o apenas contrasta con el fondo, puede temblar.
 - Si la ventana lleva marco, el marco también se captura y se interpola.

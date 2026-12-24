@@ -211,18 +211,21 @@ float3 sharp(Texture2D T, float2 p) {
 float far(float3 a, float3 b) { float3 d = abs(a - b); return max(d.r, max(d.g, d.b)); }
 [numthreads(8, 8, 1)] void Hud(uint3 id : SV_DispatchThreadID) {
     float2 p = id.xy + 0.5;
-    static const float2 R[4] = { {-2,0}, {2,0}, {0,-2}, {0,2} };
+    static const float2 R[8] = { {-2,0}, {2,0}, {0,-2}, {0,2}, {-12,-12}, {12,-12}, {-12,12}, {12,12} };
     float3 a = T0[id.xy].rgb, z = T1[id.xy].rgb;
     // Con todo el entorno casi parado no hay nada que proteger. El flujo propio no vale: sobre un HUD grande ya es cero.
-    float fast = 0;
-    [unroll] for (uint j = 0; j < 4; j++) fast = max(fast, length(flowLin(F0, p + R[j] * 16)));
+    float fast = 0; float2 v = 0; // el movimiento más rápido del entorno: el del fondo si esto es HUD
+    [unroll] for (uint j = 0; j < 4; j++) { float2 f = flowLin(F0, p + R[j] * 16); if (length(f) > fast) { fast = length(f); v = f; } }
     float still = far(a, z);
-    float moved = min(far(a, T1.SampleLevel(S, (p + flowLin(F0, p)) / size, 0).rgb), far(z, T0.SampleLevel(S, (p + flowLin(F1, p)) / size, 0).rgb));
+    float ida = far(a, T1.SampleLevel(S, (p + flowLin(F0, p)) / size, 0).rgb), vuelta = far(z, T0.SampleLevel(S, (p + flowLin(F1, p)) / size, 0).rgb), moved = min(ida, vuelta);
     if (fast <= 2 || still > moved + 0.01) { OutL[id.xy] = 0; return; }
+    // A 12 px se ve el interior de barras y letras gruesas, pero también el de un objeto que pasa por delante. Para contarlo
+    // como HUD, ni el flujo de aquí ni el del entorno, a medio camino, deben explicar el píxel.
+    float otro = min(max(ida, vuelta), far(T0.SampleLevel(S, (p - v / 2) / size, 0).rgb, T1.SampleLevel(S, (p + v / 2) / size, 0).rgb));
     float g = 0; // contraste con el mismo vecino en los dos cuadros: si cambia de lado, es algo fino que pasa por aquí
-    [unroll] for (uint i = 0; i < 4; i++) {
+    [unroll] for (uint i = 0; i < 8; i++) {
         float2 q = (p + R[i]) / size; // con enteros, el compilador de Wine lee otro vecino
-        g = max(g, min(far(a, T0.SampleLevel(S, q, 0).rgb), far(z, T1.SampleLevel(S, q, 0).rgb)));
+        g = max(g, min(far(a, T0.SampleLevel(S, q, 0).rgb), far(z, T1.SampleLevel(S, q, 0).rgb)) * (i < 4 ? 1 : saturate((otro - still) / 0.03 - 1)));
     }
     OutL[id.xy] = saturate(2 - still / (0.2 * opt * g + 1e-4)) * saturate((g - still) * opt / 0.06 - 0.5) * saturate(fast / 2 - 1);
 }
@@ -248,7 +251,8 @@ float far(float3 a, float3 b) { float3 d = abs(a - b); return max(d.r, max(d.g, 
         float d = abs(a - T1.SampleLevel(S, (q + bg) / lumaSize, 0).r) - abs(a - T1.SampleLevel(S, (q + alt) / lumaSize, 0).r);
         area += d > 0.004 ? -1 : d < -0.004 ? 1 : 0;
     }
-    OutV[id.xy] = abs(area) < 8 || distance(bg, alt) < 16 ? 0 : area < 0 ? float4(alt, bg) : float4(bg, alt);
+    // Con una de las dos quieta casi siempre es HUD, que ya tiene su máscara: como capa le mordía las letras.
+    OutV[id.xy] = abs(area) < 8 || distance(bg, alt) < 16 || min(length(bg), length(alt)) < 1.5 ? 0 : area < 0 ? float4(alt, bg) : float4(bg, alt);
 }
 
 [numthreads(8, 8, 1)] void Render(uint3 id : SV_DispatchThreadID) {
@@ -260,6 +264,8 @@ float far(float3 a, float3 b) { float3 d = abs(a - b); return max(d.r, max(d.g, 
     float2 f = flowLin(F0, p), b = -flowLin(F1, p);
     bool good = false; float4 acc = 0, sum[3]; float2 done[3]; uint i, j; // lo ya calculado: los 2 primeros y el último distinto
     [unroll] for (i = 0; i < 3; i++) { done[i] = 1e9; sum[i] = 0; }
+    float hud = M[id.xy]; float3 fijo = lerp(T0[id.xy].rgb, T1[id.xy].rgb, t);
+    if (hud > 0.99) { OutC[id.xy] = float4(fijo, 1); return; }
     float4 lay = L[uint2(p * cells()) / 2] * (size / lumaSize).xyxy;
     if (any(lay != 0)) {
         float2 bg = lay.xy, v = lay.zw, a = p - t * v, z = p + (1 - t) * v; float3 e = 0;
@@ -267,7 +273,7 @@ float far(float3 a, float3 b) { float3 d = abs(a - b); return max(d.r, max(d.g, 
             float3 A = T0.SampleLevel(S, (a + D[j]) / size, 0).rgb, Z = T1.SampleLevel(S, (z + D[j]) / size, 0).rgb;
             e += float3(dot(abs(A - Z), 1.0 / 15), dot(abs(A - T1.SampleLevel(S, (a + bg + D[j]) / size, 0).rgb), 1.0 / 15), dot(abs(Z - T0.SampleLevel(S, (z - bg + D[j]) / size, 0).rgb), 1.0 / 15));
         }
-        if (e.x < 1 && min(e.y, e.z) - 2 * e.x > 0.015) { OutC[id.xy] = float4(lerp(sharp(T0, a), sharp(T1, z), t), 1); return; }
+        if (e.x < 1 && min(e.y, e.z) - 2 * e.x > 0.015) { OutC[id.xy] = float4(lerp(lerp(sharp(T0, a), sharp(T1, z), t), fijo, hud), 1); return; }
         // Si no, es fondo; y si los dos cuadros no coinciden, uno lo tiene tapado: vale el que se parece a su alrededor
         a = p - t * bg; z = p + (1 - t) * bg;
         if (all(a > 0 && a < size && z > 0 && z < size)) {
@@ -277,7 +283,7 @@ float far(float3 a, float3 b) { float3 d = abs(a - b); return max(d.r, max(d.g, 
                 d += float2(dot(abs(A - T0.SampleLevel(S, (a + o) / size, 0).rgb), 1.0 / 18), dot(abs(Z - T1.SampleLevel(S, (z + o) / size, 0).rgb), 1.0 / 18));
             }
             float m = dot(abs(A - Z), 1.0 / 3);
-            if (m > 0.06 && abs(d.x - d.y) > 0.5 * m) { OutC[id.xy] = float4(d.x < d.y ? sharp(T0, a) : sharp(T1, z), 1); return; }
+            if (m > 0.06 && abs(d.x - d.y) > 0.5 * m) { OutC[id.xy] = float4(lerp(d.x < d.y ? sharp(T0, a) : sharp(T1, z), fijo, hud), 1); return; }
         }
     }
     // Cada píxel prueba 11 movimientos y los promedia según su coste; elegir solo uno mete ruido. Con FG_Performance, solo 3.
@@ -311,7 +317,5 @@ float far(float3 a, float3 b) { float3 d = abs(a - b); return max(d.r, max(d.g, 
         if (i < 2) good = e < 0.012 && c.x * c.y > 0.99;
         acc += sum[j] = float4((w.x * sharp(T0, a) + w.y * sharp(T1, z)) / (w.x + w.y), 1) * k;
     }
-    float hud = M[id.xy]; float3 o = acc.rgb / acc.a;
-    if (hud > 0) o = lerp(o, lerp(T0[id.xy].rgb, T1[id.xy].rgb, t), hud);
-    OutC[id.xy] = float4(o, 1);
+    OutC[id.xy] = float4(lerp(acc.rgb / acc.a, fijo, hud), 1);
 }
