@@ -28,6 +28,7 @@ l ./freegeneration 3 sh -c 'exit 7'; es "código de salida" "$r $(ahora)" "7 FG_
 l MANGOHUD=1 FG_Multiplier=3 ./freegeneration $P > "$t/o"; es "tope 180/3" "$(grep -o 'fps_limit=[0-9]*' "$t/o")" fps_limit=60
 l MANGOHUD=1 ./freegeneration $P > "$t/o"; es "tope 180/2" "$(grep -o 'fps_limit=[0-9]*' "$t/o")" fps_limit=90
 l MANGOHUD=1 FG_Adaptive=1 FG_Target_FPS=120 ./freegeneration $P > "$t/o"; es "tope 120/2" "$(grep -o 'fps_limit=[0-9]*' "$t/o")" fps_limit=60
+for m in 1 4; do l MANGOHUD=1 FG_Adaptive=1 FG_Multiplier=$m ./freegeneration $P > "$t/o"; es "Auto olvida el x$m" "$(grep -o 'fps_limit=[0-9]*' "$t/o")" fps_limit=90; done
 l MANGOHUD=1 MANGOHUD_CONFIG=fps_limit=77 ./freegeneration $P > "$t/o"; es "tope ajeno" "$(grep -o 'fps_limit=[0-9]*' "$t/o")" fps_limit=77
 l MANGOHUD=1 FG_Multiplier=1 ./freegeneration $P > "$t/o"; es "x1 sin tope" "$(grep -c fps_limit "$t/o")" 0
 l ./freegeneration $P > "$t/o"; es "sin MangoHud" "$(cat "$t/o")" ""
@@ -91,7 +92,11 @@ click("+"); assert b.p["FG_FPS_LIMIT"] == 51
 b.set("FG_FLOW_SCALE", 0.3); b.set("FG_MULTIPLIER", 4); b.pick(1)  # cambiar de juego guarda lo pendiente
 p = v.load("42"); assert p["FG_FLOW_SCALE"] == "0.3" and p["FG_MULTIPLIER"] == "4" and p["FG_LOG"] == "1" and p["FG_FPS_LIMIT"] == "51", p
 live = (v.CACHE / "ajustes").read_text().split(); assert "FG_MULTIPLIER=4" in live and "FG_FLOW_SCALE=0.3" in live, live  # y lo aplica al juego abierto
-b.pick(0); b.forget(); assert not (v.PROFILES / "42").exists() and b.p["FG_MULTIPLIER"] == 2 and b.rate["free"]
+assert "FG_FREESYNC" not in p  # sin tocarlo, sigue al ajuste general
+b.pick(0); b.set("FG_FREESYNC", 0); b.store(); assert v.load("42")["FG_FREESYNC"] == "0"
+b.set("FG_FREESYNC", 1); b.store(); assert v.load("42")["FG_FREESYNC"] == "1"  # tocado, se queda
+b.set("FG_MULTIPLIER", 1); b.set("FG_ADAPTIVE", 1); b.set("FG_INSIDE", 1); assert not b.rate["free"]  # Auto sí pone límite
+b.forget(); assert not (v.PROFILES / "42").exists() and b.p["FG_MULTIPLIER"] == 2 and b.rate["free"]
 b.set("FG_INSIDE", 1); hz = b.rate["hz"]; assert b.rate["real"] == int(hz * 0.98 / 2) and b.rate["shown"] == 2 * b.rate["real"], b.rate
 b.forget(); (v.PROFILES / "42").write_text("FG_MULTIPLIER=dos\nFG_FPS_LIMIT=auto\n\nbasura\n"); b.pick(0); assert b.p["FG_MULTIPLIER"] == 2 and b.p["FG_FPS_LIMIT"] == 0
 for h in range(0, 360, 5):  # cualquier arte da colores que se leen

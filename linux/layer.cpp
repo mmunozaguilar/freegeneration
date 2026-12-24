@@ -222,15 +222,16 @@ struct Swap {
         idle.push_back(index);
 
         FG_VK(begin(slot[s].c));
-        ip->record(slot[s].c, s, M, cfg.perf, 2 * cfg.ui, M > 1 ? step / dt : 0);
+        ip->record(slot[s].c, s, M, cfg.perf, 2 * cfg.ui, dt > 0 ? step / dt : 0);
         FG_VK(submit(slot[s].c, slot[s].copied, VK_NULL_HANDLE, slot[s].done));
         frame++;
         { std::lock_guard l(m); pending = { s, M, step }; has = true; }
         cv.notify_all();
 
         // Tope del juego. Al ras de los Hz se llenaría la cola de la pantalla y subiría el retraso. MangoHud no sirve: va por debajo y contaría los generados.
-        const double asked = cfg.limit ? cfg.limit : userCap, cap = asked > 0 ? asked : std::min(goal, hz * 0.98) / cfg.mult;
-        if (cap > 0 && (asked > 0 || (cfg.mult > 1 && !cfg.off))) { // el que pide el usuario vale también sin interpolar
+        const int mult = cfg.adaptive ? 2 : cfg.mult; // con Auto no cuenta el que quedó elegido; ×2 es el tope más alto que aún genera
+        const double asked = cfg.limit ? cfg.limit : userCap, cap = asked > 0 ? asked : std::min(goal, hz * 0.98) / mult;
+        if (cap > 0 && (asked > 0 || (mult > 1 && !cfg.off))) { // el que pide el usuario vale también sin interpolar
             next = std::max(next + span(1000 / cap), Clock::now());
             std::this_thread::sleep_until(next);
         }

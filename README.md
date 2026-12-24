@@ -31,7 +31,7 @@ con los FPS que de verdad salen al monitor («apagado» si no interpola):
 
     MANGOHUD=1 FG_Multiplier=2 ~/.local/bin/freegeneration %command%
 
-Si no hay `fps_limit` en `MANGOHUD_CONFIG` ni en `MangoHud.conf`, pone Hz de la pantalla principal (con `FG_Adaptive`, `FG_Target_FPS`) ÷ `FG_Multiplier`. En otra pantalla,
+Si no hay `fps_limit` en `MANGOHUD_CONFIG` ni en `MangoHud.conf`, pone Hz de la pantalla principal ÷ `FG_Multiplier`; con `FG_Adaptive`, `FG_Target_FPS` ÷ 2, sea cual sea `FG_Multiplier`. En otra pantalla,
 o si cambia el multiplicador en marcha, ponga usted el límite: `MANGOHUD_CONFIG=read_cfg,fps_limit=72`.
 
 ### Ventana de ajustes y perfiles

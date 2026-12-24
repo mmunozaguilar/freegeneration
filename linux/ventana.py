@@ -108,6 +108,11 @@ def save(key, values):
     new.replace(PROFILES / key)
 
 
+def freesync():
+    """Lo que dice «freegeneration freesync» para todos los juegos."""
+    return 0 if (CACHE / "freesync").exists() else 1
+
+
 def running():
     """Clave del juego abierto con freegeneration, o None."""
     try:
@@ -175,7 +180,7 @@ class Backend(QObject):
                   "FG_FPS_LIMIT": int(number("FG_FPS_LIMIT", 0, 0, 1000)), "FG_ADAPTIVE": int(number("FG_ADAPTIVE", 0, 0, 1)),
                   "FG_TARGET_FPS": int(number("FG_TARGET_FPS", 0, 0, 1000)), "FG_PERFORMANCE": int(number("FG_PERFORMANCE", 0, 0, 1)),
                   "FG_FLOW_SCALE": number("FG_FLOW_SCALE", 0.5, 0.25, 1), "FG_UI_THRESHOLD": number("FG_UI_THRESHOLD", 0.5, 0, 1),
-                  "FG_MANGOHUD": int(number("FG_MANGOHUD", 0, 0, 1)), "FG_FREESYNC": int(number("FG_FREESYNC", 0 if (CACHE / "freesync").exists() else 1, 0, 1))}
+                  "FG_MANGOHUD": int(number("FG_MANGOHUD", 0, 0, 1)), "FG_FREESYNC": int(number("FG_FREESYNC", freesync(), 0, 1))}
         self.changed.emit()
 
     @pyqtSlot(str, float)
@@ -191,7 +196,9 @@ class Backend(QObject):
         if self.timer.isActive(): self.timer.stop(); self.store()
 
     def store(self):
-        try: save(self.key, load(self.key) | self.values())  # conserva lo que la ventana no enseña, como FG_LOG
+        old, new = load(self.key), self.values()
+        if "FG_FREESYNC" not in old and self.p["FG_FREESYNC"] == freesync(): del new["FG_FREESYNC"]  # sin tocarlo, sigue al ajuste general
+        try: save(self.key, old | new)  # conserva lo que la ventana no enseña, como FG_LOG
         except OSError as e: self.say(f"No se pudo guardar: {e}"); return
         self.changed.emit()
         self.apply("Guardado")
@@ -237,7 +244,7 @@ class Backend(QObject):
     def rate(self):
         """Fps del juego y en pantalla. real = 0 si no se pueden saber de antemano."""
         if not self.p: return {"real": 0, "shown": 0, "hz": 0, "text": "", "advice": 0, "free": False}
-        inside, m, real = self.p["FG_INSIDE"], self.p["FG_MULTIPLIER"], self.p["FG_FPS_LIMIT"]
+        inside, m, real = self.p["FG_INSIDE"], 2 if self.p["FG_ADAPTIVE"] else self.p["FG_MULTIPLIER"], self.p["FG_FPS_LIMIT"]
         free = not real and (m == 1 or not inside and not self.p["FG_MANGOHUD"])  # nadie pone el límite automático
         hz = round(QGuiApplication.primaryScreen().refreshRate()); text = ""; advice = 0
         if self.p["FG_ADAPTIVE"]: real, text = 0, f"Usted ve hasta {self.p['FG_TARGET_FPS'] or hz}"

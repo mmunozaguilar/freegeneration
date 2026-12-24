@@ -5,7 +5,7 @@
 # freegeneration ventana                 abre la ventana de ajustes, con un perfil por juego. Lo que diga la línea de Steam manda sobre el perfil.
 # freegeneration freesync                 activa o desactiva apagar FreeSync mientras interpola (lo devuelve al apagar). Viene desactivado.
 # Al abrir un programa se enciende solo cuando su ventana lleva unos 2 s delante; Ctrl+Alt+S apaga y enciende. Si el programa usa MangoHud (MANGOHUD=1): le añade los fps en pantalla y, si nadie puso fps_limit,
-# limita el juego a Hz de la pantalla principal (o FG_Target_FPS) / FG_Multiplier. Todo por variables: no edita MangoHud.conf.
+# limita el juego a Hz de la pantalla principal (o FG_Target_FPS) / FG_Multiplier (con FG_Adaptive, siempre / 2). Todo por variables: no edita MangoHud.conf.
 d="$HOME/.cache/freegeneration"; mkdir -p "$d" || exit 1
 perfiles="${XDG_CONFIG_HOME:-$HOME/.config}/freegeneration/perfiles"
 uso='FG_Multiplier=1|2|3|4   cuadros en pantalla por cada cuadro del juego (2)
@@ -82,7 +82,7 @@ if [ -z "$MANGOHUD" ]; then
   elif [ "$tope" ] && [ ! "$dentro" ]; then solo=1; export MANGOHUD=1 MANGOHUD_CONFIG="no_display,fps_limit=$tope"; fi # por fuera solo él puede frenar al juego; sin dibujar nada
 fi
 if [ "$MANGOHUD" = 1 ] && [ ! "$solo" ]; then  # la línea sale en la letra secundaria, que de serie es diminuta
-  c=${MANGOHUD_CONFIG-read_cfg}; n=$(valor FG_MULTIPLIER); n=${n:-2}
+  c=${MANGOHUD_CONFIG-read_cfg}; n=$(valor FG_MULTIPLIER); n=${n:-2}; [ "$(valor FG_ADAPTIVE)" = 1 ] && n=2 # como la capa: con Auto no cuenta el que quedó elegido
   if [ "$dentro" ]; then # MangoHud va por debajo de la capa y limitaría también los generados: el tope lo pone la capa
     export FREEGENERATION_CAP="$({ cat "${XDG_CONFIG_HOME:-$HOME/.config}/MangoHud/MangoHud.conf" 2>/dev/null; printf '%s\n' "$c" | tr , '\n'; } | sed -n 's/^fps_limit=\([0-9]*\).*/\1/p' | tail -n1)"
     c="$c,fps_limit=0"
