@@ -89,7 +89,8 @@ struct Swap {
     uint32_t turn = 0;
 
     std::thread th; std::mutex m; std::condition_variable cv;
-    struct Pending { int s, M; double step; }; // step: ms entre dos imágenes
+    struct Pending { int s, n; Smoother::Out o[Smoother::MAX]; bool fixed; Clock::time_point at; }; // fixed: instantes desde `birth`; si no, desde que la GPU termina
+    const Clock::time_point birth = Clock::now(); Smoother smooth; std::atomic<double> lat{ 0 }; // lat: ms desde que llega un cuadro hasta que la GPU termina con él
     bool has = false, stop = false; Pending pending{};
     std::atomic<VkResult> state{ VK_SUCCESS };
 
@@ -207,8 +208,12 @@ struct Swap {
         last = now;
         if (M == 1) dt = 0;
         else dt = dt > 0 && std::fabs(gap - dt) < dt * 0.5 ? dt + (gap - dt) * 0.2 : gap;
-        // El real sale lo antes que admite la pantalla, y los generados se calculan para el instante en que se verán: menos retraso y el movimiento sigue recto.
-        const double step = hz > 0 ? std::min(dt / M, 1000 / hz) : dt / M;
+        const double step = dt / M;
+        Pending p{ s, M, {}, cfg.smooth && M > 1, now };
+        if (p.fixed) p.n = smooth.plan(ms(now - birth), lat, M, 0, p.o);
+        else { smooth.live = false; for (int k = 0; k < M; k++) p.o[k] = { k * step, float(k + 1) / M }; }
+        float t[Smoother::MAX]; int made = 0;
+        for (int k = 0; k < p.n; k++) if (p.o[k].t < 1) t[made++] = p.o[k].t;
 
         VkCommandBuffer c = copyCmd[s];
         FG_VK(begin(c));
@@ -222,10 +227,10 @@ struct Swap {
         idle.push_back(index);
 
         FG_VK(begin(slot[s].c));
-        ip->record(slot[s].c, s, M, cfg.perf, 2 * cfg.ui, dt > 0 ? step / dt : 0);
+        ip->record(slot[s].c, s, made, t, cfg.perf, 2 * cfg.ui);
         FG_VK(submit(slot[s].c, slot[s].copied, VK_NULL_HANDLE, slot[s].done));
         frame++;
-        { std::lock_guard l(m); pending = { s, M, step }; has = true; }
+        { std::lock_guard l(m); pending = p; has = true; }
         cv.notify_all();
 
         // Tope del juego. Al ras de los Hz se llenaría la cola de la pantalla y subiría el retraso. MangoHud no sirve: va por debajo y contaría los generados.
@@ -250,15 +255,19 @@ struct Swap {
                 if (stop) return;
                 p = pending;
             }
+            const bool late = f.GetFenceStatus(d->h, slot[p.s].done) == VK_SUCCESS;
             VkResult r = wait(slot[p.s].done);
             // A partir de aquí la GPU ha terminado todo lo del cuadro anterior: el juego puede reutilizar su hueco.
             { std::lock_guard l(m); has = false; }
             cv.notify_all();
-            const auto base = Clock::now();
-            for (int k = 1; r >= 0 && k <= p.M; k++) { // generados en base, base + step… y el real al final; 0,3 ms antes, que es lo que tarda en salir tras la espera (medido)
-                std::this_thread::sleep_until(base + span(p.step * (k - 1) - (k > 1 ? 0.3 : 0)));
-                r = show(k < p.M ? ip->generated(p.s, k) : ip->real(p.s));
-                auto t = Clock::now(); double g = ms(t - prev); prev = t; shown++; sum2 += g * g; worst = std::max(worst, g);
+            const auto done = Clock::now(), base = p.fixed ? birth : done;
+            if (const double x = ms(done - p.at), y = lat; !late || x < y) lat = y + (x - y) * (x > y ? 0.3 : 0.05); // si ya había terminado, x es de más
+            for (int k = 0, g = 1; r >= 0 && k < p.n; k++) {
+                const VkImage img = p.o[k].t < 1 ? ip->generated(p.s, g++) : ip->real(p.s);
+                if (p.fixed && k + 1 < p.n && Clock::now() > base + span(p.o[k + 1].at)) continue; // ya toca la siguiente
+                std::this_thread::sleep_until(base + span(p.o[k].at));
+                r = show(img);
+                auto t = Clock::now(); double e = ms(t - prev); prev = t; shown++; sum2 += e * e; worst = std::max(worst, e);
             }
             if (r != VK_SUCCESS && r != VK_NOT_READY) { std::lock_guard l(m); state = r; }
             if (r < 0) { cv.notify_all(); return; }

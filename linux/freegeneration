@@ -10,6 +10,7 @@ d="$HOME/.cache/freegeneration"; mkdir -p "$d" || exit 1
 perfiles="${XDG_CONFIG_HOME:-$HOME/.config}/freegeneration/perfiles"
 uso='FG_Multiplier=1|2|3|4   cuadros en pantalla por cada cuadro del juego (2)
 FG_Performance=0|1      más barato para la GPU, algo peor (0)
+FG_Smooth=0|1           ritmo parejo y tirones más cortos, con algo más de retraso (0)
 FG_Flow_Scale=0.25…1    resolución a la que busca el movimiento (0.5)
 FG_UI_Threshold=0…1     protección del HUD: 0 ninguna, 1 máxima (0.5)
 FG_Adaptive=0|1         elige solo el multiplicador, siempre entero, para acercarse a FG_Target_FPS (0)
@@ -30,7 +31,7 @@ ajuste() {
   case $k in FG_PERFORMANCE_MODE|FG_PERF) k=FG_PERFORMANCE ;; FG_ADAPTIVE_FG) k=FG_ADAPTIVE ;; esac # como en LSFG
   case $k in
     FG_MULTIPLIER) case $v in [1-4]) ;; *) fallo "$1=$2 no vale: 1, 2, 3 o 4"; return ;; esac ;;
-    FG_PERFORMANCE|FG_ADAPTIVE|FG_FREESYNC|FG_INSIDE|FG_MANGOHUD|FG_LOG) case $v in 0|1) ;; true) v=1 ;; false) v=0 ;; *) fallo "$1=$2 no vale: 0 o 1"; return ;; esac ;;
+    FG_PERFORMANCE|FG_SMOOTH|FG_ADAPTIVE|FG_FREESYNC|FG_INSIDE|FG_MANGOHUD|FG_LOG) case $v in 0|1) ;; true) v=1 ;; false) v=0 ;; *) fallo "$1=$2 no vale: 0 o 1"; return ;; esac ;;
     FG_FLOW_SCALE) entre 0.25 "$v" 1 || { fallo "$1=$2 no vale: de 0.25 a 1"; return; } ;;
     FG_UI_THRESHOLD) entre 0 "$v" 1 || { fallo "$1=$2 no vale: de 0 a 1"; return; } ;;
     FG_TARGET_FPS) case $v in auto) ;; *[!0-9]*|'') fallo "$1=$2 no vale: auto o un número de fps"; return ;; *) entre 0 "$v" 1000 || { fallo "$1=$2 no vale: hasta 1000"; return; } ;; esac ;;

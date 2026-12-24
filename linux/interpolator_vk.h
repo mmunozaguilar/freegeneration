@@ -24,7 +24,7 @@
     X(CreateDescriptorPool) X(DestroyDescriptorPool) X(AllocateDescriptorSets) X(UpdateDescriptorSets) \
     X(CreateCommandPool) X(DestroyCommandPool) X(AllocateCommandBuffers) X(BeginCommandBuffer) X(EndCommandBuffer) \
     X(CmdPipelineBarrier) X(CmdCopyImage) X(CmdBindPipeline) X(CmdBindDescriptorSets) X(CmdPushConstants) X(CmdDispatch) \
-    X(CreateFence) X(DestroyFence) X(WaitForFences) X(ResetFences) X(CreateSemaphore) X(DestroySemaphore)
+    X(CreateFence) X(DestroyFence) X(WaitForFences) X(GetFenceStatus) X(ResetFences) X(CreateSemaphore) X(DestroySemaphore)
 
 struct DevFns {
 #define X(n) PFN_vk##n n = nullptr;
@@ -57,7 +57,7 @@ inline void transition(const DevFns& f, VkCommandBuffer c, VkImage img, VkImageL
 
 class Interpolator {
 public:
-    static constexpr int SLOTS = 3, MAXM = 4; // cuadros reales vivos a la vez; multiplicador máximo
+    static constexpr int SLOTS = 3, MAXM = 5; // cuadros reales vivos a la vez; imágenes por cuadro real, contándolo
 
 private:
     struct Tex { VkImage i = VK_NULL_HANDLE; VkImageView v = VK_NULL_HANDLE; uint32_t w = 0, h = 0; VkFormat f{}; };
@@ -227,18 +227,23 @@ public:
     // Una vez, antes de nada: todo se queda en GENERAL.
     void prepare(VkCommandBuffer c) { for (Tex* x : all) transition(*f, c, x->i, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL); }
 
-    // El color del hueco s ya está copiado. Calcula el flujo contra el hueco anterior y genera M-1 cuadros.
-    // Con M = 1 solo prepara la luminancia que necesitará el cuadro siguiente.
-    // perf: más barato, algo peor. hud: protección del HUD, 1 = normal. step: qué parte del cuadro real separa dos imágenes en pantalla.
-    void record(VkCommandBuffer c, int s, int M, bool perf, float hud, double step = 0) {
-        if (step <= 0) step = 1.0 / M;
-        const size_t n = lv.size();
-        for (size_t i = 0; i < (M > 1 ? flow[s].size() : n); i++) {
-            if (perf && i >= 5 * n && i < 5 * n + 4) continue; // sin segunda vuelta
+    // El color del hueco s ya está copiado. Calcula el flujo contra el hueco anterior y genera n cuadros, en t[i] (0 = el anterior, 1 = este).
+    // Con n = 0 solo prepara la luminancia que necesitará el cuadro siguiente.
+    // perf: más barato, algo peor. hud: protección del HUD, 1 = normal.
+    void record(VkCommandBuffer c, int s, int n, const float* t, bool perf, float hud) {
+        const size_t l = lv.size();
+        for (size_t i = 0; i < (n ? flow[s].size() : l); i++) {
+            if (perf && i >= 5 * l && i < 5 * l + 4) continue; // sin segunda vuelta
             Pass p = flow[s][i]; p.c.opt = p.shader == HUD ? hud : perf; run(c, p);
         }
-        for (int k = 1; k < M; k++) { Pass p = gen[s][k - 1]; p.c.t = float(1 - (M - k) * step); p.c.opt = perf; run(c, p); }
+        for (int k = 0; k < n; k++) { Pass p = gen[s][k]; p.c.t = t[k]; p.c.opt = perf; run(c, p); }
         barrier(*f, c);
+    }
+    // M-1 cuadros; step: qué parte del cuadro real separa dos imágenes en pantalla.
+    void record(VkCommandBuffer c, int s, int M, bool perf, float hud, double step = 0) {
+        if (step <= 0) step = 1.0 / M;
+        float t[MAXM]; for (int k = 1; k < M; k++) t[k - 1] = float(1 - (M - k) * step);
+        record(c, s, M - 1, t, perf, hud);
     }
 
     VkImage real(int s) const { return color[s].i; }

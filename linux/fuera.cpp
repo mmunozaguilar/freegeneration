@@ -292,11 +292,16 @@ static void aim(int64_t t) {
     phase += e > 0 ? e : std::max(e, -0.002);
     phase -= std::floor(phase);
 }
+// El punto de entrega más cercano.
+static int64_t grid(int64_t at) {
+    if (!period) return at;
+    const double p = lane();
+    return vblank + std::llround(double(at - vblank) / period - p) * period + int64_t(period * p);
+}
 // Un solo cuadro por refresco. Devuelve 0 si no cabe.
 static int64_t snap(int64_t at) {
     if (!period) return at;
-    const double p = lane();
-    int64_t a = vblank + std::llround(double(at - vblank) / period - p) * period + int64_t(period * p);
+    int64_t a = grid(at);
     if (a < lastAt + period * 3 / 4) a += std::llround(double(lastAt + period - a) / period) * period;
     if (a - at > period * 3 / 2) return 0;
     return lastAt = a;
@@ -442,11 +447,32 @@ static void onFrame(pw_buffer* b) {
     else { dt = gap; odd = false; }
     // Entre dos imágenes van refrescos enteros, y cada generado se calcula para el instante en que se verá: a 60 fps x2 en 180 Hz son 1 y 2 refrescos, y toca a 2/3 del camino.
     const double step = M == 1 ? 0 : period ? std::max(1.0, std::floor(dt / M / period + 0.05)) * period : dt / M;
-    ip->record(c, s, M, cfg.perf, 2 * cfg.ui, M > 1 ? std::min(step / dt, 1.0 / M) : 0);
+    static const int64_t birth = pts; static Smoother flow; static double lat; Smoother::Out o[Smoother::MAX]; int n = 0;
+    const bool smooth = cfg.smooth && M > 1;
+    if (smooth) {
+        if (flow.live && flow.next) flow.next = (grid(birth + int64_t(flow.next * 1e6)) - birth) / 1e6;
+        n = flow.plan((pts - birth) / 1e6, lat, M, period / 1e6, o);
+        float t[Smoother::MAX]; int made = 0; for (int k = 0; k < n; k++) if (o[k].t < 1) t[made++] = o[k].t;
+        ip->record(c, s, made, t, cfg.perf, 2 * cfg.ui);
+    } else {
+        flow.live = false;
+        ip->record(c, s, M, cfg.perf, 2 * cfg.ui, M > 1 ? std::min(step / dt, 1.0 / M) : 0);
+    }
     submit(c, VK_NULL_HANDLE, VK_NULL_HANDLE, slot[s].done);
     wait(slot[s].done);
     const int64_t t = now(); st.gpu += (t - t0) / 1e6;
     aim(t);
+    lat += ((t - pts) / 1e6 - lat) * (lat == 0 ? 1 : (t - pts) / 1e6 > lat ? 0.3 : 0.05);
+    if (smooth) {
+        for (int k = 0, made = 0; k < n; k++) {
+            const bool real = o[k].t == 1;
+            plan.push_back({ real ? ip->real(s) : ip->generated(s, ++made), lastAt = birth + int64_t(o[k].at * 1e6), pts, real });
+        }
+        base = t;
+        st.buf += (plan.empty() ? 0 : plan.back().at - t) / 1e6;
+        tick();
+        return;
+    }
     const int64_t next = base + int64_t(dt * 0.99); // el 1 % recupera poco a poco el retraso
     base = M > 1 && next > t && next < t + int64_t(dt) ? next : t;
     // Con todos los refrescos ocupados, un atasco suelto dejaría la cola atrasada para siempre: si sobra uno en 60 cuadros seguidos, se salta un generado.

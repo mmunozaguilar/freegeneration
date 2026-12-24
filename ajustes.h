@@ -1,6 +1,7 @@
 // Ajustes FG_*, iguales en Linux y Windows. En Linux los escribe el lanzador «freegeneration»; en Windows son variables de entorno.
 #pragma once
 #include <algorithm>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #ifndef _WIN32
@@ -22,6 +23,7 @@ struct Settings {
     int limit = 0;          // fps del juego, sin contar los generados; 0 = automático. Solo lo aplica la capa de Linux
     int freesync = -1;      // 0 = apagarlo mientras interpola, 1 = no tocarlo, -1 = lo que diga «freegeneration freesync»
     bool inside = false;    // solo Linux: la capa de Vulkan dentro del juego en vez del programa aparte
+    bool smooth = false;    // solo Linux: ritmo de salida constante a cambio de medio cuadro más de retraso
     bool off = false;       // no es una variable: con inside, el atajo la ha apagado
     bool log = false;
 
@@ -39,6 +41,7 @@ struct Settings {
         else if (is("FG_FPS_LIMIT", 0, 1000, true)) limit = (int)v;
         else if (is("FG_FREESYNC", 0, 1, true)) freesync = (int)v;
         else if (is("FG_INSIDE", 0, 1, true)) inside = v;
+        else if (is("FG_SMOOTH", 0, 1, true)) smooth = v;
         else if (is("FG_LOG", 0, 1, true)) log = v;
         else return false;
         return true;
@@ -56,6 +59,42 @@ inline int adaptiveMultiplier(double ratio, int current) {
     int m = std::clamp((int)(ratio + 0.05), 1, 4);
     return m < current && ratio > current - 0.15 ? current : m;
 }
+
+// FG_Smooth: las imágenes salen a paso fijo aunque los cuadros del juego lleguen a destiempo, y cada una se calcula para el instante en que se verá.
+// Todo en ms, con el origen que quiera quien llama.
+struct Smoother {
+    static constexpr int MAX = 5;      // cuatro generadas y la real: a 4x, un cuadro algo largo ya pide cinco
+    struct Out { double at; float t; }; // t = 1: la imagen real; si no, qué parte del camino entre la anterior y esta
+    FrameMean mean; double last = 0;   // cuánto dura un cuadro del juego
+    double came = 0, due = 0;          // llegada (sin el temblor) y salida del último cuadro real
+    double next = 0;                   // instante de la próxima imagen
+    double shift = 0;                  // con refresco fijo: cuánto se mueven los cuadros reales para caer en uno
+    bool live = false;                 // false: el próximo cuadro empieza de cero y sale enseguida
+
+    // Cuadro llegado en `at` y listo en `at + lat`. refresh: 0, o los ms de un refresco si las imágenes solo pueden durar refrescos enteros.
+    // Devuelve cuántas imágenes tocan antes de que salga el siguiente; puede ser 0.
+    int plan(double at, double lat, int M, double refresh, Out* o) {
+        const double gap = at - last, before = due; last = at;
+        if (!live) { live = true; mean = {}; came = at; due = at + lat; next = shift = 0; o[0] = { due, 1 }; return 1; }
+        const double dt = mean.add(mean.n ? std::min(gap, mean.value * 1.5) : gap); // un tirón suelto no cambia el paso
+        const double step = refresh > 0 ? refresh * std::max(1.0, std::floor(dt / M / refresh + 0.05)) : dt / M;
+        const double want = came + dt, e = at - want;
+        came = std::fabs(e) < (refresh > 0 ? refresh * 1.25 : dt * 0.15) ? want + e * 0.1 : at;
+        due = std::max(came + lat + dt - step + dt / 2 + shift, before + step / 2); // dt - step: lo que ya tardaba; dt / 2: la reserva
+        if (!next) next = before + step;
+        const double miss = 0.1 * std::remainder(due - next, step); // que las reales caigan en su sitio
+        if (refresh > 0) shift = std::remainder(shift - miss, step); else next += miss;
+        while (next < at + lat - step / 2) next += step; // un parón más largo que la reserva: esas ya no llegan
+        int n = 0, made = 0;
+        for (; next <= due + step / 4; next += step) {
+            const bool real = next >= due - step / 4;
+            if (n == MAX || (!real && made == MAX - 1)) continue; // shortcut: a 4x, tras un tirón falta alguna; con más huecos en Interpolator (VRAM) cabrían
+            made += !real;
+            o[n++] = { next, real ? 1.f : std::max(0.f, float((next - before) / (due - before))) };
+        }
+        return n;
+    }
+};
 
 #ifndef _WIN32
 inline std::string cache(const char* file) { const char* h = getenv("HOME"); return std::string(h ? h : "") + "/.cache/freegeneration/" + file; }

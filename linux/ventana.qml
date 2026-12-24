@@ -165,7 +165,7 @@ ApplicationWindow {
 
     Item {
         id: hero
-        width: win.width; height: 404 * win.u; clip: true
+        width: win.width; height: 384 * win.u; clip: true
         readonly property int asked: win.p.FG_ADAPTIVE ? 4 : (win.p.FG_MULTIPLIER ?? 2)
         readonly property url art: win.game.hero || win.game.cover
         property int m: 1
@@ -300,7 +300,7 @@ ApplicationWindow {
         id: controls
         visible: win.any
         anchors { top: hero.bottom; topMargin: 22 * win.u; left: parent.left; leftMargin: 40 * win.u; right: parent.right; rightMargin: 40 * win.u }
-        height: 104 * win.u; spacing: 34 * win.u
+        height: 124 * win.u; spacing: 34 * win.u
 
         Row {
             id: multipliers
@@ -348,10 +348,11 @@ ApplicationWindow {
 
         Column {
             id: middle
-            width: 236 * win.u; spacing: 8 * win.u
+            width: 236 * win.u; spacing: 5 * win.u
             Text { text: "Límite del juego"; color: win.soft; font: win.font }
             Amount { width: parent.width; key: "FG_FPS_LIMIT"; name: "Límite de fps del juego"; empty: win.rate.free ? "Sin límite" : "Automático" }
             Toggle { width: parent.width; key: "FG_PERFORMANCE"; text: "Gastar menos GPU" }
+            Toggle { width: parent.width; key: "FG_SMOOTH"; text: "Suavizar (más retraso)" }
         }
 
         Row {

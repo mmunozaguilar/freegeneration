@@ -16,7 +16,7 @@ l FG_UI_Threshold=0,8 ./freegeneration; es mezcla "$(ahora)" "FG_MULTIPLIER=3 FG
 l FG_multiplier=4 ./freegeneration; es mayúsculas "$(ahora)" "FG_MULTIPLIER=4 FG_PERFORMANCE=1 FG_UI_THRESHOLD=0.8"
 l ./freegeneration 2; es corto "$(ahora)" "FG_MULTIPLIER=2 FG_PERFORMANCE=1 FG_UI_THRESHOLD=0.8"
 l ./freegeneration > "$t/o"; es enseña "$(tail -n1 "$t/o")" "Ahora: FG_PERFORMANCE=1 FG_UI_THRESHOLD=0.8 FG_MULTIPLIER=2"
-for v in FG_Multiplier=5 FG_Multiplier=1.5 FG_Multiplier= FG_Performance=2 FG_Flow_Scale=0.1 FG_Flow_Scale=1.1 FG_UI_Threshold=x FG_Target_FPS=1001 FG_Target_FPS=-5 FG_Multiplicador=2; do
+for v in FG_Multiplier=5 FG_Multiplier=1.5 FG_Multiplier= FG_Performance=2 FG_Smooth=2 FG_Flow_Scale=0.1 FG_Flow_Scale=1.1 FG_UI_Threshold=x FG_Target_FPS=1001 FG_Target_FPS=-5 FG_Multiplicador=2; do
   l "$v" ./freegeneration; es "rechaza $v" "$r $(ahora)" "2 FG_MULTIPLIER=2 FG_PERFORMANCE=1 FG_UI_THRESHOLD=0.8"
 done
 l ./freegeneration true; es "juego nuevo, de serie" "$(ahora)" ""
@@ -88,9 +88,10 @@ def click(name):
     QTest.mouseClick(win, Qt.MouseButton.LeftButton, pos=item.mapToScene(QPointF(item.width() / 2, item.height() / 2)).toPoint())
 click("Dentro"); assert b.p["FG_INSIDE"] == 1
 click("Por fuera"); click("Gastar menos GPU"); assert b.p["FG_INSIDE"] == 0 and b.p["FG_PERFORMANCE"] == 0
+click("Suavizar (más retraso)"); assert b.p["FG_SMOOTH"] == 1
 click("+"); assert b.p["FG_FPS_LIMIT"] == 51
 b.set("FG_FLOW_SCALE", 0.3); b.set("FG_MULTIPLIER", 4); b.pick(1)  # cambiar de juego guarda lo pendiente
-p = v.load("42"); assert p["FG_FLOW_SCALE"] == "0.3" and p["FG_MULTIPLIER"] == "4" and p["FG_LOG"] == "1" and p["FG_FPS_LIMIT"] == "51", p
+p = v.load("42"); assert p["FG_FLOW_SCALE"] == "0.3" and p["FG_MULTIPLIER"] == "4" and p["FG_LOG"] == "1" and p["FG_FPS_LIMIT"] == "51" and p["FG_SMOOTH"] == "1", p
 live = (v.CACHE / "ajustes").read_text().split(); assert "FG_MULTIPLIER=4" in live and "FG_FLOW_SCALE=0.3" in live, live  # y lo aplica al juego abierto
 assert "FG_FREESYNC" not in p  # sin tocarlo, sigue al ajuste general
 b.pick(0); b.set("FG_FREESYNC", 0); b.store(); assert v.load("42")["FG_FREESYNC"] == "0"
@@ -120,9 +121,38 @@ int adaptive(double hz, double fps, int from) { // KWin entrega las capturas en 
     }
     assert(!changes); return m;
 }
+// Cuadros cada `base` ms ± jit, con uno `spike` ms más largo cada 40. Devuelve el hueco más largo entre dos imágenes y comprueba el paso y el movimiento.
+double smooth(double base, double jit, double spike, int M, double refresh, double lat = 1.5, int* reals = nullptr) {
+    Smoother s; Smoother::Out o[Smoother::MAX]; double at = 0, prev = 0, worst = 0, was = 0, off = 0; int shown = 0;
+    for (int i = 0; i < 2000; i++) {
+        const double before = at; at += base + jit * ((i * 7919 % 201) / 100.0 - 1) + (i % 40 == 39 ? spike : 0);
+        if (refresh) at = std::round(at / refresh) * refresh;
+        const int n = s.plan(at, lat, M, refresh, o); double t = 0; int made = 0;
+        for (int k = 0; k < n; k++) {
+            assert(o[k].t >= t && o[k].t <= 1 && o[k].at > prev); t = o[k].t; made += t < 1; if (reals && i > 100) *reals += t == 1;
+            if (i > 100) {
+                assert(o[k].at >= at + lat - base / M); worst = std::max(worst, o[k].at - prev); shown++;
+                const double lag = o[k].at - (before + (at - before) * o[k].t); if (shown > 1) off = std::max(off, std::fabs(lag - was)); was = lag; // cuánto cambia el retraso de lo que se ve
+            }
+            prev = o[k].at;
+        }
+        assert(made < Smoother::MAX);
+    }
+    if (!spike && !refresh) assert(std::fabs(shown / 1899.0 - M) < 0.02 && off < 2 * jit + base / M / 4);
+    return worst;
+}
 int main() {
+    for (int M = 2; M <= 4; M++) for (double base : { 8.0, 12.5, 16.7, 25.0 }) {
+        assert(smooth(base, 0, 0, M, 0) < base / M * 1.01);                    // parejo sigue parejo
+        assert(smooth(base, base * 0.1, 0, M, 0) < base / M * 1.05);           // el temblor desaparece
+        assert(smooth(base, 0, base * 0.4, M, 0) < base / M * (M < 4 ? 1.1 : 2.1)); // y un tirón menor que la reserva
+        assert(smooth(base, 0, 60, M, 0) < 60 + base / M);                     // uno mayor se nota menos
+    }
+    const double r = 1000 / 180.0;
+    for (double fps : { 60, 80, 90 }) { const double st = r * std::max(1.0, std::floor(1000 / fps / 2 / r + 0.05)); assert(smooth(1000 / fps, 0, 0, 2, r) < st * 1.01); }
+    for (int M = 2; M <= 4; M++) for (double lat = 0.5; lat < 6; lat += 0.5) { int n = 0; assert(smooth(M * r, 0, 0, M, r, lat, &n) < r * 1.01 && n > 1850); } // cada cuadro real se ve, caiga donde caiga
     Settings a = settings();
-    assert(a.mult == 3 && a.flow == 0.25f && a.perf && a.ui == 0 && a.adaptive && a.target == 141 && a.freesync == 0 && a.limit == 72 && a.log && !a.inside && !a.off);
+    assert(a.mult == 3 && a.flow == 0.25f && a.perf && a.ui == 0 && a.adaptive && a.target == 141 && a.freesync == 0 && a.limit == 72 && a.log && a.smooth && !a.inside && !a.off);
     assert(!a.set("FG_MULTIPLIER", "5") && !a.set("FG_MULTIPLIER", "2x") && !a.set("FG_MULTIPLIER", "nan") && !a.set("FG_NADA", "1") && !a.set("FG_FLOW_SCALE", "") && a.mult == 3);
     assert(a.set("FG_TARGET_FPS", "auto") && a.target == 0);
     assert(adaptiveMultiplier(1.9, 2) == 2 && adaptiveMultiplier(1.9, 1) == 1 && adaptiveMultiplier(1.8, 2) == 1); // el margen que evita el baile
@@ -133,6 +163,6 @@ int main() {
     }
 }
 C
-l FG_Multiplier=3 FG_Flow_Scale=0.25 FG_Performance=1 FG_UI_Threshold=0 FG_Adaptive_FG=true FG_Target_FPS=141 FG_FreeSync=0 FG_FPS_Limit=72 FG_Log=1 ./freegeneration
+l FG_Multiplier=3 FG_Flow_Scale=0.25 FG_Performance=1 FG_UI_Threshold=0 FG_Adaptive_FG=true FG_Target_FPS=141 FG_FreeSync=0 FG_FPS_Limit=72 FG_Smooth=1 FG_Log=1 ./freegeneration
 c++ -std=c++17 -Wall -Wextra -I.. "$t/p.cpp" -o "$t/p" && HOME="$t" "$t/p" || mal=1
 [ $mal = 0 ] && echo Bien || exit 1

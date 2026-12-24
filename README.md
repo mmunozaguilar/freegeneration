@@ -75,6 +75,7 @@ Se escriben delante del comando, como los de LSFG. Da igual usar mayúsculas o m
 | `FG_UI_Threshold` | 0 a 1 (0.5) | Protección del HUD: 0 = ninguna, 1 = máxima |
 | `FG_Adaptive` | 0 o 1 (0) | Elige solo el multiplicador, siempre entero, para acercarse al objetivo sin pasarlo |
 | `FG_Target_FPS` | `auto` o fps (`auto`) | Objetivo de `FG_Adaptive`. `auto` = Hz de la pantalla |
+| `FG_Smooth` | 0 o 1 (0) | Solo Linux, por fuera y por dentro. Ritmo parejo y tirones más cortos, a cambio de [algo más de retraso](#suavizar) |
 | `FG_Inside` | 0 o 1 (0) | Solo Linux y solo en la línea que abre el juego. 1 = [dentro del juego](#dentro-del-juego). No usar con anticheat |
 | `FG_FPS_Limit` | `auto` o fps (`auto`) | Solo Linux. Tope del juego, sin contar los generados; manda sobre el `fps_limit` de MangoHud. Por fuera lo pone MangoHud (si no está activo, se carga sin dibujar nada) y solo vale al abrir el juego |
 | `FG_MangoHud` | 0 o 1 (0) | Solo Linux y solo al abrir el juego. 1 = como `MANGOHUD=1` |
@@ -121,7 +122,7 @@ Tiene 5 s para enfocar el juego, en ventana o sin bordes. Enter en la consola pa
 - `linux/video.cpp` y `probar.fish`: interpolan un vídeo.
 - `linux/ventana.py` y `ventana.qml`: la ventana de ajustes (datos y aspecto).
 - `linux/freegeneration`: el comando; carga el perfil del juego y pasa las `FG_*` a `~/.cache/freegeneration/ajustes`.
-- `linux/prueba.sh`: prueba del comando, los ajustes y el multiplicador adaptativo.
+- `linux/prueba.sh`: prueba del comando, los ajustes, el multiplicador adaptativo y el ritmo de `FG_Smooth`.
 
 ## Cómo funciona
 1. **Captura.** En Linux, KWin entrega solo la ventana del juego. En Windows, WGC con `CreateForWindow` entrega solo la ventana del juego. Desktop Duplication captura el
@@ -161,24 +162,41 @@ ya encaja; en escenas que no encajan ahorra menos. En la gráfica integrada: 55,
 ganando: 14,69 dB frente a 11,3.
 
 **Retraso añadido dentro del juego**, mediana en ms hasta que la imagen puede salir en un monitor FreeSync de 180 Hz. El monitor está simulado a partir de
-los instantes de entrega. De 1 a 4 tandas cortas por caso:
+los instantes de entrega. De 1 a 4 tandas cortas por caso. **Medido antes de repartir los cuadros a partes iguales** (ver «Reparto» abajo):
 
 | Caso | LSFG | `FG_Inside=1` |
 |---|---|---|
-| 60 → 120 | 7,1–7,5 | **6,9–7,0** (antes 9,5) |
-| 60 → 120, GPU cargada | 8,1 | **7,6–7,8** (antes 10,0) |
+| 60 → 120 | **7,1–7,5** | 6,9–7,0; ya no vale: ahora ~9,5 (calculado) |
+| 60 → 120, GPU cargada | **8,1** | 7,6–7,8; ya no vale: ahora ~10 (calculado) |
 | 88 → 176 | 7,2–7,5 | **7,0–7,1** |
 | 88 → 176, GPU cargada | 8,0 | **7,4** |
 | 60 → 3x | 13,1–13,2 | **12,9** |
 | 45 → 4x | **18,6** | 18,7 |
 
-- La ventaja es pequeña (0,1–0,6 ms). Sin contar el monitor, LSFG entrega antes (1,6–5,6 ms frente a 6,7–7,6 en 2x), pero saca los cuadros tan juntos que el monitor los hace esperar.
+- Donde queda ventaja es pequeña (0,1–0,6 ms). Sin contar el monitor, LSFG entrega antes (1,6–5,6 ms frente a 6,7–7,6 en 2x), pero saca los cuadros tan juntos que el monitor los hace esperar.
 - **Movimiento** (desviación entre lo que se ve y cuándo se ve): a 60 → 120, LSFG 33 % y freegeneration 0–3 %; a 88 → 176, empate (3–4 % y 2–3 %);
   a 3x y 4x gana LSFG (0 % frente a 3–4 %).
-- **Cómo se consigue:** el cuadro real sale en cuanto la pantalla lo admite y cada generado se calcula para el instante en que se verá. Por eso a 60 → 120 los
-  cuadros duran distinto (5,6 y 11,1 ms), pero el movimiento va recto.
+- **Reparto:** antes el cuadro real salía en cuanto la pantalla lo admitía. Ganaba retraso, pero a 60 → 120 los cuadros duraban 5,6 y 11,1 ms, y eso
+  se ve como un serrucho en la gráfica de tiempos. Ahora todos duran lo mismo. Coste calculado, sin medir: +0,7 ms a 80 → 160 y +2,8 a 60 → 120, donde
+  LSFG vuelve a ir por delante. Cuando los FPS por el multiplicador llenan los Hz (88 → 176, 60 → 3x, 45 → 4x) casi no cambia. El movimiento no se ha vuelto a medir.
 - **Por fuera** (KDE virtual de 180 Hz), de captura a pantalla: 11,1 ms en régimen a 60 → 120 y 90 → 180; 16,7 a 3x; 22–28 a 4x. Sigue detrás de LSFG. En frío, o tras
   un tropiezo, puede estar en 16,7 ms unos segundos (22,2 a 3x); antes podía quedarse así hasta cerrar. 11,1 son dos refrescos, el mínimo práctico a 180 Hz.
+
+### Suavizar
+`FG_Smooth=1` guarda medio cuadro más y reparte las imágenes a ritmo fijo. Por dentro acorta los tirones; por fuera, además, llena todos los refrescos: a 80 FPS y 2x
+en 180 Hz enseña 180 imágenes por segundo en vez de 160 (genera más, gasta algo más de GPU). Un parón más largo que esa reserva se sigue notando.
+
+RX 9070 XT, 720p, juego de prueba a 80 FPS y 2x. Tiempo entre imágenes en ms: desviación / peor.
+
+| Caso | Dentro, antes | Dentro, ahora | Dentro, `FG_Smooth=1` | Fuera | Fuera, `FG_Smooth=1` |
+|---|---|---|---|---|---|
+| Parejo | 0,94 / 7,41 | 0,09 / 6,48 | **0,01 / 6,28** | 1,84 / 11,13 | **0,00 / 5,56** |
+| Tirón de 7 ms cada 20 cuadros | 1,57 / 14,34 | 1,74 / 13,19 | **0,50 / 12,57** | 2,01 / 11,13 | **0,83–0,93 / 11,13** |
+| Tirón de 25 ms cada 20 cuadros | 4,31 / 32,24 | 4,79 / 32,15 | **2,94 / 29,01** | 3,84 / 27,82 | **1,62–2,11 / 22,26** |
+
+- **Retraso por fuera**, de captura a pantalla: 16,7 → 22,3 ms a 80 y a 90 FPS, 16,7 → 27,8 a 60, 27,8 → 38,9 a 45 con 4x. Por dentro son unos 6 ms más a 80, calculados.
+- Por fuera, 80 × 2 = 160 no encaja en 180 Hz fijos: sin `FG_Smooth` siempre hay serrucho. Con 90 FPS encaja solo.
+- Falta probarlo con un juego de verdad y en un monitor con FreeSync.
 
 **Imagen, 20 tríos de un solo juego** (Longshot, 1080p), PSNR total / en zonas móviles. Ganamos en 17 de 20:
 
