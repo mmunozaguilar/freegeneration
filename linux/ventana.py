@@ -190,7 +190,7 @@ class Backend(QObject):
             try: return min(max(float(p.get(name, default)), low), high)
             except ValueError: return default  # escrito a mano: «auto» o una errata
         self.p = {"FG_INSIDE": int(number("FG_INSIDE", self.seen == "limpio", 0, 1)), "FG_MULTIPLIER": int(number("FG_MULTIPLIER", 2, 1, 4)),
-                  "FG_FPS_LIMIT": int(number("FG_FPS_LIMIT", 0, 0, 1000)), "FG_ADAPTIVE": int(number("FG_ADAPTIVE", 0, 0, 1)),
+                  "FG_FPS_LIMIT": int(number("FG_FPS_LIMIT", 0, 0, 1000)), "FG_ADAPTIVE": int(number("FG_ADAPTIVE", 0, 0, 2)),
                   "FG_TARGET_FPS": int(number("FG_TARGET_FPS", 0, 0, 1000)), "FG_PERFORMANCE": int(number("FG_PERFORMANCE", 0, 0, 1)), "FG_SMOOTH": int(number("FG_SMOOTH", 0, 0, 1)),
                   "FG_FLOW_SCALE": number("FG_FLOW_SCALE", 0.5, 0.25, 1), "FG_UI_THRESHOLD": number("FG_UI_THRESHOLD", 0.5, 0, 1),
                   "FG_MANGOHUD": int(number("FG_MANGOHUD", 0, 0, 1)), "FG_FREESYNC": int(number("FG_FREESYNC", freesync(), 0, 1))}
@@ -267,7 +267,7 @@ class Backend(QObject):
         """Fps del juego y en pantalla. real = 0 si no se pueden saber de antemano."""
         if not self.p: return {"real": 0, "shown": 0, "text": "", "advice": 0, "free": False, "note": ""}
         inside, m, real = self.p["FG_INSIDE"], 2 if self.p["FG_ADAPTIVE"] else self.p["FG_MULTIPLIER"], self.p["FG_FPS_LIMIT"]
-        free = not real and (m == 1 or not inside and not self.p["FG_MANGOHUD"])  # nadie pone el límite automático
+        free = not real and (m == 1 or not inside and (not self.p["FG_MANGOHUD"] or self.p["FG_ADAPTIVE"] == 2))  # nadie pone el límite automático
         hz = round(QGuiApplication.primaryScreen().refreshRate()); text = note = ""; advice = 0
         if self.p["FG_ADAPTIVE"]: real, text = 0, f"Usted ve hasta {min(self.p['FG_TARGET_FPS'] or hz, hz)}"
         elif not real and m == 1: text = "Sin generar cuadros"

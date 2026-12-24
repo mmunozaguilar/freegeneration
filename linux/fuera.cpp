@@ -422,7 +422,8 @@ static void onFrame(pw_buffer* b) {
     static FrameMean mean; static int chosen = 1;
     if (steady) mean.add(gap); else mean = {};
     const double goal = cfg.target ? 1e9 / cfg.target : period; // ns por cuadro; aún sin saber los Hz, manda FG_Multiplier
-    if (steady) chosen = cfg.adaptive && goal > 0 ? adaptiveMultiplier(mean.value / goal, chosen) : cfg.mult;
+    const bool fill = cfg.adaptive == 2 && goal > 0;
+    if (steady) chosen = fill ? 1 + fillGaps(mean.value / goal, chosen > 1) : cfg.adaptive && goal > 0 ? adaptiveMultiplier(mean.value / goal, chosen) : cfg.mult;
     const int M = steady ? chosen : 1, s = frame++ % Interpolator::SLOTS;
     st.in++;
     // Si el juego pasa de lento a rápido aún puede quedar en cola algo de este hueco, que se va a reescribir.
@@ -453,10 +454,10 @@ static void onFrame(pw_buffer* b) {
     // Entre dos imágenes van refrescos enteros, y cada generado se calcula para el instante en que se verá: a 60 fps x2 en 180 Hz son 1 y 2 refrescos, y toca a 2/3 del camino.
     const double step = M == 1 ? 0 : period ? std::max(1.0, std::floor(dt / M / period + 0.05)) * period : dt / M;
     static const int64_t birth = pts; static Smoother flow; static double lat; Smoother::Out o[Smoother::MAX]; int n = 0;
-    const bool smooth = cfg.smooth && M > 1;
+    const bool smooth = (cfg.smooth || fill) && M > 1;
     if (smooth) {
         if (flow.live && flow.next) flow.next = (grid(birth + int64_t(flow.next * 1e6)) - birth) / 1e6;
-        n = flow.plan((pts - birth) / 1e6, lat, M, period / 1e6, o);
+        n = flow.plan((pts - birth) / 1e6, lat, M, period / 1e6, o, fill ? std::max(goal, double(period)) / 1e6 : 0);
         float t[Smoother::MAX]; int made = 0; for (int k = 0; k < n; k++) if (o[k].t < 1) t[made++] = o[k].t;
         ip->record(c, s, made, t, cfg.perf, 2 * cfg.ui);
     } else {

@@ -31,7 +31,7 @@ con los FPS que de verdad salen al monitor («apagado» si no interpola):
 
     MANGOHUD=1 FG_Multiplier=2 ~/.local/bin/freegeneration %command%
 
-Si no hay `fps_limit` en `MANGOHUD_CONFIG` ni en `MangoHud.conf`, pone Hz de la pantalla principal ÷ `FG_Multiplier`; con `FG_Adaptive`, `FG_Target_FPS` ÷ 2, sea cual sea `FG_Multiplier`. En otra pantalla,
+Si no hay `fps_limit` en `MANGOHUD_CONFIG` ni en `MangoHud.conf`, pone Hz de la pantalla principal ÷ `FG_Multiplier`; con `FG_Adaptive=1`, `FG_Target_FPS` ÷ 2, sea cual sea `FG_Multiplier`; con `FG_Adaptive=2` no pone ninguno. En otra pantalla,
 o si cambia el multiplicador en marcha, ponga usted el límite: `MANGOHUD_CONFIG=read_cfg,fps_limit=72`.
 
 ### Ventana de ajustes y perfiles
@@ -77,10 +77,10 @@ Se escriben delante del comando, como los de LSFG. Da igual usar mayúsculas o m
 | `FG_Performance` | 0 o 1 (0) | Un 23 % menos de GPU en 2x, con una pérdida pequeña (medida abajo) |
 | `FG_Flow_Scale` | 0.25 a 1 (0.5) | Resolución a la que busca el movimiento |
 | `FG_UI_Threshold` | 0 a 1 (0.5) | Protección del HUD: 0 = ninguna, 1 = máxima |
-| `FG_Adaptive` | 0 o 1 (0) | Elige solo el multiplicador, siempre entero, para acercarse al objetivo sin pasarlo |
+| `FG_Adaptive` | 0, 1 o 2 (0) | 1 = elige solo el multiplicador, siempre entero, para acercarse al objetivo sin pasarlo. 2 = el juego va a todo lo que pueda y [solo se generan los cuadros que faltan](#rellenar) (en Windows, igual que 1) |
 | `FG_Target_FPS` | `auto` o fps (`auto`) | Objetivo de `FG_Adaptive`. `auto` = Hz de la pantalla |
 | `FG_Smooth` | 0 o 1 (0) | Solo Linux, por fuera y por dentro. Ritmo parejo y tirones más cortos, a cambio de [algo más de retraso](#suavizar) |
-| `FG_Inside` | `auto`, 0 o 1 (`auto`) | Solo Linux y solo al abrir el juego. 1 = dentro, 0 = por fuera, `auto` = [lo elige solo](#dentro-o-por-fuera). No use 1 con anticheat |
+| `FG_Inside` | `auto`, 0, 1 o `solo` (`auto`) | Solo Linux y solo al abrir el juego. 1 = dentro, 0 = por fuera, `solo` = dentro y nunca por fuera (para juegos con lanzador propio, cuya ventana se interpolaría), `auto` = [lo elige solo](#dentro-o-por-fuera). No use 1 ni `solo` con anticheat |
 | `FG_FPS_Limit` | `auto` o fps (`auto`) | Solo Linux. Tope del juego, sin contar los generados; manda sobre el `fps_limit` de MangoHud. Por fuera lo pone MangoHud (si no está activo, se carga sin dibujar nada) y solo vale al abrir el juego |
 | `FG_MangoHud` | 0 o 1 (0) | Solo Linux y solo al abrir el juego. 1 = como `MANGOHUD=1` |
 | `FG_FreeSync` | 0 o 1 | Solo Linux. 0 = apagarlo mientras interpola, 1 = no tocarlo. Sin ponerlo, manda `freegeneration freesync` |
@@ -336,6 +336,23 @@ Estas tablas son de la versión del 22-dic-2026, anterior a la actual.
 - **flowScale:** 0,5 da casi la calidad de 1 con la mitad de GPU. Suba a 1 si ve temblar objetos finos; baje a 0,35 en GPU modestas.
 - **Multiplicador:** no pase de los Hz del monitor. En Windows sobran cuadros. En Linux por dentro, sin `FG_Smooth`, el juego se frena a Hz ÷ multiplicador (en 60 Hz, 27 FPS con 4x bajan a 15); con `FG_Smooth=1` mantiene sus FPS y se descartan generados. La ventana ya enseña la cifra real.
 - **Limite los FPS del juego** a Hz ÷ multiplicador: ritmo estable y GPU libre. Con la GPU al 100 %, los generados llegan tarde.
+
+### Rellenar
+
+`FG_Adaptive=2`: el juego va suelto, cada cuadro real se muestra una sola vez en el turno más cercano y solo se generan los turnos vacíos, hasta el 98 % de los Hz. Si el juego ya llega, no se genera nada.
+
+Longshot (lo limita la CPU) a 1440p, RX 9070 XT, su benchmark de 175 s en una pantalla virtual de 180 Hz, por dentro, una pasada por fila (24-dic-2026):
+
+| | Reales | 1 % peor | En pantalla |
+|---|---|---|---|
+| Sin generar | 132 | 84 | 132 |
+| `FG_Adaptive=2` | 126 | 85 | 175 |
+| `FG_Adaptive=2 FG_Performance=1` | 131 | 89 | 175 |
+| LSFG x2 | 88 | 61 | sin medir |
+
+El desvío del ritmo es de 0,5 ms de media, con saltos de hasta 200 ms en los cambios de zona. Sin probar en un monitor real, a 4K, por fuera con un juego, ni con el retraso medido.
+
+A cambio, cada cuadro real puede salir hasta medio turno antes o después de su momento (2,8 ms a 180 Hz). Si la imagen se ve menos pareja que con x2, usa `FG_Adaptive=1`.
 
 ## Límites conocidos
 - **Linux:** solo KDE Plasma en Wayland. Probado a mano en un juego comercial (Clair Obscur), sin medir. Sin probar en la TV ni con otra GPU. Por fuera añade más latencia que

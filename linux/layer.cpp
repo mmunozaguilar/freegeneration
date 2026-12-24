@@ -241,14 +241,16 @@ struct Swap {
         if (steady) mean.add(gap); else mean = {};
         static const double hz = number("FREEGENERATION_HZ"), userCap = number("FREEGENERATION_CAP"); // los pone el lanzador
         const double goal = cfg.target ? cfg.target : hz;
-        if (steady) chosen = cfg.adaptive && goal > 0 ? adaptiveMultiplier(goal * mean.value / 1000, chosen) : cfg.mult;
+        const double most = hz > 0 ? std::min(goal, hz * 0.98) : goal; // al ras de los Hz se llenaría la cola de la pantalla y subiría el retraso
+        const bool fill = cfg.adaptive == 2 && most > 0;
+        if (steady) chosen = fill ? 1 + fillGaps(most * mean.value / 1000, chosen > 1) : cfg.adaptive && goal > 0 ? adaptiveMultiplier(goal * mean.value / 1000, chosen) : cfg.mult;
         const int M = steady && !cfg.off ? chosen : 1;
         last = now;
         if (M == 1) dt = 0;
         else dt = dt > 0 && std::fabs(gap - dt) < dt * 0.5 ? dt + (gap - dt) * 0.2 : gap;
         const double step = dt / M;
-        Pending p{ s, M, {}, cfg.smooth && M > 1, now };
-        if (p.fixed) p.n = smooth.plan(ms(now - birth), lat, M, 0, p.o);
+        Pending p{ s, M, {}, (cfg.smooth || fill) && M > 1, now };
+        if (p.fixed) p.n = smooth.plan(ms(now - birth), lat, M, 0, p.o, fill ? 1000 / most : 0);
         else { smooth.live = false; for (int k = 0; k < M; k++) p.o[k] = { k * step, float(k + 1) / M }; }
         float t[Smoother::MAX]; int made = 0;
         for (int k = 0; k < p.n; k++) if (p.o[k].t < 1) t[made++] = p.o[k].t;
@@ -271,10 +273,10 @@ struct Swap {
         { std::lock_guard l(m); pending = p; has = true; }
         cv.notify_all();
 
-        // Tope del juego. Al ras de los Hz se llenaría la cola de la pantalla y subiría el retraso. MangoHud no sirve: va por debajo y contaría los generados.
-        const int mult = cfg.adaptive ? 2 : cfg.mult; // con Auto no cuenta el que quedó elegido; ×2 es el tope más alto que aún genera
-        const double asked = cfg.limit ? cfg.limit : userCap, cap = asked > 0 ? asked : std::min(goal, hz * 0.98) / mult;
-        if (cap > 0 && (asked > 0 || (mult > 1 && !cfg.off))) { // el que pide el usuario vale también sin interpolar
+        // Tope del juego. MangoHud no sirve: va por debajo y contaría los generados.
+        const int mult = fill ? 1 : cfg.adaptive ? 2 : cfg.mult; // con Auto no cuenta el que quedó elegido; ×2 es el tope más alto que aún genera
+        const double asked = cfg.limit ? cfg.limit : userCap, cap = asked > 0 ? asked : most / mult;
+        if (cap > 0 && (asked > 0 || ((fill || mult > 1) && !cfg.off))) { // el que pide el usuario vale también sin interpolar
             next = std::max(next + span(1000 / cap), Clock::now());
             std::this_thread::sleep_until(next);
         }

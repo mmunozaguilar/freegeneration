@@ -29,6 +29,8 @@ l MANGOHUD=1 FG_Multiplier=3 ./freegeneration $P > "$t/o"; es "tope 180/3" "$(gr
 l MANGOHUD=1 ./freegeneration $P > "$t/o"; es "tope 180/2" "$(grep -o 'fps_limit=[0-9]*' "$t/o")" fps_limit=90
 l MANGOHUD=1 FG_Adaptive=1 FG_Target_FPS=120 ./freegeneration $P > "$t/o"; es "tope 120/2" "$(grep -o 'fps_limit=[0-9]*' "$t/o")" fps_limit=60
 for m in 1 4; do l MANGOHUD=1 FG_Adaptive=1 FG_Multiplier=$m ./freegeneration $P > "$t/o"; es "Auto olvida el x$m" "$(grep -o 'fps_limit=[0-9]*' "$t/o")" fps_limit=90; done
+l MANGOHUD=1 FG_Adaptive=2 ./freegeneration $P > "$t/o"; es "relleno sin tope" "$(grep -c fps_limit "$t/o")" 0; es "relleno guardado" "$(ahora)" "FG_ADAPTIVE=2"
+l MANGOHUD=1 FG_Adaptive=3 ./freegeneration $P > "$t/o"; es "FG_Adaptive=3 no vale" "$(ahora | grep -c ADAPTIVE)" 0
 l MANGOHUD=1 MANGOHUD_CONFIG=fps_limit=77 ./freegeneration $P > "$t/o"; es "tope ajeno" "$(grep -o 'fps_limit=[0-9]*' "$t/o")" fps_limit=77
 l MANGOHUD=1 FG_Multiplier=1 ./freegeneration $P > "$t/o"; es "x1 sin tope" "$(grep -c fps_limit "$t/o")" 0
 l ./freegeneration $P > "$t/o"; es "sin MangoHud" "$(cat "$t/o")" ""
@@ -50,8 +52,8 @@ l FG_Inside=0 MANGOHUD=1 ./freegeneration sh -c "$Q" > "$t/o"; es "FG_Inside=0" 
 
 # Sin decir nada: dentro, salvo anticheat o duda
 j="$t/Un juego"; mkdir -p "$j/bin"; : > "$j/bin/juego.exe"; : > "$j/bin/oceaca.dat"; I='echo "[$FREEGENERATION]"'
-a() { rm -f "$t/avisos" "$t/auto"; l STEAM_COMPAT_INSTALL_PATH="$j" SteamGameId=99 "$@" ./freegeneration sh -c "$I" > "$t/o"; sleep 0.2; echo "$(cat "$t/o") $(ahora) $(grep -c anticheat "$t/avisos" 2>/dev/null) $(grep -c juego "$t/auto")"; }
-es "limpio, dentro, con fuera de reserva" "$(a X=1)" "[1] FG_INSIDE=1  1"; es "auto a mano" "$(a FG_Inside=AUTO)" "[1] FG_INSIDE=1  1"; es "0 manda" "$(a FG_Inside=0)" "[]   1"
+a() { rm -f "$t/avisos" "$t/auto"; l STEAM_COMPAT_INSTALL_PATH="$j" SteamGameId=99 "$@" ./freegeneration sh -c "$I" > "$t/o"; sleep 0.2; echo "$(cat "$t/o") $(ahora) $(grep -c anticheat "$t/avisos" 2>/dev/null) $(grep -c juego "$t/auto" 2>/dev/null)"; }
+es "limpio, dentro, con fuera de reserva" "$(a X=1)" "[1] FG_INSIDE=1  1"; es "auto a mano" "$(a FG_Inside=AUTO)" "[1] FG_INSIDE=1  1"; es "0 manda" "$(a FG_Inside=0)" "[]   1"; es "solo por dentro" "$(a FG_Inside=solo | sed "s/ [^ ]*$//")" "[1] FG_INSIDE=1 "; [ -s "$t/auto" ] && es "solo no arranca fuera" si no
 es "carpeta que no existe" "$(a STEAM_COMPAT_INSTALL_PATH=/no/existe)" "[]   1"; es "sin carpeta" "$(a STEAM_COMPAT_INSTALL_PATH=)" "[]   1"; es "CS2 por su número" "$(a SteamGameId=730)" "[]  1 1"
 mkdir "$j/cerrada"; chmod 0 "$j/cerrada"; es "carpeta que no se deja leer" "$(a X=1)" "[]   1"; chmod 700 "$j/cerrada"
 mv "$c/freegeneration.json" "$t/capa"; es "sin capa, por fuera y sin queja" "$(a X=1)" "[]   1"; mv "$t/capa" "$c/freegeneration.json"
@@ -122,6 +124,7 @@ assert "FG_FREESYNC" not in p  # sin tocarlo, sigue al ajuste general
 b.pick(0); b.set("FG_FREESYNC", 0); b.store(); assert v.load("42")["FG_FREESYNC"] == "0"
 b.set("FG_FREESYNC", 1); b.store(); assert v.load("42")["FG_FREESYNC"] == "1"  # tocado, se queda
 b.set("FG_MULTIPLIER", 1); b.set("FG_ADAPTIVE", 1); assert not b.rate["free"]  # Auto sí pone límite
+b.set("FG_ADAPTIVE", 2); assert not b.rate["free"] and "Usted ve hasta" in b.rate["text"]; b.store(); assert v.load("42")["FG_ADAPTIVE"] == "2"  # y con 2 por dentro lo pone la capa
 b.forget(); assert not (v.PROFILES / "42").exists() and b.p["FG_MULTIPLIER"] == 2 and b.p["FG_INSIDE"] == 1 and not b.rate["free"]
 b.set("FG_INSIDE", 0); assert b.rate["free"]
 b.set("FG_INSIDE", 1); hz = round(app.primaryScreen().refreshRate()); assert b.rate["real"] == int(hz * 0.98 / 2) and b.rate["shown"] == 2 * b.rate["real"], b.rate
@@ -171,7 +174,26 @@ double smooth(double base, double jit, double spike, int M, double refresh, doub
     if (!spike && !refresh) assert(std::fabs(shown / 1899.0 - M) < 0.02 && off < 2 * jit + base / M / 4);
     return worst;
 }
+// FG_Adaptive=2: cada cuadro real sale una sola vez, a paso fijo, y solo se generan los que faltan hasta `goal` fps.
+void fill(double fps, double goal, double jit, double refresh) {
+    Smoother s; Smoother::Out o[Smoother::MAX]; const double pace = refresh ? refresh : 1000 / goal; double at = 0, prev = 0, first = 0; int shown = 0;
+    for (int i = 0; i < 4000; i++) {
+        at += 1000 / fps * (1 + jit * ((i * 7919 % 201) / 100.0 - 1));
+        const double seen = refresh ? std::round(at / refresh) * refresh : at; double t = 0;
+        const int n = s.plan(seen, 1.5, 2, refresh, o, pace);
+        assert(n > 0 && o[n - 1].t == 1); // la real, la última
+        for (int k = 0; k < n; k++) {
+            assert(o[k].t >= t && (k == n - 1 || o[k].t < 1)); t = o[k].t;
+            if (i > 100) { assert(std::fabs(o[k].at - prev - pace) < 0.01 && o[k].at >= seen + 1.5 - pace / 2); shown++; } else first = o[k].at;
+            prev = o[k].at;
+        }
+    }
+    assert(std::fabs(shown * 1000 / (prev - first) - 1000 / pace) < 0.5);
+}
 int main() {
+    for (double fps : { 50, 60, 88, 100, 134, 150, 165 }) { fill(fps, 176.4, 0, 0); fill(fps, 176.4, 0.1, 0); fill(fps, 176.4, 0, 1000 / 180.0); }
+    fill(134, 141, 0.05, 0);
+    assert(!fillGaps(1, true) && fillGaps(1.1, false) && fillGaps(1.03, true) && !fillGaps(1.03, false));
     for (int M = 2; M <= 4; M++) for (double base : { 8.0, 12.5, 16.7, 25.0 }) {
         assert(smooth(base, 0, 0, M, 0) < base / M * 1.01);                    // parejo sigue parejo
         assert(smooth(base, base * 0.1, 0, M, 0) < base / M * 1.05);           // el temblor desaparece

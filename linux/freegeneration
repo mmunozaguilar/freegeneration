@@ -5,7 +5,7 @@
 # freegeneration ventana                 abre la ventana de ajustes, con un perfil por juego. Lo que diga la línea de Steam manda sobre el perfil.
 # freegeneration freesync                 activa o desactiva apagar FreeSync mientras interpola (lo devuelve al apagar). Viene desactivado.
 # Al abrir un programa se enciende solo cuando su ventana lleva unos 2 s delante; Ctrl+Alt+S apaga y enciende. Si el programa usa MangoHud (MANGOHUD=1): le añade los fps en pantalla y, si nadie puso fps_limit,
-# limita el juego a Hz de la pantalla principal (o FG_Target_FPS) / FG_Multiplier (con FG_Adaptive, siempre / 2). Todo por variables: no edita MangoHud.conf.
+# limita el juego a Hz de la pantalla principal (o FG_Target_FPS) / FG_Multiplier (con FG_Adaptive=1, siempre / 2; con 2, sin límite por fuera). Todo por variables: no edita MangoHud.conf.
 d="$HOME/.cache/freegeneration"; mkdir -p "$d" || exit 1
 perfiles="${XDG_CONFIG_HOME:-$HOME/.config}/freegeneration/perfiles"
 uso='FG_Multiplier=1|2|3|4   cuadros en pantalla por cada cuadro del juego (2)
@@ -13,12 +13,13 @@ FG_Performance=0|1      más barato para la GPU, algo peor (0)
 FG_Smooth=0|1           ritmo parejo y tirones más cortos, con algo más de retraso (0)
 FG_Flow_Scale=0.25…1    resolución a la que busca el movimiento (0.5)
 FG_UI_Threshold=0…1     protección del HUD: 0 ninguna, 1 máxima (0.5)
-FG_Adaptive=0|1         elige solo el multiplicador, siempre entero, para acercarse a FG_Target_FPS (0)
+FG_Adaptive=0|1|2       elige solo el multiplicador, siempre entero, para acercarse a FG_Target_FPS (0)
+                        2: el juego va suelto y solo se generan los cuadros que le faltan
 FG_Target_FPS=auto|N    objetivo de FG_Adaptive; auto = Hz de la pantalla (auto)
 FG_FPS_Limit=auto|N     límite de fps del juego, sin contar los generados (auto)
 FG_MangoHud=0|1         1: abre el juego con MangoHud. Solo al abrir el juego (0)
 FG_FreeSync=0|1         0: apagar FreeSync mientras interpola; 1: no tocarlo (según «freegeneration freesync»)
-FG_Inside=auto|0|1      1: dentro del juego, con menos retraso; no lo use con anticheat. 0: por fuera. auto: dentro, salvo anticheat o juego que no conoce. Solo al abrir el juego (auto)
+FG_Inside=auto|0|1|solo 1: dentro del juego, con menos retraso; no lo use con anticheat. 0: por fuera. solo: como 1, pero nunca por fuera (juegos con lanzador propio). auto: dentro, salvo anticheat o juego que no conoce. Solo al abrir el juego (auto)
 FG_Log=0|1              escribe medidas cada segundo en el registro del sistema (0)'
 fallo() { # en la terminal se para; con un juego detrás avisa y lo abre igual
   echo "freegeneration: $1" >&2
@@ -31,8 +32,9 @@ ajuste() {
   case $k in FG_PERFORMANCE_MODE|FG_PERF) k=FG_PERFORMANCE ;; FG_ADAPTIVE_FG) k=FG_ADAPTIVE ;; esac # como en LSFG
   case $k in
     FG_MULTIPLIER) case $v in [1-4]) ;; *) fallo "$1=$2 no vale: 1, 2, 3 o 4"; return ;; esac ;;
-    FG_PERFORMANCE|FG_SMOOTH|FG_ADAPTIVE|FG_FREESYNC|FG_MANGOHUD|FG_LOG) case $v in 0|1) ;; true) v=1 ;; false) v=0 ;; *) fallo "$1=$2 no vale: 0 o 1"; return ;; esac ;;
-    FG_INSIDE) case $v in 0|1|auto) ;; true) v=1 ;; false) v=0 ;; *) fallo "$1=$2 no vale: auto, 0 o 1"; return ;; esac ;;
+    FG_ADAPTIVE) case $v in 0|1|2) ;; true) v=1 ;; false) v=0 ;; *) fallo "$1=$2 no vale: 0, 1 o 2"; return ;; esac ;;
+    FG_PERFORMANCE|FG_SMOOTH|FG_FREESYNC|FG_MANGOHUD|FG_LOG) case $v in 0|1) ;; true) v=1 ;; false) v=0 ;; *) fallo "$1=$2 no vale: 0 o 1"; return ;; esac ;;
+    FG_INSIDE) case $v in 0|1|auto|solo) ;; true) v=1 ;; false) v=0 ;; *) fallo "$1=$2 no vale: auto, 0, 1 o solo"; return ;; esac ;;
     FG_FLOW_SCALE) entre 0.25 "$v" 1 || { fallo "$1=$2 no vale: de 0.25 a 1"; return; } ;;
     FG_UI_THRESHOLD) entre 0 "$v" 1 || { fallo "$1=$2 no vale: de 0 a 1"; return; } ;;
     FG_TARGET_FPS) case $v in auto) ;; *[!0-9]*|'') fallo "$1=$2 no vale: auto o un número de fps"; return ;; *) entre 0 "$v" 1000 || { fallo "$1=$2 no vale: hasta 1000"; return; } ;; esac ;;
@@ -77,12 +79,13 @@ if [ -z "$juego$n$nombres" ]; then
 fi
 for k in $nombres; do ajuste "$k" "$(printenv "$k")"; done
 [ "$n" ] && ajuste FG_Multiplier "$n"
-[ "$(valor FG_TARGET_FPS)" ] && [ "$(valor FG_ADAPTIVE)" != 1 ] && echo "freegeneration: FG_Target_FPS solo se usa con FG_Adaptive=1" >&2
+[ "$(valor FG_TARGET_FPS)" ] && case $(valor FG_ADAPTIVE) in 1|2) false ;; esac && echo "freegeneration: FG_Target_FPS solo se usa con FG_Adaptive=1 o 2" >&2
 if [ "$juego" ]; then # dentro o por fuera se decide aquí, y así queda en «ajustes». Ante la duda, por fuera
   capa=; [ -f "$HOME/.local/share/vulkan/implicit_layer.d/freegeneration.json" ] && capa=1
-  dentro=$(valor FG_INSIDE); visto=$(examen "$STEAM_COMPAT_INSTALL_PATH" "$clave")
+  dentro=$(valor FG_INSIDE); sinfuera=; [ "$dentro" = solo ] && dentro=1 sinfuera=1
+  visto=$(examen "$STEAM_COMPAT_INSTALL_PATH" "$clave")
   case $dentro in
-    1) [ "$capa" ] || { fallo "FG_Inside: falta la capa, repita instalar.fish. Va por fuera"; dentro=; }
+    1) [ "$capa" ] || { fallo "FG_Inside: falta la capa, repita instalar.fish. Va por fuera"; dentro=; sinfuera=; }
       [ "$dentro$visto" = 1anticheat ] && fallo "Este juego trae anticheat y FG_Inside=1 lo abre por dentro: riesgo de expulsión. Quítelo de la línea de Steam" ;;
     0) dentro= ;;
     *) dentro=; case $visto in anticheat) fallo "Este juego trae anticheat: va por fuera" ;; limpio) dentro=$capa ;; esac ;;
@@ -102,7 +105,7 @@ if [ -z "$MANGOHUD" ]; then
   elif [ "$tope" ] && [ ! "$dentro" ]; then solo=1; export MANGOHUD=1 MANGOHUD_CONFIG="no_display,fps_limit=$tope"; fi # por fuera solo él puede frenar al juego; sin dibujar nada
 fi
 if [ "$MANGOHUD" = 1 ] && [ ! "$solo" ]; then  # la línea sale en la letra secundaria, que de serie es diminuta
-  c=${MANGOHUD_CONFIG-read_cfg}; n=$(valor FG_MULTIPLIER); n=${n:-2}; [ "$(valor FG_ADAPTIVE)" = 1 ] && n=2 # como la capa: con Auto no cuenta el que quedó elegido
+  c=${MANGOHUD_CONFIG-read_cfg}; n=$(valor FG_MULTIPLIER); n=${n:-2}; case $(valor FG_ADAPTIVE) in 1) n=2 ;; 2) n=1 ;; esac # como la capa: con Auto no cuenta el que quedó elegido
   if [ "$dentro" ]; then # MangoHud va por debajo de la capa y limitaría también los generados: el tope lo pone la capa
     export FREEGENERATION_CAP="$({ cat "${XDG_CONFIG_HOME:-$HOME/.config}/MangoHud/MangoHud.conf" 2>/dev/null; printf '%s\n' "$c" | tr , '\n'; } | sed -n 's/^fps_limit=\([0-9]*\).*/\1/p' | tail -n1)"
     c="$c,fps_limit=0"
@@ -118,7 +121,7 @@ export FREEGENERATION_JUEGO=$$
 if [ "$dentro" ]; then export FREEGENERATION=1 FREEGENERATION_HZ="${FREEGENERATION_HZ:-$(hercios)}" # la capa solo despierta con esta variable
 else unset FREEGENERATION; fi
 fuera=$HOME/.local/lib/freegeneration/fuera
-if [ -x "$fuera" ]; then # se enciende solo cuando sale la ventana del juego (dentro, solo si la capa no puede con él); con el entorno limpio, para que no se le enganche nada de Steam
+if [ -x "$fuera" ] && [ ! "$sinfuera" ]; then # se enciende solo cuando sale la ventana del juego (dentro, solo si la capa no puede con él); con el entorno limpio, para que no se le enganche nada de Steam
   env -i HOME="$HOME" PATH="$PATH" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" WAYLAND_DISPLAY="$WAYLAND_DISPLAY" DBUS_SESSION_BUS_ADDRESS="$DBUS_SESSION_BUS_ADDRESS" \
     ${XDG_CACHE_HOME:+XDG_CACHE_HOME="$XDG_CACHE_HOME"} setsid -f systemd-cat -t freegeneration "$fuera" --juego $$ </dev/null >/dev/null 2>&1
 fi

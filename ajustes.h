@@ -18,7 +18,7 @@ struct Settings {
     float flow = 0.5f;      // resolución del flujo óptico respecto al juego: 0,25 a 1
     bool perf = false;      // más barato, algo peor
     float ui = 0.5f;        // protección del HUD: 0 nada, 1 máxima
-    bool adaptive = false;  // elige el multiplicador entero que más se acerca al objetivo
+    int adaptive = 0;       // 1: elige el multiplicador entero que más se acerca al objetivo. 2 (solo Linux): el juego va suelto y solo se generan los cuadros que faltan
     int target = 0;         // objetivo de adaptive, en fps; 0 = los Hz de la pantalla
     int limit = 0;          // fps del juego, sin contar los generados; 0 = automático. Solo lo aplica la capa de Linux
     int freesync = -1;      // 0 = apagarlo mientras interpola, 1 = no tocarlo, -1 = lo que diga «freegeneration freesync»
@@ -36,7 +36,7 @@ struct Settings {
         else if (is("FG_FLOW_SCALE", 0.25f, 1, false)) flow = v;
         else if (is("FG_PERFORMANCE", 0, 1, true)) perf = v;
         else if (is("FG_UI_THRESHOLD", 0, 1, false)) ui = v;
-        else if (is("FG_ADAPTIVE", 0, 1, true)) adaptive = v;
+        else if (is("FG_ADAPTIVE", 0, 2, true)) adaptive = (int)v;
         else if (is("FG_TARGET_FPS", 0, 1000, true)) target = (int)v;
         else if (is("FG_FPS_LIMIT", 0, 1000, true)) limit = (int)v;
         else if (is("FG_FREESYNC", 0, 1, true)) freesync = (int)v;
@@ -60,6 +60,9 @@ inline int adaptiveMultiplier(double ratio, int current) {
     return m < current && ratio > current - 0.15 ? current : m;
 }
 
+// FG_Adaptive=2: ¿le faltan cuadros al juego para llegar al objetivo? Con margen, para no entrar y salir cuando va justo.
+inline bool fillGaps(double ratio, bool on) { return ratio > (on ? 1.02 : 1.05); }
+
 // FG_Smooth: las imágenes salen a paso fijo aunque los cuadros del juego lleguen a destiempo, y cada una se calcula para el instante en que se verá.
 // Todo en ms, con el origen que quiera quien llama.
 struct Smoother {
@@ -72,22 +75,26 @@ struct Smoother {
     bool live = false;                 // false: el próximo cuadro empieza de cero y sale enseguida
 
     // Cuadro llegado en `at` y listo en `at + lat`. refresh: 0, o los ms de un refresco si las imágenes solo pueden durar refrescos enteros.
+    // pace: con FG_Adaptive=2, los ms entre dos imágenes, y M no cuenta. Cada cuadro real sale una vez, en el turno más cercano al suyo; los demás turnos se generan.
     // Devuelve cuántas imágenes tocan antes de que salga el siguiente; puede ser 0.
-    int plan(double at, double lat, int M, double refresh, Out* o) {
+    int plan(double at, double lat, int M, double refresh, Out* o, double pace = 0) {
         const double gap = at - last, before = due; last = at;
         if (!live) { live = true; mean = {}; came = at; due = at + lat; next = shift = 0; o[0] = { due, 1 }; return 1; }
         const double dt = mean.add(mean.n ? std::min(gap, mean.value * 1.5) : gap); // un tirón suelto no cambia el paso
-        const double step = refresh > 0 ? refresh * std::max(1.0, std::floor(dt / M / refresh + 0.05)) : dt / M;
+        if (pace > 0) { pace = std::max(pace, dt / (MAX - 1)); if (refresh > 0) pace = refresh * std::ceil(pace / refresh - 0.05); }
+        const double step = pace > 0 ? pace : refresh > 0 ? refresh * std::max(1.0, std::floor(dt / M / refresh + 0.05)) : dt / M;
         const double want = came + dt, e = at - want;
         came = std::fabs(e) < (refresh > 0 ? refresh * 1.25 : dt * 0.15) ? want + e * 0.1 : at;
-        due = std::max(came + lat + dt - step + dt / 2 + shift, before + step / 2); // dt - step: lo que ya tardaba; dt / 2: la reserva
+        due = pace > 0 ? std::max(came + lat + dt - step / 2 + dt * 0.3, before + step) // 0,3: con un 15 % de temblor llega tarde menos del 0,5 % de las imágenes
+                       : std::max(came + lat + dt - step + dt / 2 + shift, before + step / 2); // dt - step: lo que ya tardaba; dt / 2: la reserva
         if (!next) next = before + step;
         const double miss = 0.1 * std::remainder(due - next, step); // que las reales caigan en su sitio
-        if (refresh > 0) shift = std::remainder(shift - miss, step); else next += miss;
+        if (pace > 0) {} else if (refresh > 0) shift = std::remainder(shift - miss, step); else next += miss;
         while (next < at + lat - step / 2) next += step; // un parón más largo que la reserva: esas ya no llegan
         int n = 0, made = 0;
-        for (; next <= due + step / 4; next += step) {
-            const bool real = next >= due - step / 4;
+        const double near = pace > 0 ? step / 2 : step / 4;
+        for (; next <= due + near; next += step) {
+            const bool real = pace > 0 ? next > due - near : next >= due - near;
             if (n == MAX || (!real && made == MAX - 1)) continue; // shortcut: a 4x, tras un tirón falta alguna; con más huecos en Interpolator (VRAM) cabrían
             made += !real;
             o[n++] = { next, real ? 1.f : std::max(0.f, float((next - before) / (due - before))) };

@@ -77,8 +77,10 @@ ApplicationWindow {
         property string key
         property string note
         property bool inverted
-        checked: (win.p[key] === 1) !== inverted
-        onToggled: backend.set(key, checked !== inverted ? 1 : 0)
+        property int on: 1
+        property int off: 0
+        checked: (win.p[key] === on) !== inverted
+        onToggled: backend.set(key, checked !== inverted ? on : off)
         padding: 0; spacing: 12 * win.u
         Accessible.name: text; Accessible.description: note
         indicator: Rectangle {
@@ -339,8 +341,8 @@ ApplicationWindow {
                     readonly property int m: index + 1
                     width: (automatic ? 92 : 78) * win.u; height: multipliers.height
                     checkable: true; autoExclusive: true
-                    checked: automatic ? win.p.FG_ADAPTIVE === 1 : !win.p.FG_ADAPTIVE && win.p.FG_MULTIPLIER === m
-                    onClicked: { if (!automatic) backend.set("FG_MULTIPLIER", m); backend.set("FG_ADAPTIVE", automatic ? 1 : 0) }
+                    checked: automatic ? win.p.FG_ADAPTIVE > 0 : !win.p.FG_ADAPTIVE && win.p.FG_MULTIPLIER === m
+                    onClicked: { if (!automatic) backend.set("FG_MULTIPLIER", m); backend.set("FG_ADAPTIVE", automatic ? win.p.FG_ADAPTIVE || 1 : 0) }
                     Accessible.role: Accessible.RadioButton
                     Accessible.name: automatic ? "Multiplicador automático" : m === 1 ? "Sin generar" : "Multiplicador " + m + "x"
                     background: Slab {
@@ -476,9 +478,10 @@ ApplicationWindow {
             Percent { width: parent.width; key: "FG_FLOW_SCALE"; name: "Detalle del movimiento"; from: 0.25; note: "Más detalle sigue mejor lo fino y gasta más GPU." }
             Percent { width: parent.width; key: "FG_UI_THRESHOLD"; name: "Protección del HUD"; note: "Súbala si los marcadores del juego tiemblan." }
             Column {
-                width: parent.width; spacing: 8 * win.u; opacity: win.p.FG_ADAPTIVE ? 1 : 0.45; enabled: win.p.FG_ADAPTIVE === 1
+                width: parent.width; spacing: 8 * win.u; opacity: win.p.FG_ADAPTIVE ? 1 : 0.45; enabled: win.p.FG_ADAPTIVE > 0
                 Text { text: "Fps que busca Auto"; color: win.ink; font: win.font }
                 Amount { width: parent.width; key: "FG_TARGET_FPS"; name: "Fps que busca Auto" }
+                Toggle { width: parent.width; key: "FG_ADAPTIVE"; on: 2; off: 1; text: "Generar solo los que falten"; note: "El juego va a todo lo que pueda y Auto completa el resto." }
             }
             Toggle { width: parent.width; key: "FG_MANGOHUD"; text: "Abrir con MangoHud" }
             Toggle { width: parent.width; key: "FG_FREESYNC"; inverted: true; enabled: !win.p.FG_INSIDE; text: "Apagar FreeSync al interpolar"; note: "Solo con anticheat." }
