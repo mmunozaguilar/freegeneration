@@ -14,14 +14,14 @@ class Interpolator {
     struct Tex { Com<ID3D11Texture2D> t; Com<ID3D11ShaderResourceView> s; Com<ID3D11UnorderedAccessView> u; UINT w = 0, h = 0; };
     struct Level { Tex luma[2], flow[2], tmp; }; // luma[cuadro], flow[sentido]
     struct Consts { float w, h, lw = 0, lh = 0, t = 0, scale = 1; UINT coarsest = 0; float opt = 0; };
-    enum { LUMA, DOWN, SEARCH, MEDIAN, CUT, HUD, RENDER, SHADERS };
+    enum { LUMA, DOWN, SEARCH, MEDIAN, CUT, HUD, LAYERS, RENDER, SHADERS };
 
     Com<ID3D11Device> dev;
     Com<ID3D11DeviceContext> ctx;
     Com<ID3D11ComputeShader> cs[SHADERS];
     Com<ID3D11Buffer> cb;
     Com<ID3D11SamplerState> smp;
-    Tex color[2], hud;
+    Tex color[2], hud, layers;
     std::vector<Level> lv;
     int cur = 0;
     Tex old;        // luma de dos cuadros antes, para detectar cambios de plano
@@ -36,9 +36,9 @@ class Interpolator {
     }
 
     void run(int shader, ID3D11UnorderedAccessView* out, Consts c, std::initializer_list<ID3D11ShaderResourceView*> in) {
-        ID3D11ShaderResourceView* none[5] = {};
+        ID3D11ShaderResourceView* none[6] = {};
         ID3D11UnorderedAccessView* noUav = nullptr;
-        ctx->CSSetShaderResources(0, 5, none); // antes de escribir en una textura que se acaba de leer
+        ctx->CSSetShaderResources(0, 6, none); // antes de escribir en una textura que se acaba de leer
         ctx->CSSetUnorderedAccessViews(0, 1, &out, nullptr);
         ctx->CSSetShaderResources(0, (UINT)in.size(), in.begin());
         ctx->UpdateSubresource(cb.Get(), 0, nullptr, &c, 0, 0);
@@ -64,7 +64,7 @@ public:
     HRESULT init(ID3D11Device* device, UINT w, UINT h, DXGI_FORMAT fmt, float flowScale, const char* hlsl, size_t hlslSize) {
         dev = device;
         dev->GetImmediateContext(&ctx);
-        const char* entry[SHADERS] = { "Luma", "Down", "Search", "Median", "Cut", "Hud", "Render" };
+        const char* entry[SHADERS] = { "Luma", "Down", "Search", "Median", "Cut", "Hud", "Layers", "Render" };
         for (int i = 0; i < SHADERS; i++) {
             Com<ID3DBlob> code, err;
             HRESULT hr = D3DCompile(hlsl, hlslSize, "fg.hlsl", nullptr, nullptr, entry[i], "cs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &code, &err);
@@ -84,6 +84,7 @@ public:
             Level& l = lv.back();
             for (auto& x : l.luma) FG_TRY(make(x, lw, lh, DXGI_FORMAT_R16_FLOAT, true));
             for (Tex* x : { &l.flow[0], &l.flow[1], &l.tmp }) FG_TRY(make(*x, (lw + 3) / 4, (lh + 3) / 4, DXGI_FORMAT_R16G16_FLOAT, true));
+            if (lv.size() == 1) FG_TRY(make(layers, (lw + 7) / 8, (lh + 7) / 8, DXGI_FORMAT_R16G16B16A16_FLOAT, true));
             lw = (lw + 1) / 2; lh = (lh + 1) / 2;
         } while (std::min(lw, lh) >= 16);
         while (cut + 1 < lv.size() && lv[cut + 1].luma[0].h >= 32) cut++;
@@ -108,10 +109,11 @@ public:
             }
         run(CUT, lv[0].flow[0].u.Get(), { 1, 1 }, { lv[cut].luma[1 - cur].s.Get(), lv[cut].luma[cur].s.Get(), old.s.Get() });
         run(HUD, hud.u.Get(), full(0, hudOpt), { color[1 - cur].s.Get(), color[cur].s.Get(), lv[0].flow[0].s.Get(), lv[0].flow[1].s.Get() });
+        run(LAYERS, layers.u.Get(), { (float)layers.w, (float)layers.h, (float)lv[0].luma[0].w, (float)lv[0].luma[0].h }, { lv[0].luma[1 - cur].s.Get(), lv[0].luma[cur].s.Get(), lv[0].flow[0].s.Get(), lv[0].flow[1].s.Get() });
     }
 
     // t en (0,1): cuadro generado; t = 1: el cuadro real más nuevo.
     void render(float t, ID3D11UnorderedAccessView* out) {
-        run(RENDER, out, full(t, (float)perf), { color[1 - cur].s.Get(), color[cur].s.Get(), lv[0].flow[0].s.Get(), lv[0].flow[1].s.Get(), hud.s.Get() });
+        run(RENDER, out, full(t, (float)perf), { color[1 - cur].s.Get(), color[cur].s.Get(), lv[0].flow[0].s.Get(), lv[0].flow[1].s.Get(), hud.s.Get(), layers.s.Get() });
     }
 };

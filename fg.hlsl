@@ -20,10 +20,12 @@ Texture2D<float4> T1 : register(t1);
 Texture2D<float2> F0 : register(t2);
 Texture2D<float2> F1 : register(t3);
 Texture2D<float>  M  : register(t4);
+Texture2D<float4> L  : register(t5);
 SamplerState S : register(s0); // lineal, pegado al borde
 RWTexture2D<float>  OutL : register(u0);
 RWTexture2D<float2> OutF : register(u0);
 RWTexture2D<unorm float4> OutC : register(u0);
+RWTexture2D<float4> OutV : register(u0);
 
 static const float CELL = 4; // píxeles de luma por celda de flujo
 
@@ -88,6 +90,13 @@ float cost(float2 c, float2 v) {
             float k = cost(c, v) + 0.002;
             if (k < bc) { bc = k; best = v; }
         }
+        // Con la cámara girando, el personaje y lo que sujeta casi no se mueven en pantalla: probar también cerca de cero
+        bool fast = length(best) > 0.012 * lumaSize.x;
+        if (scale > 1 && bc > (length(best) > 0.02 * lumaSize.x ? 0.006 : 0.02)) [loop] for (i = 0; i < 25; i++) {
+            float2 v = float2(i % 5, i / 5) - 2;
+            float k = fast ? cost(c, v) * 0.5 : cost(c, v) + 0.002;
+            if (k < bc) { bc = k; best = v; }
+        }
         float2 o = best;
         // la segunda vuelta (scale = 1) ya viene afinada, y a un vector que ya encaja le basta el subpíxel
         if (scale > 1 && bc > 0.006) [loop] for (i = 1; i < 9; i++) {
@@ -112,6 +121,13 @@ float cost(float2 c, float2 v) {
         }
         float2 v = best - clamp(float2(H.z * b.x - H.y * b.y, H.x * b.y - H.y * b.x) * inv, -1, 1);
         float k = cost(c, v);
+        if (k < bc) { bc = k; best = v; }
+    }
+    // Una línea no dice cuánto resbala a lo largo: probar solo lo que avanza de través
+    float dif2 = H.x - H.z, root = sqrt(dif2 * dif2 + 4 * H.y * H.y);
+    float2 nn = dif2 >= 0 ? float2(dif2 + root, 2 * H.y) : float2(2 * H.y, root - dif2);
+    if (dot(nn, nn) > 1e-9) {
+        nn = normalize(nn); float2 v = nn * dot(nn, best); float k = cost(c, v);
         if (k < bc) { bc = k; best = v; }
     }
     OutF[id.xy] = best;
@@ -207,6 +223,30 @@ float far(float3 a, float3 b) { float3 d = abs(a - b); return max(d.r, max(d.g, 
     OutL[id.xy] = saturate(2 - still / (0.2 * opt * g + 1e-4)) * saturate((g - still) * opt / 0.06 - 0.5) * saturate(fast / 2 - 1);
 }
 
+// Dos capas por cada 2x2 celdas: el movimiento de lo que va delante y el del fondo, si alrededor hay dos.
+// Algo más estrecho que lo que se desplaza respecto al fondo lo deja ver entero en los dos cuadros: en medio encajan
+// los dos movimientos y el color no dice cuál va delante. Va delante el que ocupa menos.
+// T0/T1 = luma anterior/nueva, F0/F1 = flujo adelante/atrás. Todo en píxeles de luma.
+// Los [unroll] son para que V quede en registros: en bucle va a memoria y cuesta 0,4 ms más (RX 9070 XT, 1440p).
+[numthreads(8, 8, 1)] void Layers(uint3 id : SV_DispatchThreadID) {
+    float2 V[98], bg = 0, alt = 0; float far = 0; int top = 0, area = 0, cnt; uint i, n;
+    [unroll] for (i = 0; i < 98; i++) {
+        int2 q = clamp(int2(id.xy) * 2 + 1 + (int2(i % 49 % 7, i % 49 / 7) - 3) * 4, 0, int2(lumaSize / CELL + 0.75) - 1);
+        V[i] = i < 49 ? F0[q] : -F1[q]; far = max(far, distance(V[i], V[0]));
+    }
+    if (far < 8) { OutV[id.xy] = 0; return; } // nadie puede estar a 16 de nadie
+    [loop] for (i = 0; i < 98; i += 3) { cnt = 0; [unroll] for (n = 0; n < 98; n += 2) cnt += distance(V[i], V[n]) < 2; if (cnt > top) { top = cnt; bg = V[i]; } }
+    top = 1;
+    [loop] for (i = 0; i < 98; i += 3) if (distance(V[i], bg) > 4) { cnt = 0; [unroll] for (n = 0; n < 98; n += 2) cnt += distance(V[i], V[n]) < 2; if (cnt > top) { top = cnt; alt = V[i]; } }
+    if (top < 2) { OutV[id.xy] = 0; return; }
+    [loop] for (i = 0; i < 49; i++) { // quién explica más superficie, punto a punto: en los huecos lisos el flujo copia al objeto
+        float2 q = (id.xy * 2 + 1 + (float2(i % 7, i / 7) - 3) * 4.0) * CELL + float2(i % 3, i % 5); float a = T0.SampleLevel(S, q / lumaSize, 0).r;
+        float d = abs(a - T1.SampleLevel(S, (q + bg) / lumaSize, 0).r) - abs(a - T1.SampleLevel(S, (q + alt) / lumaSize, 0).r);
+        area += d > 0.004 ? -1 : d < -0.004 ? 1 : 0;
+    }
+    OutV[id.xy] = abs(area) < 8 || distance(bg, alt) < 16 ? 0 : area < 0 ? float4(alt, bg) : float4(bg, alt);
+}
+
 [numthreads(8, 8, 1)] void Render(uint3 id : SV_DispatchThreadID) {
     float2 p = id.xy + 0.5;
     if (t >= 1) { OutC[id.xy] = float4(T1[id.xy].rgb, 1); return; }
@@ -216,6 +256,26 @@ float far(float3 a, float3 b) { float3 d = abs(a - b); return max(d.r, max(d.g, 
     float2 f = flowLin(F0, p), b = -flowLin(F1, p);
     bool good = false; float4 acc = 0, sum[3]; float2 done[3]; uint i, j; // lo ya calculado: los 2 primeros y el último distinto
     [unroll] for (i = 0; i < 3; i++) { done[i] = 1e9; sum[i] = 0; }
+    float4 lay = L[uint2(p * cells()) / 2] * (size / lumaSize).xyxy;
+    if (any(lay != 0)) {
+        float2 bg = lay.xy, v = lay.zw, a = p - t * v, z = p + (1 - t) * v; float3 e = 0;
+        [unroll] for (j = 0; j < 5; j++) {
+            float3 A = T0.SampleLevel(S, (a + D[j]) / size, 0).rgb, Z = T1.SampleLevel(S, (z + D[j]) / size, 0).rgb;
+            e += float3(dot(abs(A - Z), 1.0 / 15), dot(abs(A - T1.SampleLevel(S, (a + bg + D[j]) / size, 0).rgb), 1.0 / 15), dot(abs(Z - T0.SampleLevel(S, (z - bg + D[j]) / size, 0).rgb), 1.0 / 15));
+        }
+        if (e.x < 1 && min(e.y, e.z) - 2 * e.x > 0.015) { OutC[id.xy] = float4(lerp(sharp(T0, a), sharp(T1, z), t), 1); return; }
+        // Si no, es fondo; y si los dos cuadros no coinciden, uno lo tiene tapado: vale el que se parece a su alrededor
+        a = p - t * bg; z = p + (1 - t) * bg;
+        if (all(a > 0 && a < size && z > 0 && z < size)) {
+            float3 A = T0.SampleLevel(S, a / size, 0).rgb, Z = T1.SampleLevel(S, z / size, 0).rgb; float2 r = v - bg, d = 0;
+            [unroll] for (j = 0; j < 6; j++) {
+                float2 o = r * float(int(j) < 3 ? int(j) - 3 : int(j) - 2) / 4;
+                d += float2(dot(abs(A - T0.SampleLevel(S, (a + o) / size, 0).rgb), 1.0 / 18), dot(abs(Z - T1.SampleLevel(S, (z + o) / size, 0).rgb), 1.0 / 18));
+            }
+            float m = dot(abs(A - Z), 1.0 / 3);
+            if (m > 0.06 && abs(d.x - d.y) > 0.5 * m) { OutC[id.xy] = float4(d.x < d.y ? sharp(T0, a) : sharp(T1, z), 1); return; }
+        }
+    }
     // Cada píxel prueba 11 movimientos y los promedia según su coste; elegir solo uno mete ruido. Con FG_Performance, solo 3.
     // Lejos de los bordes casi todos son el mismo: se calcula una vez y cuenta las veces que salga.
     [loop] for (i = 0; i < 11; i++) {

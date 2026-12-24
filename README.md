@@ -165,11 +165,17 @@ Todo esto es **anterior a la búsqueda lejana**, que en la 9070 XT suma de 0,04 
 (mediana de 6 en 4 vídeos y 4 escenas dibujadas: de 0,66–0,88 a 0,70–0,94 ms; con `FG_Performance=1`, de 0,58–0,67 a 0,63–0,74). En la integrada, entre un 1,4 y un 7 % más.
 
 **Bordes finos** (dibujados sobre foto, 1440p 2x, media de 5 movimientos), PSNR en el borde / en el resto: antes 27,68 / 46,97, después 29,93 / 48,51, ahora **31,86 / 51,16**, LSFG
-26,15 / 43,32 (medido una vez, no repetido). Salían dentados porque una línea fina en movimiento lento se tomaba por HUD quieto. Con cámara muy rápida (60 px por cuadro) LSFG sigue
-ganando: 14,69 dB frente a 12,21 (antes 11,28).
+26,15 / 43,32 (medido una vez, no repetido). Salían dentados porque una línea fina en movimiento lento se tomaba por HUD quieto.
 Lo último lo da la búsqueda lejana: el objeto que se cruza pasa de 24,81 a 31,94 dB en el borde. En vídeo real no cambia (43,96 → 43,97) y con
 `FG_Performance=1` también mejora de media, aunque dos casos pierden algo (−0,2 dB en el borde de un cruce; 2,7 puntos más de píxeles malos en un rebote).
 El umbral se eligió con estas mismas escenas.
+
+**Cámara rápida con algo fino delante** (fondo a 45–85 px por cuadro, 15 escenas dibujadas), PSNR en el borde / en el resto: antes 21,41 / 40,65, ahora **24,14 / 42,43**, LSFG 23,45 / 38,74.
+Gana en 11 de 15. Detrás del objeto encajan a la vez el fondo y el propio objeto, y se elegía mal; la pasada `Layers` separa las dos capas por zona. Lo que cuesta y lo que no arregla:
+- GPU por cuadro real en la 9070 XT: de 0,70–0,94 a 0,81–1,15 ms; con `FG_Performance=1`, de 0,64–0,74 a 0,74–1,00.
+- LSFG sigue ganando con la cámara más rápida y ciertas separaciones entre barras (la peor: 14,07 frente a 23,55 dB), y en un vídeo con fundido de brillo (32,87 frente a 38,14 en toda la imagen).
+- En una de las dos fotos empeora frente a lo de antes, de 0,8 a 8,9 dB en el borde, aunque sigue por encima de LSFG en 4 de 5. En vídeo real cambia de −0,7 a +0,2 dB.
+- Los umbrales se eligieron con estas mismas escenas.
 
 **Retraso añadido dentro del juego**, mediana en ms hasta que la imagen puede salir en un monitor FreeSync de 180 Hz. El monitor está simulado a partir de
 los instantes de entrega. De 1 a 4 tandas cortas por caso. **Medido antes de repartir los cuadros a partes iguales** (ver «Reparto» abajo):
