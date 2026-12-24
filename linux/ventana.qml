@@ -312,8 +312,8 @@ ApplicationWindow {
                     text: "Limitar a " + win.rate.advice + " para ir suave"; onClicked: backend.set("FG_FPS_LIMIT", win.rate.advice)
                 }
                 Text {
-                    visible: win.rate.hz > 0 && win.rate.shown > win.rate.hz; anchors.verticalCenter: parent.verticalCenter
-                    text: "Más de los " + win.rate.hz + " Hz de su pantalla"; color: win.accent; font.family: win.font.family; font.pixelSize: 15 * win.u; font.weight: Font.DemiBold
+                    visible: win.rate.note !== ""; anchors.verticalCenter: parent.verticalCenter
+                    text: win.rate.note; color: win.accent; font.family: win.font.family; font.pixelSize: 15 * win.u; font.weight: Font.DemiBold
                 }
             }
         }

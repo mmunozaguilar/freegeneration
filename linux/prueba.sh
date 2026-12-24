@@ -124,7 +124,9 @@ b.set("FG_FREESYNC", 1); b.store(); assert v.load("42")["FG_FREESYNC"] == "1"  #
 b.set("FG_MULTIPLIER", 1); b.set("FG_ADAPTIVE", 1); assert not b.rate["free"]  # Auto sí pone límite
 b.forget(); assert not (v.PROFILES / "42").exists() and b.p["FG_MULTIPLIER"] == 2 and b.p["FG_INSIDE"] == 1 and not b.rate["free"]
 b.set("FG_INSIDE", 0); assert b.rate["free"]
-b.set("FG_INSIDE", 1); hz = b.rate["hz"]; assert b.rate["real"] == int(hz * 0.98 / 2) and b.rate["shown"] == 2 * b.rate["real"], b.rate
+b.set("FG_INSIDE", 1); hz = round(app.primaryScreen().refreshRate()); assert b.rate["real"] == int(hz * 0.98 / 2) and b.rate["shown"] == 2 * b.rate["real"], b.rate
+b.set("FG_MULTIPLIER", 4); b.set("FG_FPS_LIMIT", hz // 2); r = b.rate; assert (r["real"], r["shown"]) == (hz // 4, hz // 4 * 4) and "frena" in r["note"], r  # nunca promete más que la pantalla
+b.set("FG_SMOOTH", 1); r = b.rate; assert (r["real"], r["shown"]) == (hz // 2, hz) and r["note"] and "frena" not in r["note"], r
 b.forget(); (v.PROFILES / "42").write_text("FG_MULTIPLIER=dos\nFG_FPS_LIMIT=auto\n\nbasura\n"); b.pick(0); assert b.p["FG_MULTIPLIER"] == 2 and b.p["FG_FPS_LIMIT"] == 0
 (v.HOME / ".local/share/Steam/steamapps/common/Cuarenta y dos/EasyAntiCheat").mkdir(); b2 = v.Backend(); assert b2.p["FG_INSIDE"] == 0 and "Encontrado" in b2.why; b2.set("FG_INSIDE", 1); assert "Cuidado" in b2.why; b2.timer.stop()
 mine = next(i for i, g in enumerate(b2.games) if g["name"] == "Mío"); b2.pick(mine); assert b2.p["FG_INSIDE"] == 0 and "comprobar" in b2.why

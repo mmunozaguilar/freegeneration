@@ -265,16 +265,20 @@ class Backend(QObject):
     @pyqtProperty("QVariantMap", notify=changed)
     def rate(self):
         """Fps del juego y en pantalla. real = 0 si no se pueden saber de antemano."""
-        if not self.p: return {"real": 0, "shown": 0, "hz": 0, "text": "", "advice": 0, "free": False}
+        if not self.p: return {"real": 0, "shown": 0, "text": "", "advice": 0, "free": False, "note": ""}
         inside, m, real = self.p["FG_INSIDE"], 2 if self.p["FG_ADAPTIVE"] else self.p["FG_MULTIPLIER"], self.p["FG_FPS_LIMIT"]
         free = not real and (m == 1 or not inside and not self.p["FG_MANGOHUD"])  # nadie pone el límite automático
-        hz = round(QGuiApplication.primaryScreen().refreshRate()); text = ""; advice = 0
-        if self.p["FG_ADAPTIVE"]: real, text = 0, f"Usted ve hasta {self.p['FG_TARGET_FPS'] or hz}"
+        hz = round(QGuiApplication.primaryScreen().refreshRate()); text = note = ""; advice = 0
+        if self.p["FG_ADAPTIVE"]: real, text = 0, f"Usted ve hasta {min(self.p['FG_TARGET_FPS'] or hz, hz)}"
         elif not real and m == 1: text = "Sin generar cuadros"
         elif not real and inside: real = int(hz * 0.98 / m)  # como layer.cpp
         elif not real and self.p["FG_MANGOHUD"]: real = hz // m
         elif not real: text, advice = "El juego va sin límite", hz // m
-        return {"real": real, "shown": real * m, "hz": hz, "text": text, "advice": advice, "free": free}
+        if real * m > hz > 0:  # la pantalla no enseña más; por dentro y sin suavizar, además, el juego espera a que salgan todos
+            slow = inside and not self.p["FG_SMOOTH"] and real > hz // m
+            note = f"Su pantalla es de {hz} Hz" + (f": {m}x frena el juego" if slow and m > 1 else "")
+            if slow: real = hz // m
+        return {"real": real, "shown": min(real * m, hz) if hz > 0 else real * m, "text": text, "advice": advice, "free": free, "note": note}
 
     @pyqtProperty("QVariantMap", notify=changed)
     def steam(self):

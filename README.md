@@ -329,7 +329,7 @@ Estas tablas son de la versión del 22-dic-2026, anterior a la actual.
   Windows. Esa parte no está medida y puede pasar de 10 ms a 60 FPS base.
 - **Extrapolar** en vez de interpolar quitaría esa espera, pero inventa lo que aún no se ve: más fallos en bordes. No está hecho.
 - **flowScale:** 0,5 da casi la calidad de 1 con la mitad de GPU. Suba a 1 si ve temblar objetos finos; baje a 0,35 en GPU modestas.
-- **Multiplicador:** no pase de los Hz del monitor; Windows descarta los cuadros sobrantes.
+- **Multiplicador:** no pase de los Hz del monitor. En Windows sobran cuadros. En Linux por dentro, sin `FG_Smooth`, el juego se frena a Hz ÷ multiplicador (en 60 Hz, 27 FPS con 4x bajan a 15); con `FG_Smooth=1` mantiene sus FPS y se descartan generados. La ventana ya enseña la cifra real.
 - **Limite los FPS del juego** a Hz ÷ multiplicador: ritmo estable y GPU libre. Con la GPU al 100 %, los generados llegan tarde.
 
 ## Límites conocidos
