@@ -13,6 +13,7 @@ Window {
     readonly property color accent: colors.accent
     readonly property color ink: colors.text
     readonly property color soft: colors.soft
+    readonly property bool hasGame: game.key !== ""
     readonly property bool isLive: backend.live.key !== "" && backend.live.key === game.key
     readonly property bool isPaused: backend.paused
 
@@ -344,13 +345,15 @@ Window {
                                 color: win.isPaused ? "#f5a524" : (win.isLive && backend.live.fps ? win.accent : win.soft)
                             }
                             Text {
-                                text: win.isPaused
+                                text: !win.hasGame
+                                    ? "Sin juego abierto"
+                                    : (win.isPaused
                                     ? "Pausado"
                                     : (win.isLive && backend.live.fps === "apagado"
                                         ? "Pausado"
                                         : (win.isLive && backend.live.fps
                                             ? "En pantalla: " + backend.live.fps
-                                            : "En espera"))
+                                            : "En espera")))
                                 color: win.isPaused ? "#f5a524" : (win.isLive && backend.live.fps ? win.accent : win.soft)
                                 font.pixelSize: 12
                                 font.weight: Font.DemiBold
@@ -386,6 +389,33 @@ Window {
                     height: 1
                     color: Qt.rgba(win.line.r, win.line.g, win.line.b, 0.35)
                 }
+
+                // Aviso si no hay juego detectado
+                Rectangle {
+                    visible: !win.hasGame
+                    width: parent.width
+                    height: noGameText.implicitHeight + 16
+                    radius: 8
+                    color: Qt.rgba(win.raised.r, win.raised.g, win.raised.b, 0.9)
+                    border.width: 1
+                    border.color: Qt.rgba(win.line.r, win.line.g, win.line.b, 0.5)
+                    Text {
+                        id: noGameText
+                        anchors.fill: parent
+                        anchors.margins: 8
+                        text: "Ningún juego abierto con freegeneration. Ábrelo desde Steam/Heroic o pulsa «Abrir ajustes»."
+                        color: win.soft
+                        font.pixelSize: 12
+                        wrapMode: Text.Wrap
+                    }
+                }
+
+                // Controles del juego seleccionado
+                Column {
+                    width: parent.width
+                    spacing: 10
+                    enabled: win.hasGame
+                    opacity: win.hasGame ? 1 : 0.45
 
                 // Botón grande Pausar / Reanudar
                 AbstractButton {
@@ -541,9 +571,10 @@ Window {
                     spacing: 4
                     Text { text: "Al volver a abrir el juego"; color: win.soft; font.pixelSize: 11; font.weight: Font.DemiBold }
                     HudAmount { key: "FG_FPS_LIMIT"; label: "Límite de fps del juego" }
-                    HudSwitch { key: "FG_MANGOHUD"; text: "Abrir con MangoHud" }
-                    HudSwitch { key: "FG_INSIDE"; text: "Dentro del juego"; note: backend.why }
+                    HudSwitch { key: "FG_MANGOHUD"; text: "Abrir con MangoHud"; note: (win.p.FG_INSIDE ?? 0) === 0 ? "Al reabrir · puede dar tirones a Hz fijos por fuera" : "Al reabrir" }
+                    HudSwitch { key: "FG_INSIDE"; text: "Dentro del juego"; note: backend.why || "Al reabrir" }
                 }
+                } // fin controles del juego seleccionado
 
                 // Mensaje breve si existe
                 Text {

@@ -61,10 +61,10 @@ examen() {
 }
 
 n=
-# Acepta ajustes como argumentos («freegeneration FG_Log=1»), igual que si se pusieran delante del programa.
+# Acepta ajustes FG_* como argumentos («freegeneration FG_Log=1»), igual que si se pusieran delante del programa.
 while [ $# -gt 0 ]; do
   case "$1" in
-    [A-Za-z_]*=*) export "$1"; shift ;;
+    [Ff][Gg]_*=*) export "$1"; shift ;;
     *) break ;;
   esac
 done
@@ -202,6 +202,7 @@ if [ "$MANGOHUD" = 1 ] && [ ! "$solo" ]; then
   export MANGOHUD_CONFIG="$c"
 fi
 export FREEGENERATION_JUEGO=$$
+[ "$clave" ] && export FREEGENERATION_CLAVE="$clave"
 if [ "$dentro" ]; then export FREEGENERATION=1 FREEGENERATION_HZ="${FREEGENERATION_HZ:-$(hercios)}" # la capa solo despierta con esta variable
 else unset FREEGENERATION; fi
 fuera=$HOME/.local/lib/freegeneration/fuera

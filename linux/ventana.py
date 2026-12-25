@@ -23,7 +23,7 @@ TIPS = {
     "FG_ADAPTIVE:1": "Cambia solo entre 1x, 2x, 3x y 4x según los fps del juego, para acercarse al objetivo sin pasarlo.",
     "FG_ADAPTIVE:2": "El juego va a todo lo que pueda y solo se generan los cuadros que falten para llegar al objetivo. Más cuadros reales, pero el juego usa más la GPU.",
     "FG_TARGET_FPS": "Los fps que se quieren ver en pantalla con Adaptativo o Rellenar. En automático, los Hz de la pantalla.",
-    "FG_FPS_LIMIT": "Tope de fps del juego, sin contar los generados. Dejarle aire a la GPU da un ritmo más parejo. En automático, con MangoHud se calcula solo según los Hz y el multiplicador. Por dentro se aplica al momento; por fuera, al volver a abrir el juego.",
+    "FG_FPS_LIMIT": "Tope de fps del juego, sin contar los generados. Dejarle aire a la GPU da un ritmo más parejo. Por dentro se aplica al momento; por fuera usa MangoHud (al volver a abrir) y a Hz fijos puede dar tirones periódicos: mejor el tope del propio juego, VRR o Dentro del juego.",
     "FG_PERFORMANCE": "Generar cuesta cerca de una cuarta parte menos de GPU. No baja lo que gasta el juego. A cambio pierde un poco de calidad, sobre todo en rejas y barandas.",
     "FG_SMOOTH": "Guarda medio cuadro más para repartirlos a un paso parejo: los tirones se notan menos y el mando responde un poco más tarde. Extrapolación la anula.",
     "FG_LOW_LATENCY": "Enseña antes el cuadro real, así el mando responde antes. A cambio la imagen puede salir cortada en horizontal, salvo en pantallas con VRR o FreeSync. Por dentro hace menos con Suavizar, Rellenar o Extrapolación.",
@@ -36,7 +36,7 @@ TIPS = {
     "FG_FREESYNC": "Apaga FreeSync en la pantalla mientras se generan cuadros y lo devuelve al acabar. Pruébelo si la pantalla parpadea. Vale desde la próxima vez que se encienda. Solo por fuera.",
     "FG_SHOW_FPS": "Pone arriba a la derecha los fps que salen al monitor, con los generados incluidos. Solo por fuera.",
     "FG_LOG": "Apunta medidas cada segundo en el registro del sistema, para buscar fallos. Déjelo apagado para jugar.",
-    "FG_MANGOHUD": "Abre el juego con MangoHud, que solo cuenta los cuadros del juego y no los generados. Vale al volver a abrir el juego.",
+    "FG_MANGOHUD": "Abre el juego con MangoHud, que solo cuenta los cuadros del juego y no los generados. Vale al volver a abrir el juego. Por fuera puede dar microstutter a Hz fijos.",
     "FG_INSIDE": "Genera dentro del propio juego: menos retraso. No lo use en juegos en línea o con antitrampas: podrían expulsarlo. Apagado, trabaja por fuera y no toca el juego. Vale al volver a abrir el juego.",
     "limitar": "Pone este límite de fps al juego para que cada cuadro dure lo mismo en pantalla. Vale al volver a abrir el juego.",
     "pausa": "Deja de generar o vuelve a hacerlo sin cerrar el juego. También con Ctrl+Alt+S.",
@@ -266,20 +266,29 @@ def freesync():
     return 0 if (CACHE / "freesync").exists() else 1
 
 
-def running():
+_last_proc_scan = 0.0
+
+def running(force=False):
     """Clave del juego abierto con freegeneration, o None."""
+    global _last_proc_scan
     try:
         pid, key = (CACHE / "juego").read_text().rstrip("\n").split(" ", 1)
         if f"FREEGENERATION_JUEGO={pid}".encode() in Path(f"/proc/{int(pid)}/environ").read_bytes().split(b"\0"): return key
     except (OSError, ValueError): pass
-    # Si el archivo falta o quedó viejo, busca el proceso del juego que el lanzador marcó con FREEGENERATION_JUEGO.
+    # Si el archivo falta o quedó viejo, busca el proceso marcado por el lanzador (máximo cada 5 s para no leer todo /proc en cada tick).
+    now_t = time.monotonic()
+    if not force and now_t - _last_proc_scan < 5.0: return None
+    _last_proc_scan = now_t
     for proc in Path("/proc").iterdir():
         if not proc.name.isdigit(): continue
         try: env = (proc / "environ").read_bytes().split(b"\0")
         except OSError: continue
         if not any(e.startswith(b"FREEGENERATION_JUEGO=") for e in env): continue
+        steam_id = None
         for e in env:
-            if e.startswith(b"SteamGameId=") and (value := e.split(b"=", 1)[1]).isdigit() and value != b"0": return value.decode()
+            if e.startswith(b"FREEGENERATION_CLAVE=") and (value := e.split(b"=", 1)[1]): return value.decode("utf-8", "replace")
+            if e.startswith(b"SteamGameId=") and (value := e.split(b"=", 1)[1]).isdigit() and value != b"0": steam_id = value.decode()
+        if steam_id: return steam_id
     return None
 
 
@@ -320,7 +329,7 @@ class Backend(QObject):
         if PROFILES.is_dir():
             for f in PROFILES.iterdir():
                 if not f.name.startswith("."): names.setdefault(f.name, f.name); self.sources.setdefault(f.name, "perfil")
-        now = running()
+        now = running(force=True)
         self._games = []
         for key, name in sorted(names.items(), key=lambda g: (g[0] != now, g[1].lower())):
             files = art(steam, key)

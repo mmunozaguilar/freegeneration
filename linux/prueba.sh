@@ -23,6 +23,7 @@ l ./freegeneration true; es "juego nuevo, de serie" "$(ahora)" ""
 rm -f "$t/.cache/freegeneration/juego"
 l ./freegeneration FG_Log=1 > "$t/o"; es "ajuste como argumento" "$(ahora) $(test -e "$t/.cache/freegeneration/juego" && echo si || echo no)" "FG_LOG=1 no"
 es "ajuste como argumento no crea perfil" "$(ls "$t/.config/freegeneration/perfiles" 2>/dev/null | grep -c 'FG_LOG')" 0
+l env -u FOO ./freegeneration sh -c 'echo "${FREEGENERATION_CLAVE:-vacio}"' > "$t/o"; es "exporta FREEGENERATION_CLAVE" "$(cat "$t/o")" "sh"
 rm -f "$F"
 for v in no=0 rapido=1 Rápido=1 calidad=2 2=2; do l "FG_Scale=${v%=*}" ./freegeneration; es "FG_Scale ${v%=*}" "$(ahora)" "FG_SCALE=${v#*=}"; done; l ./freegeneration true
 l ./freegeneration > "$t/o"; es "enseña de serie" "$(tail -n1 "$t/o")" "Ahora: todo de serie"
@@ -258,6 +259,26 @@ b.timer.stop(); del win, engine
 PY
   env -i HOME="$t" PATH="$t/bin:$PATH" QT_QPA_PLATFORM=offscreen QT_QUICK_BACKEND=software QT_FORCE_STDERR_LOGGING=1 python3 "$t/v.py" || { mal=1; echo "MAL ventana"; }
   kill "$(cut -d' ' -f1 "$t/.cache/freegeneration/juego")"
+  sleep 0.2
+  # Sin juego abierto: --hud no elige el primero; y con proceso no-Steam, running() recupera FREEGENERATION_CLAVE
+  env -i HOME="$t" PATH="$t/bin:$PATH" QT_QPA_PLATFORM=offscreen QT_QUICK_BACKEND=software python3 - <<'PY' || { mal=1; echo "MAL running/hud"; }
+import subprocess, sys, time
+from pathlib import Path
+from PyQt6.QtGui import QGuiApplication
+sys.path.insert(0, str(Path(".").resolve()))
+import ventana as v
+app = QGuiApplication(sys.argv)
+(v.CACHE / "juego").unlink(missing_ok=True)
+assert v.running(force=True) is None
+bh = v.Backend(hud=True); assert bh.game["key"] == "", bh.game
+# Sin force=True no re-escanea /proc durante 5 s
+p = subprocess.Popen(["sleep", "5"], env={"FREEGENERATION_JUEGO": "999999", "FREEGENERATION_CLAVE": "juego-demo.exe"})
+try:
+    assert v.running() is None  # cacheado (último escaneo < 5 s)
+    assert v.running(force=True) == "juego-demo.exe"
+finally:
+    p.terminate(); p.wait()
+PY
 else echo "Ventana sin probar: falta PyQt6 con QtQuick"; fi
 
 # Punto 4: fuentes no-Steam (Heroic, Lutris, emuladores), selector de pantalla y recálculo de Hz
