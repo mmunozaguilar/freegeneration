@@ -23,7 +23,7 @@ TIPS = {
     "FG_ADAPTIVE:1": "Cambia solo entre 1x, 2x, 3x y 4x según los fps del juego, para acercarse al objetivo sin pasarlo.",
     "FG_ADAPTIVE:2": "El juego va a todo lo que pueda y solo se generan los cuadros que falten para llegar al objetivo. Más cuadros reales, pero el juego usa más la GPU.",
     "FG_TARGET_FPS": "Los fps que se quieren ver en pantalla con Adaptativo o Rellenar. En automático, los Hz de la pantalla.",
-    "FG_FPS_LIMIT": "Tope de fps del juego, sin contar los generados. Dejarle aire a la GPU da un ritmo más parejo. En automático, con MangoHud se calcula solo según los Hz y el multiplicador. Vale al volver a abrir el juego.",
+    "FG_FPS_LIMIT": "Tope de fps del juego, sin contar los generados. Dejarle aire a la GPU da un ritmo más parejo. En automático, con MangoHud se calcula solo según los Hz y el multiplicador. Por dentro se aplica al momento; por fuera, al volver a abrir el juego.",
     "FG_PERFORMANCE": "Generar cuesta cerca de una cuarta parte menos de GPU. No baja lo que gasta el juego. A cambio pierde un poco de calidad, sobre todo en rejas y barandas.",
     "FG_SMOOTH": "Guarda medio cuadro más para repartirlos a un paso parejo: los tirones se notan menos y el mando responde un poco más tarde. Extrapolación la anula.",
     "FG_LOW_LATENCY": "Enseña antes el cuadro real, así el mando responde antes. A cambio la imagen puede salir cortada en horizontal, salvo en pantallas con VRR o FreeSync. Por dentro hace menos con Suavizar, Rellenar o Extrapolación.",
@@ -379,16 +379,24 @@ class Backend(QObject):
             try: self._fps = int("FG_SHOW_FPS=1" in (CACHE / "ajustes").read_text().split())
             except OSError: pass
         self.p["FG_SHOW_FPS"] = int(number("FG_SHOW_FPS", self._fps, 0, 1, ("true", "false")))
+        if self.p["FG_EXTRAPOLATE"]: self.p["FG_SMOOTH"] = 0 # el motor ignora Suavizar con Extrapolación
         self._log_touched = False
         self.changed.emit()
 
     @pyqtSlot(str, float)
     def set(self, name, value):
         value = round(value, 2) if name in ("FG_FLOW_SCALE", "FG_UI_THRESHOLD") else int(value)
-        if self.p.get(name, value) == value: return  # sin juegos en la lista no hay nada que guardar
+        if name == "FG_SMOOTH" and value and self.p.get("FG_EXTRAPOLATE"): return  # Extrapolación la anula
+        if self.p.get(name, value) == value:
+            if name == "FG_EXTRAPOLATE" and value and self.p.get("FG_SMOOTH"):
+                self.p["FG_SMOOTH"] = 0; self.changed.emit(); self.timer.start()
+            return  # sin juegos en la lista no hay nada que guardar
         self.p[name] = value
+        if name == "FG_EXTRAPOLATE" and value: self.p["FG_SMOOTH"] = 0
         if name == "FG_MANGOHUD" and "FG_SHOW_FPS" not in load(self.key): self.p["FG_SHOW_FPS"] = self._fps = value
         if name == "FG_LOG": self._log_touched = True
+        if running() == self.key and (name == "FG_MANGOHUD" or name == "FG_FPS_LIMIT" and not self.p["FG_INSIDE"]):
+            self.say("Guardado. " + ("MangoHud" if name == "FG_MANGOHUD" else "El límite por fuera") + " se aplica al volver a abrir el juego.")
         self.changed.emit(); self.timer.start()
 
     def values(self): return {k: "auto" if k == "FG_TARGET_FPS" and not v else str(v) for k, v in self.p.items()}

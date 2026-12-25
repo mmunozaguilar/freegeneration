@@ -16,8 +16,8 @@ if pgrep -u $USER -f "^$HOME/.local/lib/(interpolador|freegeneration)/fuera" >/d
     exit 1
 end
 set -l capas ~/.local/share/vulkan/implicit_layer.d
-rm -f $capas/{interpolador,freegeneration}.json
 if test "$argv[1]" = quitar
+    rm -f $capas/{interpolador,freegeneration}.json
     rm -rf $lib $bin $app $key $menu $hudmenu $hudkey
     test -L ~/.local/bin/interpolador; and rm ~/.local/bin/interpolador
     soltar freegeneration
@@ -27,7 +27,19 @@ if test "$argv[1]" = quitar
 end
 set -l src (path dirname (path resolve (status filename)))
 set -l build ~/.cache/freegeneration/build
-cmake -S $src -B $build >/dev/null; and cmake --build $build -j --target fuera freegeneration_capa >/dev/null; or exit 1
+# El directorio de compilación puede venir de otra copia del repositorio (p. ej. un worktree):
+# CMake se niega a reutilizarlo. Se limpia antes de compilar y no se toca ~/.local hasta que salga bien.
+if test -f "$build/CMakeCache.txt"
+    set -l old_src (sed -n 's/^CMAKE_HOME_DIRECTORY:INTERNAL=//p' "$build/CMakeCache.txt" | head -n1)
+    if test "$old_src" != "$src"
+        rm -rf "$build"
+    end
+end
+cmake -S $src -B $build >/dev/null || begin
+    rm -rf "$build"
+    cmake -S $src -B $build >/dev/null; or exit 1
+end
+cmake --build $build -j --target fuera freegeneration_capa >/dev/null; or exit 1
 rm -rf $lib
 mkdir -p $lib (path dirname $bin $app $key); or exit 1
 install -m755 $build/fuera $build/libfreegeneration_capa.so $lib/; or exit 1
@@ -40,6 +52,7 @@ string replace @LIB@ $lib <$src/freegeneration.desktop.in >$app; or exit 1
 cp $app $key; or exit 1
 cp $hudmenu $hudkey; or exit 1
 mkdir -p $capas; and string replace @LIB@ $lib/libfreegeneration_capa.so <$src/freegeneration.json.in >$capas/freegeneration.json; or exit 1 # dormida salvo que el lanzador elija ir por dentro
+rm -f $capas/interpolador.json
 # Antes se llamaba «interpolador»: pasa sus ajustes, quita su atajo y deja el nombre viejo como enlace para la línea de Steam
 if test -d ~/.local/lib/interpolador
     for f in freesync freesync.antes

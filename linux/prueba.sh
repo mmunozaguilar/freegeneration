@@ -232,6 +232,10 @@ def explained(root, top=None):  # todo lo que se toca tiene explicación, y sale
         seen.add(of)
     QTest.mouseMove(root, v_point(2, 2)); return lost, seen
 from PyQt6.QtCore import QPoint as v_point, QRectF
+# Suavizar y Extrapolar no pueden estar a la vez: al activar una, la otra queda apagada
+b.set("FG_EXTRAPOLATE", 0); b.set("FG_SMOOTH", 1); assert b.p["FG_SMOOTH"] == 1
+b.set("FG_EXTRAPOLATE", 1); assert b.p["FG_SMOOTH"] == 0
+b.set("FG_SMOOTH", 1); assert b.p["FG_SMOOTH"] == 0
 b.set("FG_EXTRAPOLATE", 1); b.set("FG_INSIDE", 1); b.set("FG_ADAPTIVE", 0); QTest.qWait(200)
 lost, seen = explained(hud); assert not lost, lost
 b.set("FG_ADAPTIVE", 2); QTest.qWait(200); lost, more_seen = explained(hud); assert not lost, lost; seen |= more_seen
