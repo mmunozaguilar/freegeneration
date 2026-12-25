@@ -175,7 +175,7 @@ static void loadConfig() {
     g_cfg.targetFps = std::clamp((int)GetPrivateProfileIntW(L"freegeneration", L"FG_TARGET_FPS", 0, p.c_str()), 0, 1000);
     g_cfg.perf = GetPrivateProfileIntW(L"freegeneration", L"FG_PERFORMANCE", 0, p.c_str()) ? 1 : 0;
     g_cfg.smooth = GetPrivateProfileIntW(L"freegeneration", L"FG_SMOOTH", 0, p.c_str()) ? 1 : 0;
-    g_cfg.scale = GetPrivateProfileIntW(L"freegeneration", L"FG_SCALE", 0, p.c_str()) > 0 ? 1 : 0;
+    g_cfg.scale = std::clamp((int)GetPrivateProfileIntW(L"freegeneration", L"FG_SCALE", 0, p.c_str()), 0, 2);
     g_cfg.hideOnClose = GetPrivateProfileIntW(L"freegeneration", L"HideOnClose", 1, p.c_str()) ? 1 : 0;
 
     wchar_t buf[64]{};
@@ -311,7 +311,7 @@ static void readControlsToConfig() {
 
     g_cfg.perf = (SendMessageW(g_chkPerf, BM_GETCHECK, 0, 0) == BST_CHECKED) ? 1 : 0;
     g_cfg.smooth = (SendMessageW(g_chkSmooth, BM_GETCHECK, 0, 0) == BST_CHECKED) ? 1 : 0;
-    g_cfg.scale = ((int)SendMessageW(g_cbScale, CB_GETCURSEL, 0, 0) > 0) ? 1 : 0;
+    g_cfg.scale = std::clamp((int)SendMessageW(g_cbScale, CB_GETCURSEL, 0, 0), 0, 2);
     g_cfg.hideOnClose = (SendMessageW(g_chkHide, BM_GETCHECK, 0, 0) == BST_CHECKED) ? 1 : 0;
 
     wchar_t vb[16];
@@ -347,7 +347,7 @@ static void syncControlsFromConfig() {
     swprintf_s(vb, L"%.2f", g_cfg.ui);   SetWindowTextW(g_lblUi, vb);
     SendMessageW(g_chkPerf, BM_SETCHECK, g_cfg.perf ? BST_CHECKED : BST_UNCHECKED, 0);
     SendMessageW(g_chkSmooth, BM_SETCHECK, g_cfg.smooth ? BST_CHECKED : BST_UNCHECKED, 0);
-    SendMessageW(g_cbScale, CB_SETCURSEL, g_cfg.scale ? 1 : 0, 0);
+    SendMessageW(g_cbScale, CB_SETCURSEL, std::clamp(g_cfg.scale, 0, 2), 0);
     SendMessageW(g_chkHide, BM_SETCHECK, g_cfg.hideOnClose ? BST_CHECKED : BST_UNCHECKED, 0);
     EnableWindow(g_cbMult, g_cfg.adaptive == 0);
     EnableWindow(g_edTarget, g_cfg.adaptive != 0);
@@ -455,6 +455,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         g_cbScale = addCtrl(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP, 0, 146, y, 198, 100, IDC_SCALE_COMBO);
         SendMessageW(g_cbScale, CB_ADDSTRING, 0, (LPARAM)L"No (tamaño nativo)");
         SendMessageW(g_cbScale, CB_ADDSTRING, 0, (LPARAM)L"Rápido (Lanczos3 + RCAS)");
+        SendMessageW(g_cbScale, CB_ADDSTRING, 0, (LPARAM)L"Calidad (CuNNy 3x12 DS)");
 
         y += 32;
         g_chkPerf = addCtrl(L"BUTTON", L"Modo rendimiento (más rápido, algo menos preciso)", BS_AUTOCHECKBOX | WS_TABSTOP, 0, 16, y, 328, 20, IDC_PERF_CHK);

@@ -5,6 +5,7 @@
 #include "capture.h"
 #include "ajustes.h"
 #include "windows/scaler.h"
+#include "windows/cunny.h"
 #include <dwmapi.h>
 #include <dxgi1_4.h>
 #include <dxgi1_5.h>
@@ -50,7 +51,7 @@ static std::atomic<float> g_ui{ g_env.ui };
 static std::atomic<int>   g_adaptive{ g_env.adaptive };
 static std::atomic<int>   g_targetFps{ g_env.target };
 static std::atomic<int>   g_smooth{ g_env.smooth ? 1 : 0 };
-static std::atomic<int>   g_scaleMode{ g_env.scale > 0 ? 1 : 0 };
+static std::atomic<int>   g_scaleMode{ std::clamp(g_env.scale, 0, 2) };
 
 // Estadísticas expuestas vía GetStats.
 static std::atomic<int>   g_statActive{ 0 };
@@ -143,6 +144,7 @@ struct Engine {
     ComPtr<ID3D11UnorderedAccessView> back;
     std::unique_ptr<Interpolator> ip;
     FastScaler scaler;
+    CunnyScaler cunny;
     Capture cap;
     HANDLE arrived = nullptr, timer = nullptr;
 
@@ -300,17 +302,35 @@ struct Engine {
         SIZE desiredOut = computeTargetOutputSize(scaleModeUsed);
         FG_TRY(createOrResizeSwap(desiredOut));
         if (scaleModeUsed && (outSize.cx > srcSize.cx || outSize.cy > srcSize.cy)) {
-            HRESULT hrScale = scaler.init(dev.Get(), (UINT)srcSize.cx, (UINT)srcSize.cy,
-                                          (UINT)outSize.cx, (UINT)outSize.cy,
-                                          hdrActive ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_R8G8B8A8_UNORM,
-                                          hdrActive);
+            const DXGI_FORMAT sFmt = hdrActive ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_R8G8B8A8_UNORM;
+            const double fit = std::min((double)outSize.cx / (double)srcSize.cx, (double)outSize.cy / (double)srcSize.cy);
+            scaler.reset();
+            cunny.reset();
+            HRESULT hrScale = E_FAIL;
+            if (scaleModeUsed == 2 && fit > 1.3) {
+                HRSRC cr = FindResourceW(g_dll, MAKEINTRESOURCEW(2), RT_RCDATA);
+                HGLOBAL cres = cr ? LoadResource(g_dll, cr) : nullptr;
+                const char* chlsl = cres ? (const char*)LockResource(cres) : nullptr;
+                DWORD chlslSize = cr ? SizeofResource(g_dll, cr) : 0;
+                if (chlsl && chlslSize) {
+                    hrScale = cunny.init(dev.Get(), (UINT)srcSize.cx, (UINT)srcSize.cy,
+                                         (UINT)outSize.cx, (UINT)outSize.cy, sFmt, hdrActive, chlsl, chlslSize);
+                }
+            }
+            if (FAILED(hrScale)) {
+                cunny.reset();
+                hrScale = scaler.init(dev.Get(), (UINT)srcSize.cx, (UINT)srcSize.cy,
+                                      (UINT)outSize.cx, (UINT)outSize.cy, sFmt, hdrActive);
+            }
             if (FAILED(hrScale)) {
                 scaler.reset();
+                cunny.reset();
                 scaleModeUsed = 0;
                 FG_TRY(createOrResizeSwap(srcSize));
             }
         } else {
             scaler.reset();
+            cunny.reset();
         }
         return buildFlow();
     }
@@ -379,7 +399,7 @@ struct Engine {
             return false;
         }
         RECT r{}, own{};
-        if (scaler.isReady()) {
+        if (scaler.isReady() || cunny.isReady()) {
             MONITORINFO mi{}; mi.cbSize = sizeof(mi);
             if (!GetMonitorInfoW(MonitorFromWindow(g_target, MONITOR_DEFAULTTONEAREST), &mi)) return true;
             r = mi.rcMonitor;
@@ -412,9 +432,10 @@ struct Engine {
     }
 
     void renderAndPresent(float t) {
-        ID3D11UnorderedAccessView* targetUav = scaler.isReady() ? scaler.inputUav() : back.Get();
+        ID3D11UnorderedAccessView* targetUav = cunny.isReady() ? cunny.inputUav() : (scaler.isReady() ? scaler.inputUav() : back.Get());
         ip->render(t, targetUav);
-        if (scaler.isReady()) scaler.apply(back.Get());
+        if (cunny.isReady()) cunny.apply(back.Get());
+        else if (scaler.isReady()) scaler.apply(back.Get());
     }
 
     HRESULT onFrame() {
@@ -429,7 +450,7 @@ struct Engine {
         }
 
         // Cambios en vivo desde la GUI / API externa
-        const int wantScale = g_scaleMode.load() > 0 ? 1 : 0;
+        const int wantScale = std::clamp(g_scaleMode.load(), 0, 2);
         if (wantScale != scaleModeUsed) {
             tex.Reset(); cap.release();
             return buildSize(capSize);
@@ -573,6 +594,7 @@ struct Engine {
         g_statOutFps = 0.0f;
         g_statMult = 1;
         scaler.reset();
+        cunny.reset();
         cap.stop();
         if (wnd) DestroyWindow(wnd);
         UnregisterClassW(L"FreegenerationOverlay", g_dll);
@@ -656,8 +678,8 @@ FG_API void SetTargetFps(int fps) { g_targetFps = std::min(std::max(fps, 0), 100
 // Suavizado de ritmo (FG_Smooth): 0 apagado, 1 encendido.
 FG_API void SetSmooth(int s) { g_smooth = s ? 1 : 0; }
 
-// Escalado rápido (FG_Scale): 0 no, 1 rápido (Lanczos3 + RCAS).
-FG_API void SetScale(int s) { g_scaleMode = s > 0 ? 1 : 0; }
+// Escalado (FG_Scale): 0 no, 1 rápido (Lanczos3 + RCAS), 2 calidad (CuNNy 3x12 DS).
+FG_API void SetScale(int s) { g_scaleMode = std::clamp(s, 0, 2); }
 
 // Estado y métricas actuales del motor en vivo.
 FG_API void GetStats(int* active, float* realFps, float* outFps, int* mult) {

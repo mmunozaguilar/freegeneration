@@ -12,6 +12,7 @@
 #include "xdg-output.h"
 #include "viewporter.h"
 #include "presentation-time.h"
+#include "color-management.h"
 #include <vulkan/vulkan_wayland.h>
 #include <pipewire/pipewire.h>
 #include <spa/debug/types.h>
@@ -54,6 +55,7 @@ static xdg_wm_base* xdgBase;
 static zxdg_output_manager_v1* outMgr;
 static wp_viewporter* porter;
 static wp_presentation* presentation;
+static wp_color_manager_v1* colorMgr;
 static bool portalMode;
 static constexpr int STOPPED = 75; // este proceso solo vino a parar al otro o salió limpio en modo portal
 static volatile sig_atomic_t stopReq;
@@ -133,6 +135,7 @@ static const wl_registry_listener regL = {
         else if (is(zxdg_output_manager_v1_interface)) bind(outMgr, zxdg_output_manager_v1_interface, 3);
         else if (is(wp_viewporter_interface)) bind(porter, wp_viewporter_interface, 1);
         else if (is(wp_presentation_interface)) bind(presentation, wp_presentation_interface, 1);
+        else if (is(wp_color_manager_v1_interface)) bind(colorMgr, wp_color_manager_v1_interface, 1);
         else if (is(wl_output_interface)) { wl_output* o; bind(o, wl_output_interface, 2); outputs.push_back({ o }); wl_output_add_listener(o, &wlOutL, &outputs.back()); }
     },
     [](auto...) {} };
@@ -269,7 +272,11 @@ static DevFns f; static VkPhysicalDeviceMemoryProperties mp;
 static PFN_vkGetMemoryFdPropertiesKHR getFdProps;
 static VkCommandPool cmdPool;
 static constexpr VkFormat FMT = VK_FORMAT_B8G8R8A8_UNORM;
-static std::vector<uint64_t> modifiers;
+static VkFormat curFmt = FMT;
+static VkColorSpaceKHR curColorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
+static uint32_t curHdr = 0; // 0 = SDR, 1 = HDR10, 2 = scRGB
+static bool hasColorSpace = false;
+static std::vector<uint64_t> modifiers, modifiers10, modifiers16;
 
 static VkSemaphore newSem() { VkSemaphoreCreateInfo i{ VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO }; VkSemaphore s; VK(f.CreateSemaphore(dev, &i, nullptr, &s)); return s; }
 static VkFence newFence() { VkFenceCreateInfo i{ VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, nullptr, VK_FENCE_CREATE_SIGNALED_BIT }; VkFence x; VK(f.CreateFence(dev, &i, nullptr, &x)); return x; }
@@ -294,9 +301,13 @@ static void wait(VkFence x) { // con tope: si la GPU se atasca, este proceso se 
 }
 
 static void initVulkan() {
-    const char* ie[] = { VK_KHR_SURFACE_EXTENSION_NAME, VK_KHR_WAYLAND_SURFACE_EXTENSION_NAME };
+    uint32_t exN = 0; vkEnumerateInstanceExtensionProperties(nullptr, &exN, nullptr);
+    std::vector<VkExtensionProperties> exs(exN); vkEnumerateInstanceExtensionProperties(nullptr, &exN, exs.data());
+    for (auto& e : exs) if (!strcmp(e.extensionName, VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME)) hasColorSpace = true;
+    std::vector<const char*> ie = { VK_KHR_SURFACE_EXTENSION_NAME, VK_KHR_WAYLAND_SURFACE_EXTENSION_NAME };
+    if (hasColorSpace) ie.push_back(VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME);
     VkApplicationInfo ai{ VK_STRUCTURE_TYPE_APPLICATION_INFO, nullptr, "freegeneration", 0, nullptr, 0, VK_API_VERSION_1_2 };
-    VkInstanceCreateInfo ii{ VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, nullptr, 0, &ai, 0, nullptr, 2, ie };
+    VkInstanceCreateInfo ii{ VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, nullptr, 0, &ai, 0, nullptr, (uint32_t)ie.size(), ie.data() };
     VK(vkCreateInstance(&ii, nullptr, &inst));
     uint32_t n = 0; vkEnumeratePhysicalDevices(inst, &n, nullptr);
     std::vector<VkPhysicalDevice> pds(n); vkEnumeratePhysicalDevices(inst, &n, pds.data());
@@ -328,13 +339,23 @@ static void initVulkan() {
     VkCommandPoolCreateInfo pi{ VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, nullptr, VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, fam };
     VK(f.CreateCommandPool(dev, &pi, nullptr, &cmdPool));
 
-    VkDrmFormatModifierPropertiesListEXT ml{ VK_STRUCTURE_TYPE_DRM_FORMAT_MODIFIER_PROPERTIES_LIST_EXT };
-    VkFormatProperties2 fp{ VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2, &ml, {} };
-    vkGetPhysicalDeviceFormatProperties2(pd, FMT, &fp);
-    std::vector<VkDrmFormatModifierPropertiesEXT> ms(ml.drmFormatModifierCount); ml.pDrmFormatModifierProperties = ms.data();
-    vkGetPhysicalDeviceFormatProperties2(pd, FMT, &fp);
-    for (auto& m : ms) if (m.drmFormatModifierPlaneCount == 1 && (m.drmFormatModifierTilingFeatures & VK_FORMAT_FEATURE_TRANSFER_SRC_BIT)) modifiers.push_back(m.drmFormatModifier);
+    auto queryMods = [&](VkFormat fmt) {
+        std::vector<uint64_t> out;
+        VkDrmFormatModifierPropertiesListEXT ml{ VK_STRUCTURE_TYPE_DRM_FORMAT_MODIFIER_PROPERTIES_LIST_EXT };
+        VkFormatProperties2 fp{ VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2, &ml, {} };
+        vkGetPhysicalDeviceFormatProperties2(pd, fmt, &fp);
+        if (!ml.drmFormatModifierCount) return out;
+        std::vector<VkDrmFormatModifierPropertiesEXT> ms(ml.drmFormatModifierCount); ml.pDrmFormatModifierProperties = ms.data();
+        vkGetPhysicalDeviceFormatProperties2(pd, fmt, &fp);
+        for (auto& m : ms) if (m.drmFormatModifierPlaneCount == 1 && (m.drmFormatModifierTilingFeatures & VK_FORMAT_FEATURE_TRANSFER_SRC_BIT)) out.push_back(m.drmFormatModifier);
+        return out;
+    };
+    modifiers = queryMods(FMT);
     if (modifiers.empty()) die("la GPU no puede importar capturas");
+    if (hasColorSpace && colorMgr) {
+        modifiers10 = queryMods(VK_FORMAT_A2B10G10R10_UNORM_PACK32);
+        modifiers16 = queryMods(VK_FORMAT_R16G16B16A16_SFLOAT);
+    }
 }
 
 // ---------------------------------------------------------------- generar y mostrar
@@ -490,12 +511,23 @@ static void resetPortalView(bool dropOverlay) {
 static float flowScale; // con la que se creó ip
 static void build() {
     if (portalMode && !surf) makePortalOverlay();
+    VkWaylandSurfaceCreateInfoKHR wi{ VK_STRUCTURE_TYPE_WAYLAND_SURFACE_CREATE_INFO_KHR, nullptr, 0, dpy, surf };
+    VK(vkCreateWaylandSurfaceKHR(inst, &wi, nullptr, &vkSurf));
+    VkBool32 ok; vkGetPhysicalDeviceSurfaceSupportKHR(pd, fam, vkSurf, &ok);
+    VkSurfaceCapabilitiesKHR caps; VK(vkGetPhysicalDeviceSurfaceCapabilitiesKHR(pd, vkSurf, &caps));
+    if (curHdr) {
+        uint32_t sfN = 0; vkGetPhysicalDeviceSurfaceFormatsKHR(pd, vkSurf, &sfN, nullptr);
+        std::vector<VkSurfaceFormatKHR> sfs(sfN); vkGetPhysicalDeviceSurfaceFormatsKHR(pd, vkSurf, &sfN, sfs.data());
+        bool matched = false;
+        for (auto& sf : sfs) if (sf.format == curFmt && sf.colorSpace == curColorSpace) { matched = true; break; }
+        if (!matched) { curColorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR; curHdr = 0; }
+    }
     ip.reset(new Interpolator);
-    VK(ip->init(f, dev, mp, FMT, W, H, flowScale = settings().flow));
+    VK(ip->init(f, dev, mp, curFmt, W, H, flowScale = settings().flow, {}, curHdr));
     for (auto& s : slot) s = { newCmd(), newFence() };
     for (auto& b : ring) b = { newCmd(), newSem(), newFence() };
     screenW = W; screenH = H;
-    if (scaleUsed && home) {
+    if (scaleUsed && home && !curHdr) {
         // Resolución física real del monitor (rotada si procede); si falta, se estima desde el tamaño lógico de la ventana.
         const int outW = (home->rot & 1) ? home->physH : home->physW, outH = (home->rot & 1) ? home->physW : home->physH;
         const uint32_t tgtW = outW > 0 && home->w > 0 ? std::lround(outW * (layerW / (double)home->w)) : std::lround(layerW * (W / (double)homeW));
@@ -507,21 +539,17 @@ static void build() {
             const bool quality = scaleUsed == 2 && fit > 1.3 && float16; // la red dobla la imagen: para agrandar poco no compensa
             if (scaleUsed == 2 && !quality) LOG("FG_Scale: va con «rapido», %s", float16 ? "agranda menos de 1,3 veces" : "la GPU no puede con «calidad»");
             up.reset(new Escala);
-            VK(up->init(f, dev, mp, FMT, quality, W, H, upW, upH));
+            VK(up->init(f, dev, mp, curFmt, quality, W, H, upW, upH));
             LOG("agranda %ux%u a %ux%u, %s", W, H, upW, upH, quality ? "calidad" : "rápido");
         } else LOG("FG_Scale: el juego ya llena la pantalla, no hay nada que agrandar. Póngalo en una ventana sin bordes y más pequeña");
-    }
+    } else if (scaleUsed && curHdr) LOG("FG_Scale: desactivado en HDR por fuera");
     begin(slot[0].c); ip->prepare(slot[0].c); if (up) up->prepare(slot[0].c); submit(slot[0].c, VK_NULL_HANDLE, VK_NULL_HANDLE, slot[0].done); wait(slot[0].done);
 
-    VkWaylandSurfaceCreateInfoKHR wi{ VK_STRUCTURE_TYPE_WAYLAND_SURFACE_CREATE_INFO_KHR, nullptr, 0, dpy, surf };
-    VK(vkCreateWaylandSurfaceKHR(inst, &wi, nullptr, &vkSurf));
-    VkBool32 ok; vkGetPhysicalDeviceSurfaceSupportKHR(pd, fam, vkSurf, &ok);
-    VkSurfaceCapabilitiesKHR caps; VK(vkGetPhysicalDeviceSurfaceCapabilitiesKHR(pd, vkSurf, &caps));
     uint32_t pmN = 0; vkGetPhysicalDeviceSurfacePresentModesKHR(pd, vkSurf, &pmN, nullptr);
     std::vector<VkPresentModeKHR> pms(pmN); vkGetPhysicalDeviceSurfacePresentModesKHR(pd, vkSurf, &pmN, pms.data());
     const bool hasMailbox = std::find(pms.begin(), pms.end(), VK_PRESENT_MODE_MAILBOX_KHR) != pms.end();
     VkSwapchainCreateInfoKHR ci{ VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR };
-    ci.surface = vkSurf; ci.minImageCount = std::max(caps.minImageCount, 4u); ci.imageFormat = FMT; ci.imageColorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
+    ci.surface = vkSurf; ci.minImageCount = std::max(caps.minImageCount, 4u); ci.imageFormat = curFmt; ci.imageColorSpace = curColorSpace;
     ci.imageExtent = { screenW, screenH }; ci.imageArrayLayers = 1; ci.imageUsage = VK_IMAGE_USAGE_TRANSFER_DST_BIT; ci.preTransform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
     const bool preMul = caps.supportedCompositeAlpha & VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR;
     ci.compositeAlpha = preMul ? VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR : VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR; // no se declara opaca si el compositor admite alfa
@@ -530,7 +558,7 @@ static void build() {
     uint32_t n = 0; vkGetSwapchainImagesKHR(dev, swap, &n, nullptr);
     screen.resize(n); vkGetSwapchainImagesKHR(dev, swap, &n, screen.data());
     for (uint32_t i = 0; i < n; i++) ready.push_back(newSem());
-    LOG("activo en «%s», %ux%u, x%d", target ? target->title.c_str() : "portal", W, H, settings().mult);
+    LOG("activo en «%s», %ux%u, x%d%s", target ? target->title.c_str() : "portal", W, H, settings().mult, curHdr == 1 ? ", HDR10" : curHdr == 2 ? ", scRGB" : "");
 }
 
 // Cambió de tamaño o de pantalla: empezar de cero cuando se quede quieta.
@@ -556,7 +584,7 @@ static VkImage import(pw_buffer* b) { // la primera vez que llega cada búfer
     VkImageDrmFormatModifierExplicitCreateInfoEXT mi{ VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT, nullptr, modifier, 1, &pl };
     VkExternalMemoryImageCreateInfo ei{ VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO, &mi, VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT };
     VkImageCreateInfo ci{ VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, &ei };
-    ci.imageType = VK_IMAGE_TYPE_2D; ci.format = FMT; ci.extent = { W, H, 1 }; ci.mipLevels = ci.arrayLayers = 1; ci.samples = VK_SAMPLE_COUNT_1_BIT;
+    ci.imageType = VK_IMAGE_TYPE_2D; ci.format = curFmt; ci.extent = { W, H, 1 }; ci.mipLevels = ci.arrayLayers = 1; ci.samples = VK_SAMPLE_COUNT_1_BIT;
     ci.tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT; ci.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
     VK(f.CreateImage(dev, &ci, nullptr, &im->img));
     int fd = fcntl(d.fd, F_DUPFD_CLOEXEC, 0); // Vulkan se queda con esta copia
@@ -658,15 +686,19 @@ static void onFrame(pw_buffer* b) {
     tick();
 }
 
-static const spa_pod* enumFormat(spa_pod_builder& b) {
-    spa_pod_frame fo, ch;
+static const spa_pod* enumFormat(spa_pod_builder& b, const std::vector<uint32_t>& fmts, const std::vector<uint64_t>& mods) {
+    spa_pod_frame fo, cf, ch;
     spa_pod_builder_push_object(&b, &fo, SPA_TYPE_OBJECT_Format, SPA_PARAM_EnumFormat);
-    spa_pod_builder_add(&b, SPA_FORMAT_mediaType, SPA_POD_Id(SPA_MEDIA_TYPE_video), SPA_FORMAT_mediaSubtype, SPA_POD_Id(SPA_MEDIA_SUBTYPE_raw),
-                        SPA_FORMAT_VIDEO_format, SPA_POD_CHOICE_ENUM_Id(3, SPA_VIDEO_FORMAT_BGRA, SPA_VIDEO_FORMAT_BGRA, SPA_VIDEO_FORMAT_BGRx), 0);
+    spa_pod_builder_add(&b, SPA_FORMAT_mediaType, SPA_POD_Id(SPA_MEDIA_TYPE_video), SPA_FORMAT_mediaSubtype, SPA_POD_Id(SPA_MEDIA_SUBTYPE_raw), 0);
+    spa_pod_builder_prop(&b, SPA_FORMAT_VIDEO_format, 0);
+    spa_pod_builder_push_choice(&b, &cf, SPA_CHOICE_Enum, 0);
+    spa_pod_builder_id(&b, fmts[0]);
+    for (auto fm : fmts) spa_pod_builder_id(&b, fm);
+    spa_pod_builder_pop(&b, &cf);
     spa_pod_builder_prop(&b, SPA_FORMAT_VIDEO_modifier, SPA_POD_PROP_FLAG_MANDATORY | SPA_POD_PROP_FLAG_DONT_FIXATE);
     spa_pod_builder_push_choice(&b, &ch, SPA_CHOICE_Enum, 0);
-    spa_pod_builder_long(&b, modifiers[0]);
-    for (auto m : modifiers) spa_pod_builder_long(&b, m);
+    spa_pod_builder_long(&b, mods[0]);
+    for (auto m : mods) spa_pod_builder_long(&b, m);
     spa_pod_builder_pop(&b, &ch);
     spa_rectangle s0{ 1920, 1080 }, s1{ 1, 1 }, s2{ 16384, 16384 };
     spa_fraction any{ 0, 1 }, top{ 1000, 1 };
@@ -692,11 +724,18 @@ static const pw_stream_events streamL = [] {
         spa_video_info_raw i{}; if (spa_format_video_raw_parse(p, &i) < 0) die("formato de captura desconocido");
         if (settings().log) LOG("captura %ux%u %s, modificador %llx, tope %u/%u fps%s", i.size.width, i.size.height, spa_debug_type_find_name(spa_type_video_format, i.format),
                        (unsigned long long)i.modifier, i.max_framerate.num, i.max_framerate.denom, i.flags & SPA_VIDEO_FLAG_MODIFIER_FIXATION_REQUIRED ? ", por fijar" : "");
-        if (W && (i.size.width != W || i.size.height != H)) {
-            if (portalMode) { pendingW = i.size.width; pendingH = i.size.height; modifier = i.modifier; restarting = true; }
+        VkFormat nf = FMT; VkColorSpaceKHR ncs = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR; uint32_t nh = 0;
+        if (i.format == SPA_VIDEO_FORMAT_RGBA_F16) {
+            nf = VK_FORMAT_R16G16B16A16_SFLOAT; ncs = VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT; nh = 2;
+        } else if (i.format == SPA_VIDEO_FORMAT_ABGR_210LE || i.format == SPA_VIDEO_FORMAT_xBGR_210LE) {
+            nf = VK_FORMAT_A2B10G10R10_UNORM_PACK32;
+            if (i.transfer_function == SPA_VIDEO_TRANSFER_SMPTE2084) { ncs = VK_COLOR_SPACE_HDR10_ST2084_EXT; nh = 1; }
+        }
+        if (W && (i.size.width != W || i.size.height != H || nf != curFmt || nh != curHdr)) {
+            if (portalMode) { pendingW = i.size.width; pendingH = i.size.height; modifier = i.modifier; curFmt = nf; curColorSpace = ncs; curHdr = nh; restarting = true; }
             restart(); return;
         }
-        modifier = i.modifier;
+        modifier = i.modifier; curFmt = nf; curColorSpace = ncs; curHdr = nh;
         if (!W) {
             W = i.size.width; H = i.size.height;
             if (W < 64 || H < 64) die("ventana demasiado pequeña");
@@ -735,6 +774,20 @@ static const pw_stream_events streamL = [] {
     return e;
 }();
 
+static bool wantHdrCapture() {
+    if (const char* e = getenv("FG_HDR")) return !strcmp(e, "1") || !strcasecmp(e, "true");
+    if (!home || home->name.empty()) return false;
+    std::string j; char b[4096]; size_t n;
+    FILE* p = popen("kscreen-doctor -j 2>/dev/null", "r"); if (!p) return false;
+    while ((n = fread(b, 1, sizeof b, p))) j.append(b, n);
+    pclose(p);
+    size_t i = j.find("\"name\": \"" + home->name + "\"");
+    if (i == j.npos) return false;
+    size_t next = j.find("\"name\": \"", i + 10);
+    size_t h = j.find("\"hdr\": true", i);
+    return h != j.npos && (next == j.npos || h < next);
+}
+
 static void capture(uint32_t node, int pwFd = -1) {
     auto ctx = pw_context_new(pw_main_loop_get_loop(mainLoop), nullptr, 0);
     if (!ctx) die("PipeWire no responde");
@@ -742,9 +795,16 @@ static void capture(uint32_t node, int pwFd = -1) {
     if (!core) die("PipeWire no responde");
     stream = pw_stream_new(core, "freegeneration", pw_properties_new(PW_KEY_MEDIA_TYPE, "Video", PW_KEY_MEDIA_CATEGORY, "Capture", PW_KEY_MEDIA_ROLE, "Screen", nullptr));
     static spa_hook hook; pw_stream_add_listener(stream, &hook, &streamL, nullptr);
-    uint8_t buf[4096]; spa_pod_builder b = SPA_POD_BUILDER_INIT(buf, sizeof buf);
-    const spa_pod* p = enumFormat(b);
-    if (pw_stream_connect(stream, PW_DIRECTION_INPUT, node, pw_stream_flags(PW_STREAM_FLAG_AUTOCONNECT | PW_STREAM_FLAG_DONT_RECONNECT), &p, 1) < 0) die("no se pudo abrir la captura");
+    uint8_t buf[12288]; spa_pod_builder b = SPA_POD_BUILDER_INIT(buf, sizeof buf);
+    const spa_pod* ps[3]; uint32_t np = 0;
+    const bool hdrFirst = hasColorSpace && colorMgr && wantHdrCapture();
+    if (!hdrFirst) ps[np++] = enumFormat(b, { SPA_VIDEO_FORMAT_BGRA, SPA_VIDEO_FORMAT_BGRx }, modifiers);
+    if (hasColorSpace && colorMgr && !modifiers16.empty())
+        ps[np++] = enumFormat(b, { SPA_VIDEO_FORMAT_RGBA_F16 }, modifiers16);
+    if (hasColorSpace && colorMgr && !modifiers10.empty())
+        ps[np++] = enumFormat(b, { SPA_VIDEO_FORMAT_ABGR_210LE, SPA_VIDEO_FORMAT_xBGR_210LE }, modifiers10);
+    if (hdrFirst) ps[np++] = enumFormat(b, { SPA_VIDEO_FORMAT_BGRA, SPA_VIDEO_FORMAT_BGRx }, modifiers);
+    if (pw_stream_connect(stream, PW_DIRECTION_INPUT, node, pw_stream_flags(PW_STREAM_FLAG_AUTOCONNECT | PW_STREAM_FLAG_DONT_RECONNECT), ps, np) < 0) die("no se pudo abrir la captura");
 }
 
 // ---------------------------------------------------------------- XDG Desktop Portal (GNOME, Hyprland, Sway, Cosmic)

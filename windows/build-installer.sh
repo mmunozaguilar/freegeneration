@@ -41,6 +41,8 @@ cat > "$BUILD/setup.rc" <<EOF
 102 RCDATA "$BUILD/host.exe"
 103 RCDATA "$ROOT/README.md"
 104 RCDATA "$BUILD/freegeneration-gui.exe"
+105 RCDATA "$ROOT/linux/escala/LICENCIA-CuNNy.txt"
+106 RCDATA "$ROOT/linux/escala/LICENCIA-GPL3.txt"
 EOF
 "$RC" "$BUILD/setup.rc" -O coff -o "$BUILD/setup.res"
 
@@ -58,6 +60,8 @@ with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as z:
     z.write(f"{b}/host.exe", "freegeneration/host.exe")
     z.write(f"{b}/freegeneration-gui.exe", "freegeneration/freegeneration-gui.exe")
     z.write(readme, "freegeneration/README.md")
+    z.write(f"{readme[:-9]}linux/escala/LICENCIA-CuNNy.txt", "freegeneration/LICENCIA-CuNNy.txt")
+    z.write(f"{readme[:-9]}linux/escala/LICENCIA-GPL3.txt", "freegeneration/LICENCIA-GPL3.txt")
 PY
 
 rm -rf "$BUILD"

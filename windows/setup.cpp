@@ -23,6 +23,8 @@ static constexpr int RES_DLL = 101;
 static constexpr int RES_HOST = 102;
 static constexpr int RES_README = 103;
 static constexpr int RES_GUI = 104;
+static constexpr int RES_LIC_CUNNY = 105;
+static constexpr int RES_LIC_GPL3 = 106;
 static constexpr wchar_t UNINST_KEY[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\freegeneration";
 
 static bool extractResource(int id, const std::wstring& path) {
@@ -93,9 +95,12 @@ static int doInstall(const std::wstring& dir, const std::wstring& menuDir, bool 
     const std::wstring host = dir + L"\\host.exe";
     const std::wstring gui = dir + L"\\freegeneration-gui.exe";
     const std::wstring readme = dir + L"\\README.md";
+    const std::wstring licCunny = dir + L"\\LICENCIA-CuNNy.txt";
+    const std::wstring licGpl3 = dir + L"\\LICENCIA-GPL3.txt";
     const std::wstring uninst = dir + L"\\desinstalar.exe";
 
-    if (!extractResource(RES_DLL, dll) || !extractResource(RES_HOST, host) || !extractResource(RES_GUI, gui) || !extractResource(RES_README, readme)) {
+    if (!extractResource(RES_DLL, dll) || !extractResource(RES_HOST, host) || !extractResource(RES_GUI, gui) ||
+        !extractResource(RES_README, readme) || !extractResource(RES_LIC_CUNNY, licCunny) || !extractResource(RES_LIC_GPL3, licGpl3)) {
         if (!silent) MessageBoxW(nullptr, L"No se pudieron escribir los archivos.\nCierre freegeneration si está en marcha y vuelva a intentarlo.", L"Error de instalación", MB_ICONERROR);
         return 1;
     }
@@ -150,6 +155,8 @@ static int doUninstall(const std::wstring& dir, const std::wstring& menuDir, boo
     DeleteFileW((dir + L"\\host.exe").c_str());
     DeleteFileW((dir + L"\\freegeneration-gui.exe").c_str());
     DeleteFileW((dir + L"\\README.md").c_str());
+    DeleteFileW((dir + L"\\LICENCIA-CuNNy.txt").c_str());
+    DeleteFileW((dir + L"\\LICENCIA-GPL3.txt").c_str());
 
     const std::wstring uninst = dir + L"\\desinstalar.exe";
     const std::wstring me = selfPath();
