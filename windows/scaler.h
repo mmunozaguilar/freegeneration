@@ -144,7 +144,24 @@ class FastScaler {
     Com<ID3D11UnorderedAccessView> interUav, midUav;
     Consts c{};
     bool ready = false;
+    bool rcasOnly = false;
     bool compiledHdr = false;
+
+    HRESULT compileRcas(bool hdr) {
+        if (csRcas && compiledHdr == hdr) return S_OK;
+        csRcas.Reset();
+        if (compiledHdr != hdr) csScale.Reset();
+        const D3D_SHADER_MACRO macros[] = {
+            { hdr ? "FG_SCALE_HDR" : "FG_SCALE_SDR", "1" },
+            { nullptr, nullptr }
+        };
+        Com<ID3DBlob> code, err;
+        HRESULT hr = D3DCompile(FG_SCALE_HLSL, sizeof(FG_SCALE_HLSL) - 1, "scaler.hlsl", macros, nullptr, "ScaleRcas", "cs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &code, &err);
+        if (FAILED(hr)) { if (err) OutputDebugStringA((const char*)err->GetBufferPointer()); return hr; }
+        FG_TRY(dev->CreateComputeShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr, &csRcas));
+        compiledHdr = hdr;
+        return S_OK;
+    }
 
     HRESULT makeTex(UINT w, UINT h, DXGI_FORMAT fmt, Com<ID3D11Texture2D>& t, Com<ID3D11ShaderResourceView>& s, Com<ID3D11UnorderedAccessView>& u) {
         CD3D11_TEXTURE2D_DESC d(fmt, w, h, 1, 1, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS);
@@ -170,19 +187,55 @@ class FastScaler {
 public:
     void reset() {
         ready = false;
+        rcasOnly = false;
         interUav.Reset(); interSrv.Reset(); interTex.Reset();
         midUav.Reset(); midSrv.Reset(); midTex.Reset();
     }
 
     bool isReady() const { return ready; }
+    bool isRcasOnly() const { return ready && rcasOnly; }
+    UINT outW() const { return c.dstW; }
+    UINT outH() const { return c.dstH; }
     ID3D11UnorderedAccessView* inputUav() const { return interUav.Get(); }
 
-    HRESULT init(ID3D11Device* device, UINT srcW, UINT srcH, UINT dstW, UINT dstH, DXGI_FORMAT fmt, bool hdr, float sharpness = 0.85f) {
+    void setSharpness(float sharpness) {
+        c.sharp = std::clamp(sharpness, 0.0f, 1.0f);
+    }
+
+    HRESULT initRcas(ID3D11Device* device, UINT w, UINT h, DXGI_FORMAT fmt, bool hdr, float sharpness) {
         reset();
         dev = device;
         dev->GetImmediateContext(&ctx);
-        if (!csScale || !csRcas || compiledHdr != hdr) {
-            csScale.Reset(); csRcas.Reset();
+        FG_TRY(compileRcas(hdr));
+        if (!cb) {
+            CD3D11_BUFFER_DESC bd(sizeof(Consts), D3D11_BIND_CONSTANT_BUFFER);
+            FG_TRY(dev->CreateBuffer(&bd, nullptr, &cb));
+        }
+
+        c.srcW = w; c.srcH = h;
+        c.dstW = w; c.dstH = h;
+        c.viewX = 0; c.viewY = 0;
+        c.viewW = w; c.viewH = h;
+        c.sharp = std::clamp(sharpness, 0.0f, 1.0f);
+        c.isHdr = hdr ? 1u : 0u;
+        c.pad[0] = c.pad[1] = 0;
+
+        FG_TRY(makeTex(w, h, fmt, interTex, interSrv, interUav));
+        rcasOnly = true;
+        ready = true;
+        return S_OK;
+    }
+
+    HRESULT init(ID3D11Device* device, UINT srcW, UINT srcH, UINT dstW, UINT dstH, DXGI_FORMAT fmt, bool hdr, float sharpness = 0.85f) {
+        if (srcW == dstW && srcH == dstH) {
+            return initRcas(device, srcW, srcH, fmt, hdr, sharpness);
+        }
+        reset();
+        dev = device;
+        dev->GetImmediateContext(&ctx);
+        if (!csScale || compiledHdr != hdr) {
+            csScale.Reset();
+            FG_TRY(compileRcas(hdr));
             const D3D_SHADER_MACRO macros[] = {
                 { hdr ? "FG_SCALE_HDR" : "FG_SCALE_SDR", "1" },
                 { nullptr, nullptr }
@@ -191,11 +244,8 @@ public:
             HRESULT hr = D3DCompile(FG_SCALE_HLSL, sizeof(FG_SCALE_HLSL) - 1, "scaler.hlsl", macros, nullptr, "ScaleLanczos", "cs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &code, &err);
             if (FAILED(hr)) { if (err) OutputDebugStringA((const char*)err->GetBufferPointer()); return hr; }
             FG_TRY(dev->CreateComputeShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr, &csScale));
-            code.Reset(); err.Reset();
-            hr = D3DCompile(FG_SCALE_HLSL, sizeof(FG_SCALE_HLSL) - 1, "scaler.hlsl", macros, nullptr, "ScaleRcas", "cs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &code, &err);
-            if (FAILED(hr)) { if (err) OutputDebugStringA((const char*)err->GetBufferPointer()); return hr; }
-            FG_TRY(dev->CreateComputeShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr, &csRcas));
-            compiledHdr = hdr;
+        } else {
+            FG_TRY(compileRcas(hdr));
         }
         if (!cb) {
             CD3D11_BUFFER_DESC bd(sizeof(Consts), D3D11_BIND_CONSTANT_BUFFER);
@@ -210,20 +260,25 @@ public:
         c.viewW = vw; c.viewH = vh;
         c.viewX = (dstW - vw) / 2;
         c.viewY = (dstH - vh) / 2;
-        c.sharp = sharpness;
+        c.sharp = std::clamp(sharpness, 0.0f, 1.0f);
         c.isHdr = hdr ? 1u : 0u;
         c.pad[0] = c.pad[1] = 0;
 
         FG_TRY(makeTex(srcW, srcH, fmt, interTex, interSrv, interUav));
         FG_TRY(makeTex(dstW, dstH, fmt, midTex, midSrv, midUav));
+        rcasOnly = false;
         ready = true;
         return S_OK;
     }
 
-    // Reutiliza interTex (donde Interpolator::render escribió) y escribe el resultado escalado en backbufferUav.
+    // Reutiliza interTex (donde Interpolator::render o CunnyScaler escribió) y escribe el resultado en backbufferUav.
     void apply(ID3D11UnorderedAccessView* backbufferUav) {
         if (!ready) return;
-        dispatch(csScale.Get(), interSrv.Get(), midUav.Get());
-        dispatch(csRcas.Get(), midSrv.Get(), backbufferUav);
+        if (rcasOnly) {
+            dispatch(csRcas.Get(), interSrv.Get(), backbufferUav);
+        } else {
+            dispatch(csScale.Get(), interSrv.Get(), midUav.Get());
+            dispatch(csRcas.Get(), midSrv.Get(), backbufferUav);
+        }
     }
 };

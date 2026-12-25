@@ -139,6 +139,8 @@ enum CtrlId : int {
     ID_LBL_FLOW   = 3041,
     ID_SL_UI      = 3042,
     ID_LBL_UI     = 3043,
+    ID_SL_SHARP   = 3044,
+    ID_LBL_SHARP  = 3045,
     ID_SCALE_0    = 3050,
     ID_SCALE_1    = 3051,
     ID_SCALE_2    = 3052,
@@ -364,7 +366,8 @@ inline LRESULT CALLBACK sliderWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     case WM_MOUSEWHEEL:
         if (st) {
             const int delta = GET_WHEEL_DELTA_WPARAM(wp);
-            const int step = (delta > 0) ? 5 : -5;
+            const int unit = (st->maxVal - st->minVal <= 20) ? 1 : 5;
+            const int step = (delta > 0) ? unit : -unit;
             const int np = std::clamp(st->pos + step, st->minVal, st->maxVal);
             if (np != st->pos) {
                 st->pos = np;
@@ -376,7 +379,7 @@ inline LRESULT CALLBACK sliderWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     case WM_KEYDOWN:
         if (st) {
             const bool fine = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
-            const int step = fine ? 1 : 5;
+            const int step = (fine || (st->maxVal - st->minVal <= 20)) ? 1 : 5;
             int np = st->pos;
             switch (wp) {
             case VK_LEFT:
@@ -415,6 +418,7 @@ struct HudCallbacks {
     std::atomic<int>*   scaleMode   = nullptr; // 0=No, 1=Rápido (Lanczos3), 2=Calidad (CuNNy)
     std::atomic<int>*   lowLatency  = nullptr; // 0/1 (FG_LOW_LATENCY)
     std::atomic<int>*   extrapolate = nullptr; // 0/1 (FG_EXTRAPOLATE)
+    std::atomic<float>* sharpen     = nullptr; // 0.00..1.00 (FG_SHARPEN)
     std::atomic<int>*   paused      = nullptr; // 0/1
 
     // Telemetría de solo lectura para la cabecera en vivo.
@@ -422,6 +426,8 @@ struct HudCallbacks {
     std::atomic<float>* statRealFps = nullptr;
     std::atomic<float>* statOutFps  = nullptr;
     std::atomic<int>*   statMult    = nullptr;
+    std::atomic<float>* statGpuMs   = nullptr;
+    std::atomic<int>*   statTearing = nullptr;
     std::atomic<int>*   hdrActive   = nullptr; // 0=SDR, 1=HDR
 };
 
@@ -465,7 +471,7 @@ public:
         if (!dpi_) dpi_ = 96;
 
         width_ = S(340);
-        height_ = S(450);
+        height_ = S(498);
 
         hwnd_ = CreateWindowExW(
             WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_TOOLWINDOW,
@@ -574,7 +580,7 @@ private:
     fg_hud::GdiApi gdi_{};
     UINT dpi_ = 96;
     int width_ = 340;
-    int height_ = 450;
+    int height_ = 498;
     int posX_ = 24;
     int posY_ = 24;
     bool visible_ = false;
@@ -602,6 +608,8 @@ private:
     HWND lblFlow_ = nullptr;
     HWND slUi_ = nullptr;
     HWND lblUi_ = nullptr;
+    HWND slSharp_ = nullptr;
+    HWND lblSharp_ = nullptr;
     HWND btnScale_[3]{};
     HWND chkPerf_ = nullptr;
     HWND chkSmooth_ = nullptr;
@@ -625,7 +633,7 @@ private:
     }
 
     RECT headerRect() const {
-        return RECT{ S(14), S(10), width_ - S(14), S(58) };
+        return RECT{ S(14), S(10), width_ - S(14), S(72) };
     }
 
     void positionForTarget(HWND target) {
@@ -686,10 +694,10 @@ private:
     void buildControls() {
         // Botón principal Pausar / Reanudar
         btnPause_ = addCtrl(L"BUTTON", L"Pausar interpolación", BS_OWNERDRAW | WS_TABSTOP, 0,
-                            14, 68, 312, 28, fg_hud::ID_BTN_PAUSE, fontBold_);
+                            14, 82, 312, 28, fg_hud::ID_BTN_PAUSE, fontBold_);
 
         // Modo: Fijo | Adaptativo | Rellenar
-        int y = 114;
+        int y = 128;
         addCtrl(L"STATIC", L"Modo", SS_LEFT, 0, 14, y + 4, 96, 18, 0);
         btnMode_[0] = addCtrl(L"BUTTON", L"Fijo",       BS_OWNERDRAW | WS_TABSTOP, 0, 114, y, 68, 24, fg_hud::ID_MODE_0);
         btnMode_[1] = addCtrl(L"BUTTON", L"Adaptativo", BS_OWNERDRAW | WS_TABSTOP, 0, 186, y, 70, 24, fg_hud::ID_MODE_1);
@@ -726,6 +734,13 @@ private:
         slUi_ = addCtrl(fg_hud::kSliderClass, L"", WS_TABSTOP, 0, 114, y, 166, 22, fg_hud::ID_SL_UI, nullptr, &gdi_);
         SendMessageW(slUi_, fg_hud::WM_HUD_SLIDER_SET_RANGE, 0, 100);
         lblUi_ = addCtrl(L"STATIC", L"0.50", SS_RIGHT, 0, 286, y + 2, 40, 18, fg_hud::ID_LBL_UI);
+
+        // Nitidez RCAS slider (0%..100% en pasos de 10%)
+        y += 30;
+        addCtrl(L"STATIC", L"Nitidez RCAS", SS_LEFT, 0, 14, y + 2, 96, 18, 0);
+        slSharp_ = addCtrl(fg_hud::kSliderClass, L"", WS_TABSTOP, 0, 114, y, 166, 22, fg_hud::ID_SL_SHARP, nullptr, &gdi_);
+        SendMessageW(slSharp_, fg_hud::WM_HUD_SLIDER_SET_RANGE, 0, 10);
+        lblSharp_ = addCtrl(L"STATIC", L"0%", SS_RIGHT, 0, 286, y + 2, 40, 18, fg_hud::ID_LBL_SHARP);
 
         // Escalado: No | Lanczos3 | CuNNy
         y += 32;
@@ -783,16 +798,22 @@ private:
         const int adapt = std::clamp(loadInt(cb_.adaptive, 0), 0, 2);
         const int flowPos = std::clamp(static_cast<int>(std::lround(loadFloat(cb_.flowScale, 0.50f) * 100.0f)), 25, 100);
         const int uiPos = std::clamp(static_cast<int>(std::lround(loadFloat(cb_.ui, 0.50f) * 100.0f)), 0, 100);
+        const int sharpStep = std::clamp(static_cast<int>(std::lround(loadFloat(cb_.sharpen, 0.0f) * 10.0f)), 0, 10);
         const int tgt = std::clamp(loadInt(cb_.targetFps, 0), 0, 1000);
+        const bool extrapOn = loadInt(cb_.extrapolate, 0) != 0;
+        if (extrapOn && loadInt(cb_.smooth, 0) != 0) storeInt(cb_.smooth, 0);
 
         SendMessageW(slFlow_, fg_hud::WM_HUD_SLIDER_SET_POS, static_cast<WPARAM>(flowPos), 0);
         SendMessageW(slUi_, fg_hud::WM_HUD_SLIDER_SET_POS, static_cast<WPARAM>(uiPos), 0);
+        SendMessageW(slSharp_, fg_hud::WM_HUD_SLIDER_SET_POS, static_cast<WPARAM>(sharpStep), 0);
 
         wchar_t vb[16]{};
         swprintf_s(vb, L"%.2f", flowPos / 100.0f);
         SetWindowTextW(lblFlow_, vb);
         swprintf_s(vb, L"%.2f", uiPos / 100.0f);
         SetWindowTextW(lblUi_, vb);
+        swprintf_s(vb, L"%d%%", sharpStep * 10);
+        SetWindowTextW(lblSharp_, vb);
 
         if (GetFocus() != edTarget_) {
             updateTargetEditText(tgt);
@@ -805,6 +826,12 @@ private:
         EnableWindow(edTarget_, tgtEn);
         EnableWindow(btnTgtPlus_, tgtEn);
         EnableWindow(btnTgtAuto_, tgtEn);
+        if (chkSmooth_) {
+            EnableWindow(chkSmooth_, extrapOn ? FALSE : TRUE);
+            SetWindowTextW(chkSmooth_, extrapOn
+                ? L"Suavizar ritmo (anulado por Extrapolar)"
+                : L"Suavizar ritmo de salida (FG_SMOOTH)");
+        }
 
         InvalidateRect(hwnd_, nullptr, FALSE);
         if (btnPause_) InvalidateRect(btnPause_, nullptr, FALSE);
@@ -830,8 +857,8 @@ private:
 
         // Separadores sutiles
         HBRUSH brSep = gdi_.CreateSolidBrush(fg_hud::kColSep);
-        RECT sep1{ S(14), S(105), width_ - S(14), S(106) };
-        RECT sep2{ S(14), S(406), width_ - S(14), S(407) };
+        RECT sep1{ S(14), S(119), width_ - S(14), S(120) };
+        RECT sep2{ S(14), S(450), width_ - S(14), S(451) };
         FillRect(hdc, &sep1, brSep);
         FillRect(hdc, &sep2, brSep);
         gdi_.DeleteObject(brSep);
@@ -888,26 +915,40 @@ private:
             RECT rSt{ dotX + dotSz + S(5), S(7), hw - S(8), S(25) };
             DrawTextW(mem, stTxt, -1, &rSt, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
-            // Fila 2: Telemetría FPS + multiplicador + SDR/HDR
+            // Fila 2: FPS y multiplicador
             const float realFps = loadFloat(cb_.statRealFps, 0.0f);
             const float outFps = loadFloat(cb_.statOutFps, 0.0f);
             const int statMult = std::max(1, loadInt(cb_.statMult, loadInt(cb_.mult, 2)));
+            const float gpuMs = loadFloat(cb_.statGpuMs, 0.0f);
+            const bool tearing = loadInt(cb_.statTearing, 0) != 0;
             const bool isHdr = loadInt(cb_.hdrActive, 0) != 0;
             wchar_t line2[128]{};
             if (paused) {
                 if (realFps > 0.5f) {
-                    swprintf_s(line2, L"%.0f FPS reales · interpolación en pausa · %s", realFps, isHdr ? L"HDR" : L"SDR");
+                    swprintf_s(line2, L"%.0f FPS reales · interpolación en pausa", realFps);
                 } else {
-                    swprintf_s(line2, L"Interpolación en pausa · %s", isHdr ? L"HDR" : L"SDR");
+                    swprintf_s(line2, L"Interpolación en pausa");
                 }
             } else if (realFps > 0.5f) {
-                swprintf_s(line2, L"%.0f → %.0f FPS (%dx) · %s", realFps, outFps, statMult, isHdr ? L"HDR" : L"SDR");
+                swprintf_s(line2, L"%.0f → %.0f FPS (%dx)", realFps, outFps, statMult);
             } else {
-                swprintf_s(line2, L"Esperando cuadros del juego · %s", isHdr ? L"HDR" : L"SDR");
+                swprintf_s(line2, L"Esperando cuadros del juego");
             }
             gdi_.SetTextColor(mem, fg_hud::kColMuted);
-            RECT rSub{ S(10), S(26), hw - S(10), S(43) };
+            RECT rSub{ S(10), S(24), hw - S(10), S(40) };
             DrawTextW(mem, line2, -1, &rSub, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+
+            // Fila 3: Latencia captura+GPU · Tearing/Cola · HDR/SDR
+            wchar_t line3[128]{};
+            const wchar_t* tearTxt = tearing ? L"Tearing" : L"Cola";
+            const wchar_t* hdrTxt = isHdr ? L"HDR" : L"SDR";
+            if (gpuMs > 0.005f) {
+                swprintf_s(line3, L"GPU %.1fms · %s · %s", gpuMs, tearTxt, hdrTxt);
+            } else {
+                swprintf_s(line3, L"GPU — ms · %s · %s", tearTxt, hdrTxt);
+            }
+            RECT rSub2{ S(10), S(40), hw - S(10), S(56) };
+            DrawTextW(mem, line3, -1, &rSub2, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
             gdi_.SelectObject(mem, oldFont);
             gdi_.SelectObject(mem, oldBr);
@@ -940,7 +981,7 @@ private:
             bool checked = false;
             const bool showStateBadge = (id == fg_hud::ID_CHK_LOWLAT || id == fg_hud::ID_CHK_EXTRAP);
             if (id == fg_hud::ID_CHK_PERF)        checked = (loadInt(cb_.perf, 0) != 0);
-            else if (id == fg_hud::ID_CHK_SMOOTH) checked = (loadInt(cb_.smooth, 0) != 0);
+            else if (id == fg_hud::ID_CHK_SMOOTH) checked = !disabled && (loadInt(cb_.smooth, 0) != 0);
             else if (id == fg_hud::ID_CHK_LOWLAT) checked = (loadInt(cb_.lowLatency, 0) != 0);
             else if (id == fg_hud::ID_CHK_EXTRAP) checked = (loadInt(cb_.extrapolate, 0) != 0);
 
@@ -950,9 +991,11 @@ private:
             const int by = rc.top + ((rc.bottom - rc.top) - boxSz) / 2;
             RECT rBox{ bx, by, bx + boxSz, by + boxSz };
 
-            HBRUSH brBox = gdi_.CreateSolidBrush(checked ? fg_hud::kColAccent : fg_hud::kColPanel);
-            HPEN penBox = gdi_.CreatePen(PS_SOLID, 1,
-                focused ? fg_hud::kColAccentHov : (checked ? fg_hud::kColAccent : (hot ? fg_hud::kColAccentHov : fg_hud::kColBorder)));
+            const COLORREF boxFill = disabled ? fg_hud::kColBtnDis : (checked ? fg_hud::kColAccent : fg_hud::kColPanel);
+            const COLORREF boxBd = disabled ? fg_hud::kColSep
+                : (focused ? fg_hud::kColAccentHov : (checked ? fg_hud::kColAccent : (hot ? fg_hud::kColAccentHov : fg_hud::kColBorder)));
+            HBRUSH brBox = gdi_.CreateSolidBrush(boxFill);
+            HPEN penBox = gdi_.CreatePen(PS_SOLID, 1, boxBd);
             HGDIOBJ oldBr = gdi_.SelectObject(hdc, brBox);
             HGDIOBJ oldPen = gdi_.SelectObject(hdc, penBox);
             gdi_.RoundRect(hdc, rBox.left, rBox.top, rBox.right, rBox.bottom, S(3), S(3));
@@ -974,7 +1017,7 @@ private:
             wchar_t txt[128]{};
             GetWindowTextW(dis->hwndItem, txt, 128);
             gdi_.SetBkMode(hdc, TRANSPARENT);
-            gdi_.SetTextColor(hdc, fg_hud::kColText);
+            gdi_.SetTextColor(hdc, disabled ? fg_hud::kColTextDis : fg_hud::kColText);
             HGDIOBJ oldFont = gdi_.SelectObject(hdc, font_);
             const int badgeW = showStateBadge ? S(36) : 0;
             RECT rTxt{ bx + boxSz + S(8), rc.top, rc.right - badgeW, rc.bottom };
@@ -1131,7 +1174,7 @@ private:
             }
             break;
         case fg_hud::ID_CHK_SMOOTH:
-            if (code == BN_CLICKED) {
+            if (code == BN_CLICKED && loadInt(cb_.extrapolate, 0) == 0) {
                 storeInt(cb_.smooth, loadInt(cb_.smooth, 0) ? 0 : 1);
                 InvalidateRect(chkSmooth_, nullptr, FALSE);
             }
@@ -1144,8 +1187,10 @@ private:
             break;
         case fg_hud::ID_CHK_EXTRAP:
             if (code == BN_CLICKED) {
-                storeInt(cb_.extrapolate, loadInt(cb_.extrapolate, 0) ? 0 : 1);
-                InvalidateRect(chkExtrapolate_, nullptr, FALSE);
+                const int next = loadInt(cb_.extrapolate, 0) ? 0 : 1;
+                storeInt(cb_.extrapolate, next);
+                if (next) storeInt(cb_.smooth, 0);
+                syncFromState();
             }
             break;
         case fg_hud::ID_BTN_CLOSE:
@@ -1170,6 +1215,12 @@ private:
             storeFloat(cb_.ui, v);
             swprintf_s(vb, L"%.2f", v);
             SetWindowTextW(lblUi_, vb);
+        } else if (id == fg_hud::ID_SL_SHARP) {
+            const int step = std::clamp(pos, 0, 10);
+            const float v = step / 10.0f;
+            storeFloat(cb_.sharpen, v);
+            swprintf_s(vb, L"%d%%", step * 10);
+            SetWindowTextW(lblSharp_, vb);
         }
     }
 

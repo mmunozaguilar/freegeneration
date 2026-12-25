@@ -1,6 +1,6 @@
 # Maintainer: Mario <https://github.com/mmunozaguilar/freegeneration>
 pkgname=freegeneration-git
-pkgver=0.3.0.r0.g0000000
+pkgver=0.6.0.r0.g0000000
 pkgrel=1
 pkgdesc="Generación de cuadros por flujo óptico en GPU para juegos en Linux (Wayland y capa Vulkan)"
 arch=('x86_64')
@@ -100,6 +100,12 @@ package() {
     "${pkgdir}/usr/share/applications/freegeneration.desktop" \
     "${pkgdir}/usr/share/applications/freegeneration-ajustes.desktop" \
     "${pkgdir}/usr/share/applications/freegeneration-hud.desktop"
+
+  # Atajos globales de KDE Plasma (Ctrl+Alt+S y Ctrl+Alt+O)
+  install -Dm644 "${pkgdir}/usr/share/applications/freegeneration.desktop" \
+    "${pkgdir}/usr/share/kglobalaccel/freegeneration.desktop"
+  install -Dm644 "${pkgdir}/usr/share/applications/freegeneration-hud.desktop" \
+    "${pkgdir}/usr/share/kglobalaccel/freegeneration-hud.desktop"
 
   install -Dm644 "${src}/linux/freegeneration.svg" \
     "${pkgdir}/usr/share/icons/hicolor/scalable/apps/freegeneration.svg"

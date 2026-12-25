@@ -57,7 +57,9 @@ enum CtrlId {
     IDC_AUTO_GLOB_CHK  = 2017,
     IDC_HIDE_CHK       = 2018,
     IDC_LOWLAT_CHK     = 2019,
-    IDC_EXTRAP_CHK     = 2020
+    IDC_EXTRAP_CHK     = 2020,
+    IDC_SHARP_SLIDER   = 2021,
+    IDC_SHARP_VAL      = 2022
 };
 
 // Firmas de freegeneration.dll cargada dinámicamente
@@ -66,6 +68,7 @@ using FnShutdown         = void    (WINAPI*)();
 using FnSetInt           = void    (WINAPI*)(int);
 using FnGetInt           = int     (WINAPI*)();
 using FnSetFloat         = void    (WINAPI*)(float);
+using FnGetFloat         = float   (WINAPI*)();
 using FnGetStats         = void    (WINAPI*)(int*, float*, float*, int*);
 using FnToggleHud        = void    (WINAPI*)();
 using FnGetSettings      = void    (WINAPI*)(int*, float*, int*, float*, int*, int*, int*, int*, int*);
@@ -88,6 +91,8 @@ struct DllApi {
     FnGetInt      fgGetLowLatency = nullptr;
     FnSetInt      fgSetExtrapolate = nullptr;
     FnGetInt      fgGetExtrapolate = nullptr;
+    FnSetFloat    fgSetSharpen = nullptr;
+    FnGetFloat    fgGetSharpen = nullptr;
     FnToggleHud   ToggleHud = nullptr;
     FnGetSettings GetSettings = nullptr;
     FnGetStats    GetStats = nullptr;
@@ -124,6 +129,8 @@ struct DllApi {
         bind("fgGetLowLatency", fgGetLowLatency);
         bind("fgSetExtrapolate", fgSetExtrapolate);
         bind("fgGetExtrapolate", fgGetExtrapolate);
+        bind("fgSetSharpen", fgSetSharpen);
+        bind("fgGetSharpen", fgGetSharpen);
         bind("ToggleHud", ToggleHud);
         bind("GetSettings", GetSettings);
         bind("GetStats", GetStats);
@@ -150,6 +157,7 @@ struct ProfileSettings {
     int scale = 0;      // 0=no, 1=rapido, 2=calidad
     int lowLatency = 0; // 0/1 (FG_LOW_LATENCY)
     int extrapolate = 0;// 0/1 (FG_EXTRAPOLATE)
+    float sharpen = 0.0f;// 0.0..1.0 (FG_SHARPEN)
 };
 
 struct GameProfile {
@@ -205,6 +213,8 @@ static HWND g_slFlow = nullptr;
 static HWND g_lblFlow = nullptr;
 static HWND g_slUi = nullptr;
 static HWND g_lblUi = nullptr;
+static HWND g_slSharp = nullptr;
+static HWND g_lblSharp = nullptr;
 static HWND g_chkPerf = nullptr;
 static HWND g_chkSmooth = nullptr;
 static HWND g_chkLowLat = nullptr;
@@ -269,6 +279,13 @@ static ProfileSettings readProfileSettings(const std::wstring& path, const wchar
     GetPrivateProfileStringW(section, L"FG_UI_THRESHOLD", fdef, buf, 64, path.c_str());
     float u = (float)_wtof(buf);
     if (u >= 0.0f && u <= 1.0f) s.ui = u;
+
+    swprintf_s(fdef, L"%.2f", def.sharpen);
+    GetPrivateProfileStringW(section, L"FG_SHARPEN", fdef, buf, 64, path.c_str());
+    float sh = (float)_wtof(buf);
+    if (sh >= 0.0f && sh <= 1.0f) s.sharpen = sh;
+
+    if (s.extrapolate) s.smooth = 0;
     return s;
 }
 
@@ -288,6 +305,7 @@ static void writeProfileSettings(const std::wstring& path, const wchar_t* sectio
     writeInt(L"FG_TARGET_FPS", s.targetFps);
     writeFloat(L"FG_FLOW_SCALE", s.flow);
     writeFloat(L"FG_UI_THRESHOLD", s.ui);
+    writeFloat(L"FG_SHARPEN", s.sharpen);
     writeInt(L"FG_PERFORMANCE", s.perf);
     writeInt(L"FG_SMOOTH", s.smooth);
     writeInt(L"FG_SCALE", s.scale);
@@ -456,10 +474,11 @@ static void applySettingsToDll(const ProfileSettings& s) {
     if (g_dll.SetFlowScale)   g_dll.SetFlowScale(s.flow);
     if (g_dll.SetUiThreshold) g_dll.SetUiThreshold(s.ui);
     if (g_dll.SetPerformance)   g_dll.SetPerformance(s.perf);
-    if (g_dll.SetSmooth)        g_dll.SetSmooth(s.smooth);
+    if (g_dll.SetSmooth)        g_dll.SetSmooth(s.extrapolate ? 0 : s.smooth);
     if (g_dll.SetScale)         g_dll.SetScale(s.scale);
     if (g_dll.fgSetLowLatency)  g_dll.fgSetLowLatency(s.lowLatency);
     if (g_dll.fgSetExtrapolate) g_dll.fgSetExtrapolate(s.extrapolate);
+    if (g_dll.fgSetSharpen)     g_dll.fgSetSharpen(s.sharpen);
 }
 
 static std::wstring getWindowExeName(HWND hwnd) {
@@ -666,6 +685,8 @@ static void syncConfigFromDll() {
     next.scale = std::clamp(scale, 0, 2);
     next.lowLatency = g_dll.fgGetLowLatency ? (g_dll.fgGetLowLatency() ? 1 : 0) : cur.lowLatency;
     next.extrapolate = g_dll.fgGetExtrapolate ? (g_dll.fgGetExtrapolate() ? 1 : 0) : cur.extrapolate;
+    next.sharpen = g_dll.fgGetSharpen ? std::clamp(g_dll.fgGetSharpen(), 0.0f, 1.0f) : cur.sharpen;
+    if (next.extrapolate) next.smooth = 0;
 
     const bool changed =
         cur.mult != next.mult ||
@@ -673,6 +694,7 @@ static void syncConfigFromDll() {
         cur.targetFps != next.targetFps ||
         std::fabs(cur.flow - next.flow) > 0.005f ||
         std::fabs(cur.ui - next.ui) > 0.005f ||
+        std::fabs(cur.sharpen - next.sharpen) > 0.005f ||
         cur.perf != next.perf ||
         cur.smooth != next.smooth ||
         cur.scale != next.scale ||
@@ -840,15 +862,23 @@ static void syncControlsFromConfig() {
     }
     int fPos = (int)std::lround(s.flow * 100.0f);
     int uPos = (int)std::lround(s.ui * 100.0f);
+    int shStep = std::clamp((int)std::lround(s.sharpen * 10.0f), 0, 10);
     SendMessageW(g_slFlow, TBM_SETPOS, TRUE, std::clamp(fPos, 25, 100));
     SendMessageW(g_slUi, TBM_SETPOS, TRUE, std::clamp(uPos, 0, 100));
+    SendMessageW(g_slSharp, TBM_SETPOS, TRUE, shStep);
     wchar_t vb[16];
     swprintf_s(vb, L"%.2f", s.flow); SetWindowTextW(g_lblFlow, vb);
     swprintf_s(vb, L"%.2f", s.ui);   SetWindowTextW(g_lblUi, vb);
+    swprintf_s(vb, L"%d%%", shStep * 10); SetWindowTextW(g_lblSharp, vb);
+    const bool extrapOn = (s.extrapolate != 0);
     SendMessageW(g_chkPerf, BM_SETCHECK, s.perf ? BST_CHECKED : BST_UNCHECKED, 0);
-    SendMessageW(g_chkSmooth, BM_SETCHECK, s.smooth ? BST_CHECKED : BST_UNCHECKED, 0);
+    SendMessageW(g_chkSmooth, BM_SETCHECK, (!extrapOn && s.smooth) ? BST_CHECKED : BST_UNCHECKED, 0);
+    EnableWindow(g_chkSmooth, extrapOn ? FALSE : TRUE);
+    SetWindowTextW(g_chkSmooth, extrapOn
+        ? L"Suavizar ritmo — anulado por Extrapolar"
+        : L"Suavizar ritmo de salida (FG_Smooth)");
     SendMessageW(g_chkLowLat, BM_SETCHECK, s.lowLatency ? BST_CHECKED : BST_UNCHECKED, 0);
-    SendMessageW(g_chkExtrap, BM_SETCHECK, s.extrapolate ? BST_CHECKED : BST_UNCHECKED, 0);
+    SendMessageW(g_chkExtrap, BM_SETCHECK, extrapOn ? BST_CHECKED : BST_UNCHECKED, 0);
     SendMessageW(g_cbScale, CB_SETCURSEL, std::clamp(s.scale, 0, 2), 0);
 
     if (isProfile) {
@@ -894,10 +924,24 @@ static void readControlsToConfig() {
     int uiPos = (int)SendMessageW(g_slUi, TBM_GETPOS, 0, 0); // 0..100
     s.ui = std::clamp(uiPos / 100.0f, 0.0f, 1.0f);
 
+    int shStep = std::clamp((int)SendMessageW(g_slSharp, TBM_GETPOS, 0, 0), 0, 10); // 0..10 (pasos de 10%)
+    s.sharpen = shStep / 10.0f;
+
     s.perf = (SendMessageW(g_chkPerf, BM_GETCHECK, 0, 0) == BST_CHECKED) ? 1 : 0;
-    s.smooth = (SendMessageW(g_chkSmooth, BM_GETCHECK, 0, 0) == BST_CHECKED) ? 1 : 0;
     s.lowLatency = (SendMessageW(g_chkLowLat, BM_GETCHECK, 0, 0) == BST_CHECKED) ? 1 : 0;
     s.extrapolate = (SendMessageW(g_chkExtrap, BM_GETCHECK, 0, 0) == BST_CHECKED) ? 1 : 0;
+    if (s.extrapolate) {
+        s.smooth = 0;
+        g_updatingUi = true;
+        SendMessageW(g_chkSmooth, BM_SETCHECK, BST_UNCHECKED, 0);
+        EnableWindow(g_chkSmooth, FALSE);
+        SetWindowTextW(g_chkSmooth, L"Suavizar ritmo — anulado por Extrapolar");
+        g_updatingUi = false;
+    } else {
+        s.smooth = (SendMessageW(g_chkSmooth, BM_GETCHECK, 0, 0) == BST_CHECKED) ? 1 : 0;
+        EnableWindow(g_chkSmooth, TRUE);
+        SetWindowTextW(g_chkSmooth, L"Suavizar ritmo de salida (FG_Smooth)");
+    }
     s.scale = std::clamp((int)SendMessageW(g_cbScale, CB_GETCURSEL, 0, 0), 0, 2);
 
     if (isProfile) {
@@ -918,6 +962,8 @@ static void readControlsToConfig() {
     SetWindowTextW(g_lblFlow, vb);
     swprintf_s(vb, L"%.2f", s.ui);
     SetWindowTextW(g_lblUi, vb);
+    swprintf_s(vb, L"%d%%", shStep * 10);
+    SetWindowTextW(g_lblSharp, vb);
 
     EnableWindow(g_cbMult, s.adaptive == 0);
     EnableWindow(g_edTarget, s.adaptive != 0);
@@ -1150,6 +1196,13 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         SendMessageW(g_slUi, TBM_SETRANGE, TRUE, MAKELPARAM(0, 100));
         g_lblUi = addCtrl(L"STATIC", L"0.50", SS_RIGHT, 0, 344, y + 2, 40, 18, IDC_UI_VAL);
 
+        y += 28;
+        addCtrl(L"STATIC", L"Nitidez RCAS:", SS_LEFT, 0, 16, y + 2, 130, 18, 0);
+        g_slSharp = addCtrl(TRACKBAR_CLASSW, L"", TBS_HORZ | TBS_NOTICKS | WS_TABSTOP, 0, 152, y, 188, 22, IDC_SHARP_SLIDER);
+        SendMessageW(g_slSharp, TBM_SETRANGE, TRUE, MAKELPARAM(0, 10));
+        SendMessageW(g_slSharp, TBM_SETPAGESIZE, 0, 1);
+        g_lblSharp = addCtrl(L"STATIC", L"0%", SS_RIGHT, 0, 344, y + 2, 40, 18, IDC_SHARP_VAL);
+
         y += 30;
         addCtrl(L"STATIC", L"Escalado:", SS_LEFT, 0, 16, y + 3, 130, 18, 0);
         g_cbScale = addCtrl(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP, 0, 156, y, 228, 100, IDC_SCALE_COMBO);
@@ -1198,7 +1251,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
 
     case WM_HSCROLL:
-        if ((HWND)lp == g_slFlow || (HWND)lp == g_slUi) readControlsToConfig();
+        if ((HWND)lp == g_slFlow || (HWND)lp == g_slUi || (HWND)lp == g_slSharp) readControlsToConfig();
         return 0;
 
     case WM_COMMAND: {
@@ -1328,7 +1381,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nShow) {
     if (hdc) ReleaseDC(nullptr, hdc);
 
     DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
-    RECT rc{ 0, 0, S(400), S(542) };
+    RECT rc{ 0, 0, S(400), S(570) };
     AdjustWindowRectEx(&rc, style, FALSE, 0);
 
     HWND hwnd = CreateWindowExW(0, wc.lpszClassName, L"freegeneration", style,
