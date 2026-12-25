@@ -18,6 +18,12 @@ foreach(e Luma Down Search Median Cut Hud Layers Render)
     COMMAND ${GLSLANG} --quiet -D -V -S comp -e ${e} --shift-texture-binding 1 --shift-sampler-binding 7 --shift-image-binding 8 --shift-UAV-binding 8 --nsf --vn spv${e} ${hlsl} -o ${o})
   list(APPEND spv ${o})
 endforeach()
+foreach(e Median Layers)
+  set(o ${CMAKE_CURRENT_BINARY_DIR}/${e}16.h)
+  add_custom_command(OUTPUT ${o} DEPENDS ${hlsl} VERBATIM
+    COMMAND ${GLSLANG} --quiet --target-env vulkan1.2 --hlsl-enable-16bit-types -DFG_FP16 -D -V -S comp -e ${e} --shift-texture-binding 1 --shift-sampler-binding 7 --shift-image-binding 8 --shift-UAV-binding 8 --nsf --vn spv${e}16 ${hlsl} -o ${o})
+  list(APPEND spv ${o})
+endforeach()
 include_directories(${CMAKE_CURRENT_BINARY_DIR})
 foreach(e Easu Rcas CunnyLuma Cunny0 Cunny1 Cunny2 Cunny3 Cunny4 CunnyUneH CunnyUneV) # escaladores, solo por fuera
   set(o ${CMAKE_CURRENT_BINARY_DIR}/${e}.h)

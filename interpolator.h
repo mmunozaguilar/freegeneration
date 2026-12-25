@@ -117,7 +117,7 @@ public:
         run(LAYERS, layers.u.Get(), { (float)layers.w, (float)layers.h, (float)lv[0].luma[0].w, (float)lv[0].luma[0].h }, { lv[0].luma[1 - cur].s.Get(), lv[0].luma[cur].s.Get(), lv[0].flow[0].s.Get(), lv[0].flow[1].s.Get() });
     }
 
-    // t en (0,1): cuadro generado; t = 1: el cuadro real más nuevo.
+    // t en (0,1): cuadro interpolado; t = 1: el cuadro real más nuevo; t > 1: cuadro extrapolado hacia adelante.
     void render(float t, ID3D11UnorderedAccessView* out) {
         run(RENDER, out, full(t, (float)perf), { color[1 - cur].s.Get(), color[cur].s.Get(), lv[0].flow[0].s.Get(), lv[0].flow[1].s.Get(), hud.s.Get(), layers.s.Get() });
     }

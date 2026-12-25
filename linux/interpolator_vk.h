@@ -13,6 +13,8 @@
 #include "Hud.h"
 #include "Layers.h"
 #include "Render.h"
+#include "Median16.h"
+#include "Layers16.h"
 
 #define FG_VK(x) do { VkResult r_ = (x); if (r_ != VK_SUCCESS) return r_; } while (0)
 
@@ -136,8 +138,9 @@ public:
     // fmt: formato UNORM o SFLOAT que se pueda muestrear con filtro y escribir como imagen de almacenamiento.
     // writers: familias de colas que copian los cuadros reales, si no es solo la que calcula.
     // hdr: 0 = SDR, 1 = HDR10, 2 = scRGB (HDR en fg.hlsl).
+    // useFp16: usa variantes SPIR-V con OpCapability Float16 en los pases ALU pesados (requiere shaderFloat16).
     VkResult init(const DevFns& fns, VkDevice device, const VkPhysicalDeviceMemoryProperties& mp, VkFormat fmt, uint32_t w, uint32_t h, float flowScale,
-                  const std::vector<uint32_t>& writers = {}, uint32_t hdr = 0) {
+                  const std::vector<uint32_t>& writers = {}, uint32_t hdr = 0, bool useFp16 = false) {
         f = &fns; dev = device;
         VkSamplerCreateInfo si{ VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO };
         si.magFilter = si.minFilter = VK_FILTER_LINEAR;
@@ -153,21 +156,31 @@ public:
         VkPushConstantRange pr{ VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(Consts) };
         VkPipelineLayoutCreateInfo pi{ VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 1, &dsl, 1, &pr };
         FG_VK(f->CreatePipelineLayout(dev, &pi, nullptr, &pl));
-        const struct { const uint32_t* p; size_t n; const char* e; } code[SHADERS] = {
-            { spvLuma, sizeof spvLuma, "Luma" }, { spvDown, sizeof spvDown, "Down" }, { spvSearch, sizeof spvSearch, "Search" },
-            { spvMedian, sizeof spvMedian, "Median" },
-            { spvCut, sizeof spvCut, "Cut" }, { spvHud, sizeof spvHud, "Hud" }, { spvLayers, sizeof spvLayers, "Layers" }, { spvRender, sizeof spvRender, "Render" } };
+        const struct { const uint32_t* p; size_t n; const uint32_t* p16; size_t n16; const char* e; } code[SHADERS] = {
+            { spvLuma, sizeof spvLuma, nullptr, 0, "Luma" },
+            { spvDown, sizeof spvDown, nullptr, 0, "Down" },
+            { spvSearch, sizeof spvSearch, nullptr, 0, "Search" },
+            { spvMedian, sizeof spvMedian, spvMedian16, sizeof spvMedian16, "Median" },
+            { spvCut, sizeof spvCut, nullptr, 0, "Cut" },
+            { spvHud, sizeof spvHud, nullptr, 0, "Hud" },
+            { spvLayers, sizeof spvLayers, spvLayers16, sizeof spvLayers16, "Layers" },
+            { spvRender, sizeof spvRender, nullptr, 0, "Render" } };
         const VkSpecializationMapEntry se{ 0, 0, sizeof hdr }; const VkSpecializationInfo spec{ 1, &se, sizeof hdr, &hdr };
-        for (int i = 0; i < SHADERS; i++) {
-            VkShaderModuleCreateInfo mi{ VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0, code[i].n, code[i].p };
-            VkShaderModule m;
+        auto buildPipe = [&](const uint32_t* words, size_t bytes, const char* entry, VkPipeline& outPipe) -> VkResult {
+            VkShaderModuleCreateInfo mi{ VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0, bytes, words };
+            VkShaderModule m = VK_NULL_HANDLE;
             FG_VK(f->CreateShaderModule(dev, &mi, nullptr, &m));
             VkComputePipelineCreateInfo ci{ VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO };
-            ci.stage = { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT, m, code[i].e, &spec };
+            ci.stage = { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT, m, entry, &spec };
             ci.layout = pl;
-            VkResult r = f->CreateComputePipelines(dev, VK_NULL_HANDLE, 1, &ci, nullptr, &pipe[i]);
+            VkResult r = f->CreateComputePipelines(dev, VK_NULL_HANDLE, 1, &ci, nullptr, &outPipe);
             f->DestroyShaderModule(dev, m, nullptr);
-            FG_VK(r);
+            return r;
+        };
+        for (int i = 0; i < SHADERS; i++) {
+            VkResult r = VK_ERROR_FEATURE_NOT_PRESENT;
+            if (useFp16 && code[i].p16) r = buildPipe(code[i].p16, code[i].n16, code[i].e, pipe[i]);
+            if (r != VK_SUCCESS) FG_VK(buildPipe(code[i].p, code[i].n, code[i].e, pipe[i]));
         }
 
         const VkImageUsageFlags rw = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT;
@@ -226,7 +239,7 @@ public:
             flow[s].emplace_back();
             FG_VK(pass(flow[s].back(), LAYERS, { (float)layers.w, (float)layers.h, full.lw, full.lh }, false, layers, { &lv[0].luma[(s + SLOTS - 1) % SLOTS], &lv[0].luma[s], &lv[0].flow[0], &lv[0].flow[1] }));
             for (int k = 0; k < MAXM - 1; k++)
-                FG_VK(pass(gen[s][k], RENDER, full, !k, out[s][k], { prev, &color[s], &lv[0].flow[0], &lv[0].flow[1], &hud, &layers }));
+                FG_VK(pass(gen[s][k], RENDER, full, false, out[s][k], { prev, &color[s], &lv[0].flow[0], &lv[0].flow[1], &hud, &layers }));
         }
         return VK_SUCCESS;
     }
@@ -238,17 +251,34 @@ public:
         for (auto& l : lv) for (int d = 0; d < 2; d++) f->CmdClearColorImage(c, l.flow[d].i, VK_IMAGE_LAYOUT_GENERAL, &z, 1, &r);
     }
 
-    // El color del hueco s ya está copiado. Calcula el flujo contra el hueco anterior y genera n cuadros, en t[i] (0 = el anterior, 1 = este).
-    // Con n = 0 solo prepara la luminancia que necesitará el cuadro siguiente.
-    // perf: más barato, algo peor. hud: protección del HUD, 1 = normal.
-    void record(VkCommandBuffer c, int s, int n, const float* t, bool perf, float hud) {
+    // Fase 1: prepara luminancia y, si needFlow, calcula flujo óptico, corte, HUD y capas.
+    void recordFlow(VkCommandBuffer c, int s, bool needFlow, bool perf, float hud) {
         const size_t l = lv.size();
-        for (size_t i = 0; i < (n ? flow[s].size() : l); i++) {
+        for (size_t i = 0; i < (needFlow ? flow[s].size() : l); i++) {
             if (perf && i >= 5 * l && i < 5 * l + 4) continue; // sin segunda vuelta
             Pass p = flow[s][i]; p.c.opt = p.shader == HUD ? hud : perf; run(c, p);
         }
-        for (int k = 0; k < n; k++) { Pass p = gen[s][k]; p.c.t = t[k]; p.c.opt = perf; run(c, p); }
         barrier(*f, c);
+    }
+
+    // Fase 2: genera count cuadros a partir del índice first (0..MAXM-2) en los instantes t[0..count-1].
+    // t en (0,1): interpolación; t = 1: cuadro real; t > 1: extrapolación hacia adelante.
+    // Seguro en un command buffer separado para first > 0 (tras semáforo/barrera desde recordFlow).
+    void recordGen(VkCommandBuffer c, int s, int first, int count, const float* t, bool perf) {
+        if (count <= 0 || first < 0 || first >= MAXM - 1) return;
+        const int end = std::min(first + count, MAXM - 1);
+        for (int idx = first; idx < end; idx++) {
+            Pass p = gen[s][idx]; p.c.t = t[idx - first]; p.c.opt = perf; run(c, p);
+        }
+        barrier(*f, c);
+    }
+
+    // El color del hueco s ya está copiado. Calcula el flujo contra el hueco anterior y genera n cuadros, en t[i] (0 = el anterior, 1 = este, >1 = extrapolación).
+    // Con n = 0 solo prepara la luminancia que necesitará el cuadro siguiente.
+    // perf: más barato, algo peor. hud: protección del HUD, 1 = normal.
+    void record(VkCommandBuffer c, int s, int n, const float* t, bool perf, float hud) {
+        recordFlow(c, s, n > 0, perf, hud);
+        if (n > 0) recordGen(c, s, 0, n, t, perf);
     }
     // M-1 cuadros; step: qué parte del cuadro real separa dos imágenes en pantalla.
     void record(VkCommandBuffer c, int s, int M, bool perf, float hud, double step = 0) {
