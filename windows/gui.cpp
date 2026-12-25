@@ -1225,6 +1225,12 @@ static bool httpGet(const std::wstring& url, std::string& out) {
     out.clear();
     bool ok = false;
     HINTERNET net = InternetOpenW(L"freegeneration", INTERNET_OPEN_TYPE_PRECONFIG, nullptr, nullptr, 0);
+    if (net) {
+        DWORD to = 20000;
+        InternetSetOptionW(net, INTERNET_OPTION_CONNECT_TIMEOUT, &to, sizeof(to));
+        InternetSetOptionW(net, INTERNET_OPTION_RECEIVE_TIMEOUT, &to, sizeof(to));
+        InternetSetOptionW(net, INTERNET_OPTION_SEND_TIMEOUT, &to, sizeof(to));
+    }
     HINTERNET h = net ? InternetOpenUrlW(net, url.c_str(), nullptr, 0,
         INTERNET_FLAG_RELOAD | INTERNET_FLAG_NO_CACHE_WRITE | INTERNET_FLAG_NO_COOKIES | INTERNET_FLAG_NO_UI, 0) : nullptr;
     DWORD status = 0, size = sizeof(status);
@@ -1271,9 +1277,11 @@ static DWORD WINAPI checkThread(void*) {
     if (!parseVersion(FG_VERSION, mine) || !httpGet(FG_UPDATE_API, json)) return 0;
     size_t p = json.find("\"tag_name\"");
     if (p == std::string::npos || (p = json.find('"', p + 10)) == std::string::npos) return 0;
-    const std::string tag = json.substr(p + 1, json.find('"', p + 1) - p - 1);
+    const size_t q = json.find('"', p + 1);
+    if (q == std::string::npos || q <= p + 1) return 0;
+    const std::string tag = json.substr(p + 1, q - p - 1);
     // La etiqueta acaba en una dirección: solo se acepta «v» y números con puntos.
-    if (tag.size() > 20 || tag[0] != 'v' || tag.find_first_not_of("0123456789.", 1) != std::string::npos) return 0;
+    if (tag.empty() || tag.size() > 20 || tag[0] != 'v' || tag.find_first_not_of("0123456789.", 1) != std::string::npos) return 0;
     const std::wstring wtag(tag.begin(), tag.end());
     if (parseVersion(wtag.c_str(), theirs) && std::lexicographical_compare(mine, mine + 3, theirs, theirs + 3)) postUpdate(UPD_FOUND, wtag);
     return 0;
