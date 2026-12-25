@@ -61,6 +61,13 @@ examen() {
 }
 
 n=
+# Acepta ajustes como argumentos («freegeneration FG_Log=1»), igual que si se pusieran delante del programa.
+while [ $# -gt 0 ]; do
+  case "$1" in
+    [A-Za-z_]*=*) export "$1"; shift ;;
+    *) break ;;
+  esac
+done
 case "$1" in
   freesync)
     if ! command -v kscreen-doctor >/dev/null 2>&1; then
