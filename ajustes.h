@@ -25,6 +25,8 @@ struct Settings {
     int freesync = -1;      // 0 = apagarlo mientras interpola, 1 = no tocarlo, -1 = lo que diga «freegeneration freesync»
     bool inside = false;    // solo Linux: la capa de Vulkan dentro del juego en vez del programa aparte
     bool smooth = false;    // solo Linux: ritmo de salida constante a cambio de medio cuadro más de retraso
+    bool lowLatency = false;// menor retención / tearing opcional (ideal con VRR)
+    bool extrapolate = false;// extrapolación experimental (t > 1): latencia mínima, más artefactos en bordes
     bool off = false;       // no es una variable: con inside, el atajo la ha apagado
     bool log = false;
 
@@ -43,6 +45,8 @@ struct Settings {
         else if (is("FG_FREESYNC", 0, 1, true)) freesync = (int)v;
         else if (is("FG_INSIDE", 0, 1, true)) inside = v;
         else if (is("FG_SMOOTH", 0, 1, true)) smooth = v;
+        else if (is("FG_LOW_LATENCY", 0, 1, true)) lowLatency = v;
+        else if (is("FG_EXTRAPOLATE", 0, 1, true)) extrapolate = v;
         else if (is("FG_SCALE", 0, 2, true)) scale = (int)v;
         else if (is("FG_LOG", 0, 1, true)) log = v;
         else return false;

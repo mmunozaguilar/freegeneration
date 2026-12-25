@@ -13,6 +13,7 @@
 #include "viewporter.h"
 #include "presentation-time.h"
 #include "color-management.h"
+#include "tearing-control.h"
 #include <vulkan/vulkan_wayland.h>
 #include <pipewire/pipewire.h>
 #include <spa/debug/types.h>
@@ -56,6 +57,7 @@ static zxdg_output_manager_v1* outMgr;
 static wp_viewporter* porter;
 static wp_presentation* presentation;
 static wp_color_manager_v1* colorMgr;
+static wp_tearing_control_manager_v1* tearingMgr;
 static bool portalMode;
 static constexpr int STOPPED = 75; // este proceso solo vino a parar al otro o salió limpio en modo portal
 static volatile sig_atomic_t stopReq;
@@ -136,6 +138,7 @@ static const wl_registry_listener regL = {
         else if (is(wp_viewporter_interface)) bind(porter, wp_viewporter_interface, 1);
         else if (is(wp_presentation_interface)) bind(presentation, wp_presentation_interface, 1);
         else if (is(wp_color_manager_v1_interface)) bind(colorMgr, wp_color_manager_v1_interface, 1);
+        else if (is(wp_tearing_control_manager_v1_interface)) bind(tearingMgr, wp_tearing_control_manager_v1_interface, 1);
         else if (is(wl_output_interface)) { wl_output* o; bind(o, wl_output_interface, 2); outputs.push_back({ o }); wl_output_add_listener(o, &wlOutL, &outputs.back()); }
     },
     [](auto...) {} };
@@ -155,6 +158,7 @@ static zwlr_layer_surface_v1* layer;
 static xdg_surface* xdgSurf;
 static xdg_toplevel* xdgTop;
 static wp_viewport* view;
+static wp_tearing_control_v1* tearingCtrl;
 static Output* home;
 static int homeW, homeH;
 static int layerW, layerH; // la ventana o, si se agranda, toda la pantalla
@@ -178,7 +182,24 @@ static void place() {
     zwlr_layer_surface_v1_set_margin(layer, target->y - home->y, 0, 0, target->x - home->x);
 }
 
+static void applyTearing(bool asyncHint) {
+    if (!surf) return;
+    if (asyncHint) {
+        if (!tearingCtrl && tearingMgr) tearingCtrl = wp_tearing_control_manager_v1_get_tearing_control(tearingMgr, surf);
+        if (tearingCtrl) {
+            wp_tearing_control_v1_set_presentation_hint(tearingCtrl, WP_TEARING_CONTROL_V1_PRESENTATION_HINT_ASYNC);
+            wl_surface_commit(surf);
+        }
+    } else if (tearingCtrl) {
+        wp_tearing_control_v1_set_presentation_hint(tearingCtrl, WP_TEARING_CONTROL_V1_PRESENTATION_HINT_VSYNC);
+        wp_tearing_control_v1_destroy(tearingCtrl);
+        tearingCtrl = nullptr;
+        wl_surface_commit(surf);
+    }
+}
+
 static void destroyOverlay() {
+    if (tearingCtrl) { wp_tearing_control_v1_destroy(tearingCtrl); tearingCtrl = nullptr; }
     if (view) { wp_viewport_destroy(view); view = nullptr; }
     if (layer) { zwlr_layer_surface_v1_destroy(layer); layer = nullptr; }
     if (xdgTop) { xdg_toplevel_destroy(xdgTop); xdgTop = nullptr; }
@@ -504,11 +525,13 @@ static void resetPortalView(bool dropOverlay) {
         b = {};
     }
     up.reset(); ip.reset();
+    applyTearing(false);
     if (dropOverlay) destroyOverlay();
     restarting = false;
 }
 
 static float flowScale; // con la que se creó ip
+static bool lowLatUsed; // FG_LOW_LATENCY con el que se creó swap
 static void build() {
     if (portalMode && !surf) makePortalOverlay();
     VkWaylandSurfaceCreateInfoKHR wi{ VK_STRUCTURE_TYPE_WAYLAND_SURFACE_CREATE_INFO_KHR, nullptr, 0, dpy, surf };
@@ -522,8 +545,10 @@ static void build() {
         for (auto& sf : sfs) if (sf.format == curFmt && sf.colorSpace == curColorSpace) { matched = true; break; }
         if (!matched) { curColorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR; curHdr = 0; }
     }
+    const Settings cfg = settings();
+    lowLatUsed = cfg.lowLatency;
     ip.reset(new Interpolator);
-    VK(ip->init(f, dev, mp, curFmt, W, H, flowScale = settings().flow, {}, curHdr));
+    VK(ip->init(f, dev, mp, curFmt, W, H, flowScale = cfg.flow, {}, curHdr, float16));
     for (auto& s : slot) s = { newCmd(), newFence() };
     for (auto& b : ring) b = { newCmd(), newSem(), newFence() };
     screenW = W; screenH = H;
@@ -547,18 +572,28 @@ static void build() {
 
     uint32_t pmN = 0; vkGetPhysicalDeviceSurfacePresentModesKHR(pd, vkSurf, &pmN, nullptr);
     std::vector<VkPresentModeKHR> pms(pmN); vkGetPhysicalDeviceSurfacePresentModesKHR(pd, vkSurf, &pmN, pms.data());
+    const bool hasImmediate = std::find(pms.begin(), pms.end(), VK_PRESENT_MODE_IMMEDIATE_KHR) != pms.end();
     const bool hasMailbox = std::find(pms.begin(), pms.end(), VK_PRESENT_MODE_MAILBOX_KHR) != pms.end();
     VkSwapchainCreateInfoKHR ci{ VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR };
-    ci.surface = vkSurf; ci.minImageCount = std::max(caps.minImageCount, 4u); ci.imageFormat = curFmt; ci.imageColorSpace = curColorSpace;
+    ci.surface = vkSurf;
+    ci.minImageCount = std::max(caps.minImageCount, lowLatUsed ? 3u : 4u);
+    if (caps.maxImageCount) ci.minImageCount = std::min(ci.minImageCount, caps.maxImageCount);
+    ci.imageFormat = curFmt; ci.imageColorSpace = curColorSpace;
     ci.imageExtent = { screenW, screenH }; ci.imageArrayLayers = 1; ci.imageUsage = VK_IMAGE_USAGE_TRANSFER_DST_BIT; ci.preTransform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
     const bool preMul = caps.supportedCompositeAlpha & VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR;
     ci.compositeAlpha = preMul ? VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR : VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR; // no se declara opaca si el compositor admite alfa
-    ci.presentMode = hasMailbox ? VK_PRESENT_MODE_MAILBOX_KHR : VK_PRESENT_MODE_FIFO_KHR; ci.clipped = VK_TRUE;
+    ci.presentMode = (lowLatUsed && hasImmediate) ? VK_PRESENT_MODE_IMMEDIATE_KHR : (hasMailbox ? VK_PRESENT_MODE_MAILBOX_KHR : VK_PRESENT_MODE_FIFO_KHR);
+    ci.clipped = VK_TRUE;
+    // Si Vulkan usa IMMEDIATE, Mesa WSI ya gestiona wp_tearing_control_v1 sobre esta wl_surface (duplicarlo daría tearing_control_exists).
+    // Si no hay IMMEDIATE pero el compositor expone wp_tearing_control_manager_v1, aplicamos el hint ASYNC manualmente.
+    applyTearing(lowLatUsed && ci.presentMode != VK_PRESENT_MODE_IMMEDIATE_KHR);
     VK(vkCreateSwapchainKHR(dev, &ci, nullptr, &swap));
     uint32_t n = 0; vkGetSwapchainImagesKHR(dev, swap, &n, nullptr);
     screen.resize(n); vkGetSwapchainImagesKHR(dev, swap, &n, screen.data());
     for (uint32_t i = 0; i < n; i++) ready.push_back(newSem());
-    LOG("activo en «%s», %ux%u, x%d%s", target ? target->title.c_str() : "portal", W, H, settings().mult, curHdr == 1 ? ", HDR10" : curHdr == 2 ? ", scRGB" : "");
+    LOG("activo en «%s», %ux%u, x%d%s%s", target ? target->title.c_str() : "portal", W, H, cfg.mult,
+        curHdr == 1 ? ", HDR10" : curHdr == 2 ? ", scRGB" : "",
+        lowLatUsed ? (ci.presentMode == VK_PRESENT_MODE_IMMEDIATE_KHR ? ", baja latencia (IMMEDIATE)" : ", baja latencia") : "");
 }
 
 // Cambió de tamaño o de pantalla: empezar de cero cuando se quede quieta.
@@ -601,7 +636,7 @@ static VkImage import(pw_buffer* b) { // la primera vez que llega cada búfer
 
 static void onFrame(pw_buffer* b) {
     const Settings cfg = settings();
-    if (cfg.flow != flowScale || cfg.scale != scaleUsed) { if (!restarting) { restarting = true; restart(); } return; }
+    if (cfg.flow != flowScale || cfg.scale != scaleUsed || cfg.lowLatency != lowLatUsed) { if (!restarting) { restarting = true; restart(); } return; }
     auto h = (spa_meta_header*)spa_buffer_find_meta_data(b->buffer, SPA_META_Header, sizeof(spa_meta_header));
     const int64_t pts = h && h->pts > 0 ? h->pts : now();
     const double gap = double(pts - lastPts);
@@ -642,7 +677,36 @@ static void onFrame(pw_buffer* b) {
     // Entre dos imágenes van refrescos enteros, y cada generado se calcula para el instante en que se verá: a 60 fps x2 en 180 Hz son 1 y 2 refrescos, y toca a 2/3 del camino.
     const double step = M == 1 ? 0 : period ? std::max(1.0, std::floor(dt / M / period + 0.05)) * period : dt / M;
     static const int64_t birth = pts; static Smoother flow; static double lat; Smoother::Out o[Smoother::MAX]; int n = 0;
-    const bool smooth = (cfg.smooth || fill) && M > 1;
+    const bool extrap = cfg.extrapolate && M > 1;
+    const bool smooth = !extrap && (cfg.smooth || fill) && M > 1;
+    if (extrap) {
+        // Extrapolación: termina la copia primero, muestra el cuadro real al instante (k = 0, t = 1.0f) y programa M-1 extrapolados (t > 1) después.
+        flow.live = false;
+        submit(c, VK_NULL_HANDLE, VK_NULL_HANDLE, slot[s].done);
+        wait(slot[s].done);
+        const int64_t tCopy = now();
+        plan.clear();
+        lastAt = tCopy;
+        show({ ip->real(s), tCopy, pts, true });
+        float tEx[Smoother::MAX];
+        for (int k = 1; k < M; k++) tEx[k - 1] = 1.0f + float(k) / M;
+        begin(c);
+        ip->record(c, s, M - 1, tEx, cfg.perf, 2 * cfg.ui);
+        submit(c, VK_NULL_HANDLE, VK_NULL_HANDLE, slot[s].done);
+        wait(slot[s].done);
+        const int64_t t = now(); st.gpu += (t - t0) / 1e6;
+        aim(t);
+        lat += ((t - pts) / 1e6 - lat) * (lat == 0 ? 1 : (t - pts) / 1e6 > lat ? 0.3 : 0.05);
+        for (int k = 1; k < M; k++) {
+            const int64_t at = tCopy + int64_t(step * k);
+            const int64_t a = lowLatUsed ? at : snap(at);
+            if (a) plan.push_back({ ip->generated(s, k), a, pts, false });
+        }
+        base = tCopy;
+        st.buf += (plan.empty() ? 0 : plan.back().at - t) / 1e6;
+        tick();
+        return;
+    }
     if (smooth) {
         if (flow.live && flow.next) flow.next = (grid(birth + int64_t(flow.next * 1e6)) - birth) / 1e6;
         n = flow.plan((pts - birth) / 1e6, lat, M, period / 1e6, o, fill ? std::max(goal, double(period)) / 1e6 : 0);
