@@ -52,9 +52,9 @@ class Interpolator {
     Consts full(float t, float opt) const { return { (float)color[0].w, (float)color[0].h, (float)lv[0].luma[0].w, (float)lv[0].luma[0].h, t, 1, 0, opt }; }
 
     void search(Level& l, int dir, ID3D11ShaderResourceView* from, float scale, bool coarsest) {
-        Consts c{ (float)l.tmp.w, (float)l.tmp.h, (float)l.luma[0].w, (float)l.luma[0].h, 0, scale, coarsest, (float)perf };
+        Consts c{ (float)l.tmp.w, (float)l.tmp.h, (float)l.luma[0].w, (float)l.luma[0].h, (!coarsest && scale > 1) ? (dir ? 1.0f : -1.0f) : 0.0f, scale, coarsest, (float)perf };
         int a = dir ? cur : 1 - cur; // sentido 0: anterior -> nuevo; 1: nuevo -> anterior
-        run(SEARCH, l.tmp.u.Get(), c, { l.luma[a].s.Get(), l.luma[1 - a].s.Get(), from });
+        run(SEARCH, l.tmp.u.Get(), c, { l.luma[a].s.Get(), l.luma[1 - a].s.Get(), from, l.flow[1].s.Get() });
         run(MEDIAN, l.flow[dir].u.Get(), c, { nullptr, nullptr, l.tmp.s.Get() });
     }
 

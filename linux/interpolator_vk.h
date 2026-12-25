@@ -24,7 +24,7 @@
     X(CreatePipelineLayout) X(DestroyPipelineLayout) X(CreateDescriptorSetLayout) X(DestroyDescriptorSetLayout) \
     X(CreateDescriptorPool) X(DestroyDescriptorPool) X(AllocateDescriptorSets) X(UpdateDescriptorSets) \
     X(CreateCommandPool) X(DestroyCommandPool) X(AllocateCommandBuffers) X(BeginCommandBuffer) X(EndCommandBuffer) \
-    X(CmdPipelineBarrier) X(CmdCopyImage) X(CmdBindPipeline) X(CmdBindDescriptorSets) X(CmdPushConstants) X(CmdDispatch) \
+    X(CmdPipelineBarrier) X(CmdCopyImage) X(CmdClearColorImage) X(CmdBindPipeline) X(CmdBindDescriptorSets) X(CmdPushConstants) X(CmdDispatch) \
     X(CreateFence) X(DestroyFence) X(WaitForFences) X(GetFenceStatus) X(ResetFences) X(CreateSemaphore) X(DestroySemaphore)
 
 struct DevFns {
@@ -113,8 +113,9 @@ private:
         Consts c{ (float)l.tmp[0].w, (float)l.tmp[0].h, (float)l.luma[0].w, (float)l.luma[0].h, 0, scale, !from, 0 };
         for (int d = 0; d < 2; d++) {
             Tex &a = l.luma[d ? cur : prev], &b = l.luma[d ? prev : cur];
+            Consts cs = c; cs.t = (from && scale > 1) ? (d ? 1.0f : -1.0f) : 0.0f;
             flow[cur].emplace_back();
-            FG_VK(pass(flow[cur].back(), SEARCH, c, !d, l.tmp[d], { &a, &b, from ? &from->flow[d] : nullptr }));
+            FG_VK(pass(flow[cur].back(), SEARCH, cs, !d, l.tmp[d], { &a, &b, from ? &from->flow[d] : nullptr, &l.flow[1] }));
         }
         for (int d = 0; d < 2; d++) {
             flow[cur].emplace_back();
@@ -184,7 +185,7 @@ public:
         for (size_t i = 0; i < lv.size(); i++) {
             for (auto& x : lv[i].luma) FG_VK(make(x, dim[i].width, dim[i].height, VK_FORMAT_R16_SFLOAT, rw));
             for (int d = 0; d < 2; d++)
-                for (Tex* x : { &lv[i].flow[d], &lv[i].tmp[d] }) FG_VK(make(*x, (dim[i].width + 3) / 4, (dim[i].height + 3) / 4, VK_FORMAT_R16G16_SFLOAT, rw));
+                for (Tex* x : { &lv[i].flow[d], &lv[i].tmp[d] }) FG_VK(make(*x, (dim[i].width + 3) / 4, (dim[i].height + 3) / 4, VK_FORMAT_R16G16_SFLOAT, rw | VK_IMAGE_USAGE_TRANSFER_DST_BIT));
         }
 
         // Una sola reserva de memoria para todo
@@ -231,7 +232,11 @@ public:
     }
 
     // Una vez, antes de nada: todo se queda en GENERAL.
-    void prepare(VkCommandBuffer c) { for (Tex* x : all) transition(*f, c, x->i, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL); }
+    void prepare(VkCommandBuffer c) {
+        for (Tex* x : all) transition(*f, c, x->i, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
+        const VkClearColorValue z{}; const VkImageSubresourceRange r{ VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+        for (auto& l : lv) for (int d = 0; d < 2; d++) f->CmdClearColorImage(c, l.flow[d].i, VK_IMAGE_LAYOUT_GENERAL, &z, 1, &r);
+    }
 
     // El color del hueco s ya está copiado. Calcula el flujo contra el hueco anterior y genera n cuadros, en t[i] (0 = el anterior, 1 = este).
     // Con n = 0 solo prepara la luminancia que necesitará el cuadro siguiente.

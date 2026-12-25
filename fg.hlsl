@@ -10,7 +10,7 @@ cbuffer C : register(b0) {
 #endif
     float2 size;     // tamaño de la salida de esta pasada (celdas o píxeles)
     float2 lumaSize; // tamaño del nivel de luma (o del nivel 0 al generar)
-    float  t;        // instante a generar: 0 = cuadro anterior, 1 = cuadro nuevo
+    float  t;        // Render: instante a generar (0 = anterior, 1 = nuevo). Search: signo del flujo previo (±1, 0 = sin él)
     float  scale;    // factor del vector que llega (2 = viene del nivel grueso)
     uint   coarsest; // 1 = nivel más grueso, búsqueda exhaustiva
     float  opt;      // Hud: protección (1 = normal, 0 = ninguna). Search y Render: 1 = FG_Performance
@@ -181,6 +181,14 @@ float self(float2 c, float2 v) {
             if (k < bc) { bc = k; best = v; }
         }
         float2 o = best;
+        // Predictor temporal: si nada espacial encajó en un bloque con textura, probar el flujo del cuadro anterior.
+        if (t != 0 && bc > 0.02 && U > 0.02 && lumaSize.x >= 320) {
+            float2 vp = F1[id.xy] * t;
+            if (dot(vp, vp) > 0.25 && all(abs(vp) < 1000)) {
+                float k = cost(c, vp) + 0.002;
+                if (k < bc) { bc = k; best = vp; o = vp; }
+            }
+        }
         // la segunda vuelta (scale = 1) ya viene afinada, y a un vector que ya encaja le basta el subpíxel
         if (scale > 1 && bc > 0.006) [loop] for (i = 1; i < 9; i++) {
             float k = cost(c, o + N[i]) + 0.0005;
