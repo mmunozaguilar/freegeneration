@@ -1,0 +1,127 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux:
+    name: Linux (build, shaders & tests)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          # Nota: no se instala python3-pyqt6.qtquick porque Ubuntu 24.04 trae Qt 6.4.2,
+          # que aún no incluye el módulo QtQuick.Effects (introducido en Qt 6.5).
+          # linux/prueba.sh omite limpiamente la prueba visual si falta PyQt6.QtQuick.
+          sudo apt-get install -y --no-install-recommends \
+            cmake \
+            g++ \
+            glslang-tools \
+            spirv-tools \
+            libvulkan-dev \
+            libwayland-dev \
+            libwayland-bin \
+            wayland-protocols \
+            libpipewire-0.3-dev \
+            libdrm-dev \
+            libdbus-1-dev \
+            pkg-config \
+            python3 \
+            python3-pyqt6 \
+            python3-pil
+
+      - name: Configure and build Linux targets
+        run: |
+          cmake -S linux -B build-linux -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-linux -j
+
+      - name: Validate SPIR-V shaders (Vulkan 1.2)
+        run: |
+          set -euo pipefail
+          spv_dir="$(mktemp -d)"
+          trap 'rm -rf "$spv_dir"' EXIT
+
+          for entry in Luma Down Search Median Cut Hud Layers Render; do
+            echo "Validating fg.hlsl:${entry}"
+            glslangValidator --quiet -D -V -S comp -e "$entry" \
+              --shift-texture-binding 1 \
+              --shift-sampler-binding 7 \
+              --shift-image-binding 8 \
+              --shift-UAV-binding 8 \
+              --nsf fg.hlsl -o "$spv_dir/${entry}.spv"
+            spirv-val --target-env vulkan1.2 "$spv_dir/${entry}.spv"
+          done
+
+          for shader in linux/escala/*.comp; do
+            name="$(basename "$shader" .comp)"
+            echo "Validating ${shader}"
+            glslangValidator --quiet --target-env vulkan1.2 -V -S comp \
+              "$shader" -o "$spv_dir/${name}.spv"
+            spirv-val --target-env vulkan1.2 "$spv_dir/${name}.spv"
+          done
+
+      - name: Run Linux test suite
+        run: sh linux/prueba.sh
+
+  windows-msvc:
+    name: Windows (MSVC x64)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Configure CMake (MSVC x64)
+        run: cmake -S . -B build -A x64
+
+      - name: Build Release
+        run: cmake --build build --config Release
+
+      - name: Upload MSVC binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: freegeneration-windows-msvc
+          if-no-files-found: error
+          path: |
+            build/Release/*.dll
+            build/Release/*.exe
+
+  windows-mingw:
+    name: Windows (MinGW cross-build & installer)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install cross-compilation dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            mingw-w64 \
+            zip \
+            python3
+
+      - name: Build Windows installer and portable ZIP
+        run: bash windows/build-installer.sh
+
+      - name: Upload MinGW installer and ZIP
+        uses: actions/upload-artifact@v4
+        with:
+          name: freegeneration-windows-mingw
+          if-no-files-found: error
+          path: |
+            dist/freegeneration-setup-x64.exe
+            dist/freegeneration-windows-x64.zip
