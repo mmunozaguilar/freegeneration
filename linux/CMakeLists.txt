@@ -19,6 +19,12 @@ foreach(e Luma Down Search Median Cut Hud Layers Render)
   list(APPEND spv ${o})
 endforeach()
 include_directories(${CMAKE_CURRENT_BINARY_DIR})
+foreach(e Easu Rcas CunnyLuma Cunny0 Cunny1 Cunny2 Cunny3 Cunny4 CunnyUne) # escaladores, solo por fuera
+  set(o ${CMAKE_CURRENT_BINARY_DIR}/${e}.h)
+  set(x ${CMAKE_CURRENT_SOURCE_DIR}/escala/${e}.comp)
+  add_custom_command(OUTPUT ${o} DEPENDS ${x} escala/ffx_a.h escala/ffx_fsr1.h VERBATIM COMMAND ${GLSLANG} --quiet --target-env vulkan1.2 -V -S comp --vn spv${e} ${x} -o ${o})
+  list(APPEND escala ${o})
+endforeach()
 
 add_library(freegeneration_capa MODULE layer.cpp ${spv})
 # Sin -static-libgcc: Wine mata hilos con pthread_exit y dos copias del desenrollador acaban en abort() al cerrar el juego.
@@ -41,6 +47,6 @@ foreach(x zkde-screencast=${P}/zkde-screencast-unstable-v1.xml plasma-window=${P
   add_custom_command(OUTPUT ${n}.h ${n}.c DEPENDS ${xml} COMMAND wayland-scanner client-header ${xml} ${n}.h COMMAND wayland-scanner private-code ${xml} ${n}.c)
   list(APPEND proto ${n}.h ${n}.c)
 endforeach()
-add_executable(fuera fuera.cpp ${proto} ${spv})
+add_executable(fuera fuera.cpp ${proto} ${spv} ${escala})
 target_link_libraries(fuera PRIVATE Vulkan::Vulkan PkgConfig::PW)
 add_dependencies(fuera video)

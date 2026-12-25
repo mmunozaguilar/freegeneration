@@ -1,0 +1,104 @@
+#version 460
+// CuNNy 3x12 DS
+// Copyright (c) 2024 funnyplanter
+
+// This program is free software; you can redistribute it and/or
+// modify it under the terms of the GNU Lesser General Public
+// License as published by the Free Software Foundation; either
+// version 3.0 of the License, or (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+// Lesser General Public License for more details.
+//
+// You should have received a copy of the GNU Lesser General Public
+// License along with this program.  If not, see <https://www.gnu.org/licenses/>.
+/* ------------------------------------------------------------------- */
+// Modificado para freegeneration (dic-2026): pase 0 de CuNNy-3x12-DS.glsl (mpv) como shader Vulkan suelto, con el tamaño por push constant.
+#extension GL_EXT_shader_16bit_storage : enable
+#extension GL_EXT_shader_explicit_arithmetic_types : enable
+layout(push_constant) uniform P { vec4 tam; }; // entrada y salida en píxeles
+layout(set=0,binding=0) uniform writeonly image2D out_image;
+layout(set=0,binding=1) uniform sampler2D LUMA_raw;
+#define LUMA_mul 1.
+#define LUMA_size tam.xy
+#define LUMA_pt (1./tam.xy)
+#define LUMA_pos ((vec2(gl_GlobalInvocationID)+.5)/vec2(tam.x*3,tam.y*1))
+#define LUMA_tex(q) textureLod(LUMA_raw,q,0)
+#define LUMA_gather(q,c) textureGather(LUMA_raw,q,c)
+layout(local_size_x=8,local_size_y=8) in;
+
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : enable
+#ifdef GL_EXT_shader_explicit_arithmetic_types_float16
+#	define V4 f16vec4
+#	define M4 f16mat4
+#	define F float16_t
+#else
+#	define V4 vec4
+#	define M4 mat4
+#	define F float
+#endif
+#define l0(x, y) F((LUMA_mul * texelFetch(LUMA_raw, clamp(pos + ivec2(x, y), ivec2(0), sz) * ivec2(1, 1) + ivec2(0, 0), 0)).r)
+shared F G[1][10][10];
+void hook() {
+	ivec2 xy = ivec2(gl_LocalInvocationID.xy);
+	ivec2 pos = ivec2(gl_WorkGroupID.xy) * ivec2(8, 8) + xy;
+	ivec2 opos = pos * ivec2(3, 1);
+	ivec2 sz = ivec2(LUMA_size) - ivec2(1);
+	for (int y = 0; y < 10; y += 8) {
+		int ay = xy.y + y;
+		if (ay >= 10) break;
+		for (int x = 0; x < 10; x += 8) {
+			int ax = xy.x + x;
+			if (ax >= 10) break;
+			G[0][ay][ax] = l0(x - 1, y - 1);
+		}
+	}
+	barrier();
+	F s0_0_0, s0_0_1, s0_0_2, s0_1_0, s0_1_1, s0_1_2, s0_2_0, s0_2_1, s0_2_2;
+	V4 r0, r1, r2;
+	r0 = V4(0.0); r1 = V4(0.0); r2 = V4(0.0);
+	s0_0_0 = G[0][xy.y+0][xy.x+0]; s0_0_1 = G[0][xy.y+0][xy.x+1];
+	s0_0_2 = G[0][xy.y+0][xy.x+2]; s0_1_0 = G[0][xy.y+1][xy.x+0];
+	s0_1_1 = G[0][xy.y+1][xy.x+1]; s0_1_2 = G[0][xy.y+1][xy.x+2];
+	s0_2_0 = G[0][xy.y+2][xy.x+0]; s0_2_1 = G[0][xy.y+2][xy.x+1];
+	s0_2_2 = G[0][xy.y+2][xy.x+2];
+	r0 += V4(1.678e-01, 1.604e-02, -1.335e-01, -1.412e-01) * s0_0_0;
+	r1 += V4(3.048e-03, 2.490e-01, 7.037e-01, 1.393e-01) * s0_0_0;
+	r2 += V4(-2.513e-02, 5.565e-02, -4.521e-01, -1.128e-01) * s0_0_0;
+	r0 += V4(-2.459e-01, -1.631e-01, -7.604e-01, 1.907e-01) * s0_0_1;
+	r1 += V4(9.485e-01, 1.525e-01, 6.440e-02, 4.822e-01) * s0_0_1;
+	r2 += V4(2.451e-03, 9.345e-01, -2.703e-01, 1.168e-01) * s0_0_1;
+	r0 += V4(4.524e-02, 1.343e-02, 5.090e-02, -3.698e-02) * s0_0_2;
+	r1 += V4(1.596e-03, 2.291e-02, -1.665e-02, 2.847e-01) * s0_0_2;
+	r2 += V4(-1.470e-02, 6.811e-02, 6.616e-03, -3.255e-02) * s0_0_2;
+	r0 += V4(7.864e-01, 3.347e-01, 9.085e-01, 4.008e-02) * s0_1_0;
+	r1 += V4(-2.224e-02, -8.055e-02, 1.450e-01, -1.462e-02) * s0_1_0;
+	r2 += V4(1.284e-01, -3.005e-01, -2.764e-01, -8.187e-01) * s0_1_0;
+	r0 += V4(-6.699e-01, -2.131e-01, -2.456e-02, -3.329e-01) * s0_1_1;
+	r1 += V4(-9.199e-01, -9.877e-01, -8.485e-01, -9.486e-01) * s0_1_1;
+	r2 += V4(3.352e-01, -5.996e-01, 9.794e-01, 8.613e-01) * s0_1_1;
+	r0 += V4(-8.619e-02, -6.088e-03, -4.200e-02, 8.447e-02) * s0_1_2;
+	r1 += V4(-1.112e-02, 1.299e-01, -4.221e-02, 1.054e-02) * s0_1_2;
+	r2 += V4(-1.845e-01, -1.158e-01, 2.289e-02, 1.642e-02) * s0_1_2;
+	r0 += V4(7.534e-02, -3.221e-02, -5.311e-02, -2.348e-03) * s0_2_0;
+	r1 += V4(2.002e-02, 3.208e-02, -2.445e-02, 1.234e-01) * s0_2_0;
+	r2 += V4(-5.716e-02, 1.075e-02, 3.455e-02, -7.073e-02) * s0_2_0;
+	r0 += V4(-6.689e-02, 6.796e-02, 6.740e-02, 1.433e-02) * s0_2_1;
+	r1 += V4(-2.959e-02, -3.576e-02, -4.847e-02, -1.231e-01) * s0_2_1;
+	r2 += V4(-3.316e-02, -5.719e-02, 8.220e-03, 2.205e-02) * s0_2_1;
+	r0 += V4(-9.039e-03, 6.588e-03, -1.251e-02, -1.546e-02) * s0_2_2;
+	r1 += V4(1.093e-02, 1.360e-01, 6.161e-02, 1.319e-02) * s0_2_2;
+	r2 += V4(-8.948e-02, 5.146e-03, -5.310e-02, 1.393e-02) * s0_2_2;
+	r0 += V4(2.032e-02, 5.188e-02, -2.736e-04, 2.116e-01);
+	r0 = clamp(r0, V4(0.0), V4(1.0));
+	imageStore(out_image, opos + ivec2(0, 0), vec4(r0));
+	r1 += V4(-1.868e-03, 2.315e-03, -2.456e-03, -1.397e-02);
+	r1 = clamp(r1, V4(0.0), V4(1.0));
+	imageStore(out_image, opos + ivec2(1, 0), vec4(r1));
+	r2 += V4(3.198e-03, 2.130e-02, -7.639e-03, 2.031e-02);
+	r2 = clamp(r2, V4(0.0), V4(1.0));
+	imageStore(out_image, opos + ivec2(2, 0), vec4(r2));
+}
+void main(){hook();}

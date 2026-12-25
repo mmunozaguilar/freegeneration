@@ -1,6 +1,6 @@
 // Interpola desde fuera, como Lossless Scaling: captura la ventana activa por PipeWire y dibuja en una capa encima de ella.
 // No entra en el proceso del juego ni toca sus archivos. Solo KDE Plasma (Wayland).
-#include "interpolator_vk.h"
+#include "escala_vk.h"
 #include "../ajustes.h"
 #include "zkde-screencast.h"
 #include "plasma-window.h"
@@ -125,6 +125,9 @@ static zwlr_layer_surface_v1* layer;
 static wp_viewport* view;
 static Output* home;
 static int homeW, homeH;
+static int layerW, layerH; // la ventana o, si se agranda, toda la pantalla
+static int scaleUsed;      // FG_Scale con el que se hizo la capa
+static bool scaled;
 static bool configured;
 
 static void arm(spa_source* t, int64_t inNs) {
@@ -134,6 +137,7 @@ static void arm(spa_source* t, int64_t inNs) {
 }
 
 static void place() {
+    if (scaled) return; // ya cubre la pantalla
     zwlr_layer_surface_v1_set_margin(layer, target->y - home->y, 0, 0, target->x - home->x);
 }
 
@@ -141,13 +145,17 @@ static void makeLayer() {
     home = outputOf(*target);
     if (!home) die("la ventana no está en ninguna pantalla");
     homeW = target->w; homeH = target->hh;
+    scaleUsed = settings().scale;
+    scaled = scaleUsed && target->w > 0 && target->hh > 0 && std::min(home->w / (double)target->w, home->hh / (double)target->hh) > 1.01;
+    layerW = scaled ? home->w : homeW; layerH = scaled ? home->hh : homeH;
+    if (scaleUsed && !scaled) LOG("FG_Scale: el juego ya llena la pantalla, no hay nada que agrandar. Póngalo en una ventana sin bordes y más pequeña");
     surf = wl_compositor_create_surface(comp);
     layer = zwlr_layer_shell_v1_get_layer_surface(shell, surf, home->h, ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY, "freegeneration");
     static const zwlr_layer_surface_v1_listener l = {
         [](void*, zwlr_layer_surface_v1* s, uint32_t serial, uint32_t, uint32_t) { zwlr_layer_surface_v1_ack_configure(s, serial); configured = true; },
         [](void*, zwlr_layer_surface_v1*) { exit(0); } };
     zwlr_layer_surface_v1_add_listener(layer, &l, nullptr);
-    zwlr_layer_surface_v1_set_size(layer, homeW, homeH);
+    zwlr_layer_surface_v1_set_size(layer, layerW, layerH);
     zwlr_layer_surface_v1_set_anchor(layer, ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT);
     zwlr_layer_surface_v1_set_exclusive_zone(layer, -1);
     place();
@@ -155,13 +163,14 @@ static void makeLayer() {
     wl_surface_set_input_region(surf, none);
     wl_region_destroy(none);
     view = wp_viewporter_get_viewport(porter, surf);
-    wp_viewport_set_destination(view, homeW, homeH);
+    wp_viewport_set_destination(view, layerW, layerH);
     wl_surface_commit(surf);
     while (!configured) if (wl_display_roundtrip(dpy) < 0) die("KWin rechazó la capa");
 }
 
 // ---------------------------------------------------------------- Vulkan
 
+static bool float16; // lo pide CuNNy
 static VkInstance inst; static VkPhysicalDevice pd; static VkDevice dev; static VkQueue queue; static uint32_t fam;
 static DevFns f; static VkPhysicalDeviceMemoryProperties mp;
 static PFN_vkGetMemoryFdPropertiesKHR getFdProps;
@@ -213,7 +222,12 @@ static void initVulkan() {
     const char* de[] = { VK_KHR_SWAPCHAIN_EXTENSION_NAME, VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME, VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME,
                          VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME, VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME };
     VkPhysicalDeviceFeatures feat{}; feat.shaderStorageImageWriteWithoutFormat = VK_TRUE;
-    VkDeviceCreateInfo di{ VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, nullptr, 0, 1, &qi, 0, nullptr, 5, de, &feat };
+    VkPhysicalDeviceVulkan12Features v12{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES };
+    VkPhysicalDeviceFeatures2 have{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &v12, {} };
+    VkPhysicalDeviceProperties prop; vkGetPhysicalDeviceProperties(pd, &prop);
+    if (prop.apiVersion >= VK_API_VERSION_1_2) vkGetPhysicalDeviceFeatures2(pd, &have);
+    float16 = v12.shaderFloat16; v12 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES }; v12.shaderFloat16 = VK_TRUE;
+    VkDeviceCreateInfo di{ VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, float16 ? &v12 : nullptr, 0, 1, &qi, 0, nullptr, 5, de, &feat };
     VK(vkCreateDevice(pd, &di, nullptr, &dev));
     f.load(dev, vkGetDeviceProcAddr);
     getFdProps = (PFN_vkGetMemoryFdPropertiesKHR)vkGetDeviceProcAddr(dev, "vkGetMemoryFdPropertiesKHR");
@@ -234,6 +248,7 @@ static void initVulkan() {
 
 static uint32_t W, H; static uint64_t modifier;
 static std::unique_ptr<Interpolator> ip;
+static std::unique_ptr<Escala> up; static uint32_t screenW, screenH, upW, upH; // píxeles de la capa y de la imagen agrandada
 struct Slot { VkCommandBuffer c; VkFence done; };
 static Slot slot[Interpolator::SLOTS];
 struct Blit { VkCommandBuffer c; VkSemaphore acquired; VkFence done; };
@@ -324,7 +339,15 @@ static void show(const Item& it) {
     if (it.img) {
         VkImageSubresourceLayers l{ VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
         VkImageCopy c{ l, {}, l, {}, { W, H, 1 } };
-        f.CmdCopyImage(b.c, it.img, VK_IMAGE_LAYOUT_GENERAL, screen[i], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &c);
+        VkImage img = it.img;
+        if (up) {
+            VK(up->record(b.c, it.img, &img));
+            VkClearColorValue black{ { 0, 0, 0, 1 } }; VkImageSubresourceRange all{ VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+            vkCmdClearColorImage(b.c, screen[i], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1, &all);
+            barrier(f, b.c);
+            c.dstOffset = { int32_t(screenW - upW) / 2, int32_t(screenH - upH) / 2, 0 }; c.extent = { upW, upH, 1 };
+        }
+        f.CmdCopyImage(b.c, img, VK_IMAGE_LAYOUT_GENERAL, screen[i], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &c);
     } else {
         VkClearColorValue zero{}; VkImageSubresourceRange all{ VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
         vkCmdClearColorImage(b.c, screen[i], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &zero, 1, &all);
@@ -354,7 +377,18 @@ static void build() {
     VK(ip->init(f, dev, mp, FMT, W, H, flowScale = settings().flow));
     for (auto& s : slot) s = { newCmd(), newFence() };
     for (auto& b : ring) b = { newCmd(), newSem(), newFence() };
-    begin(slot[0].c); ip->prepare(slot[0].c); submit(slot[0].c, VK_NULL_HANDLE, VK_NULL_HANDLE, slot[0].done); wait(slot[0].done);
+    screenW = W; screenH = H;
+    if (scaled) {
+        const double px = W / (double)homeW, fit = std::min(layerW / (double)homeW, layerH / (double)homeH); // píxeles por unidad de Wayland; cuánto cabe
+        screenW = std::lround(layerW * px); screenH = std::lround(layerH * px);
+        upW = std::min<uint32_t>(std::lround(W * fit), screenW); upH = std::min<uint32_t>(std::lround(H * fit), screenH);
+        const bool quality = scaleUsed == 2 && fit > 1.3 && float16; // la red dobla la imagen: para agrandar poco no compensa
+        if (scaleUsed == 2 && !quality) LOG("FG_Scale: va con «rapido», %s", float16 ? "agranda menos de 1,3 veces" : "la GPU no puede con «calidad»");
+        up.reset(new Escala);
+        VK(up->init(f, dev, mp, FMT, quality, W, H, upW, upH));
+        LOG("agranda %ux%u a %ux%u, %s", W, H, upW, upH, quality ? "calidad" : "rápido");
+    }
+    begin(slot[0].c); ip->prepare(slot[0].c); if (up) up->prepare(slot[0].c); submit(slot[0].c, VK_NULL_HANDLE, VK_NULL_HANDLE, slot[0].done); wait(slot[0].done);
 
     VkSurfaceKHR vs; VkWaylandSurfaceCreateInfoKHR wi{ VK_STRUCTURE_TYPE_WAYLAND_SURFACE_CREATE_INFO_KHR, nullptr, 0, dpy, surf };
     VK(vkCreateWaylandSurfaceKHR(inst, &wi, nullptr, &vs));
@@ -362,7 +396,7 @@ static void build() {
     VkSurfaceCapabilitiesKHR caps; VK(vkGetPhysicalDeviceSurfaceCapabilitiesKHR(pd, vs, &caps));
     VkSwapchainCreateInfoKHR ci{ VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR };
     ci.surface = vs; ci.minImageCount = std::max(caps.minImageCount, 4u); ci.imageFormat = FMT; ci.imageColorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
-    ci.imageExtent = { W, H }; ci.imageArrayLayers = 1; ci.imageUsage = VK_IMAGE_USAGE_TRANSFER_DST_BIT; ci.preTransform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
+    ci.imageExtent = { screenW, screenH }; ci.imageArrayLayers = 1; ci.imageUsage = VK_IMAGE_USAGE_TRANSFER_DST_BIT; ci.preTransform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
     ci.compositeAlpha = VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR; // no se declara opaca: KWin deja de pedir cuadros a un juego totalmente tapado
     ci.presentMode = VK_PRESENT_MODE_MAILBOX_KHR; ci.clipped = VK_TRUE;
     VK(vkCreateSwapchainKHR(dev, &ci, nullptr, &swap));
@@ -413,7 +447,7 @@ static VkImage import(pw_buffer* b) { // la primera vez que llega cada búfer
 static void onFrame(pw_buffer* b) {
     const Settings cfg = settings();
     static bool restarting;
-    if (cfg.flow != flowScale) { if (!restarting) { restarting = true; restart(); } return; }
+    if (cfg.flow != flowScale || cfg.scale != scaleUsed) { if (!restarting) { restarting = true; restart(); } return; }
     auto h = (spa_meta_header*)spa_buffer_find_meta_data(b->buffer, SPA_META_Header, sizeof(spa_meta_header));
     const int64_t pts = h && h->pts > 0 ? h->pts : now();
     const double gap = double(pts - lastPts);

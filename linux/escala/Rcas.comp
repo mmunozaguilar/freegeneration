@@ -1,0 +1,20 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_shader_16bit_storage : enable
+#extension GL_EXT_shader_explicit_arithmetic_types : enable
+layout(push_constant) uniform P { vec4 tam; }; // entrada y salida en píxeles
+#define IW tam.x
+#define IH tam.y
+#define OW tam.z
+#define OH tam.w
+#define NITIDEZ 1.
+layout(set=0,binding=0) uniform writeonly image2D dst;
+layout(set=0,binding=1) uniform sampler2D src;
+#define A_GPU 1
+#define A_GLSL 1
+#include "ffx_a.h"
+#define FSR_RCAS_F 1
+vec4 FsrRcasLoadF(ivec2 p){return texelFetch(src,clamp(p,ivec2(0),ivec2(OW,OH)-1),0);}void FsrRcasInputF(inout float r,inout float g,inout float b){}
+#include "ffx_fsr1.h"
+layout(local_size_x=8,local_size_y=8) in;
+void main(){uvec4 c;FsrRcasCon(c,NITIDEZ);vec3 r;FsrRcasF(r.r,r.g,r.b,gl_GlobalInvocationID.xy,c);imageStore(dst,ivec2(gl_GlobalInvocationID.xy),vec4(r,1));}

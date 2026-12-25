@@ -16,10 +16,11 @@ l FG_UI_Threshold=0,8 ./freegeneration; es mezcla "$(ahora)" "FG_MULTIPLIER=3 FG
 l FG_multiplier=4 ./freegeneration; es mayúsculas "$(ahora)" "FG_MULTIPLIER=4 FG_PERFORMANCE=1 FG_UI_THRESHOLD=0.8"
 l ./freegeneration 2; es corto "$(ahora)" "FG_MULTIPLIER=2 FG_PERFORMANCE=1 FG_UI_THRESHOLD=0.8"
 l ./freegeneration > "$t/o"; es enseña "$(tail -n1 "$t/o")" "Ahora: FG_PERFORMANCE=1 FG_UI_THRESHOLD=0.8 FG_MULTIPLIER=2"
-for v in FG_Multiplier=5 FG_Multiplier=1.5 FG_Multiplier= FG_Performance=2 FG_Smooth=2 FG_Flow_Scale=0.1 FG_Flow_Scale=1.1 FG_UI_Threshold=x FG_Target_FPS=1001 FG_Target_FPS=-5 FG_Multiplicador=2; do
+for v in FG_Multiplier=5 FG_Multiplier=1.5 FG_Multiplier= FG_Performance=2 FG_Smooth=2 FG_Flow_Scale=0.1 FG_Flow_Scale=1.1 FG_UI_Threshold=x FG_Target_FPS=1001 FG_Target_FPS=-5 FG_Multiplicador=2 FG_Scale=9 FG_Scale=; do
   l "$v" ./freegeneration; es "rechaza $v" "$r $(ahora)" "2 FG_MULTIPLIER=2 FG_PERFORMANCE=1 FG_UI_THRESHOLD=0.8"
 done
 l ./freegeneration true; es "juego nuevo, de serie" "$(ahora)" ""
+for v in no=0 rapido=1 Rápido=1 calidad=2 2=2; do l "FG_Scale=${v%=*}" ./freegeneration; es "FG_Scale ${v%=*}" "$(ahora)" "FG_SCALE=${v#*=}"; done; l ./freegeneration true
 l ./freegeneration > "$t/o"; es "enseña de serie" "$(tail -n1 "$t/o")" "Ahora: todo de serie"
 rm -f "$t/avisos"; l FG_Multiplier=9 FG_Perf=true FG_Flow_Scale=.5 ./freegeneration echo 'dos  espacios' > "$t/o"
 sleep 0.2; es "con errata, el juego abre" "$r $(cat "$t/o") $(ahora)" "0 dos  espacios FG_FLOW_SCALE=.5 FG_PERFORMANCE=1"; es avisa "$(grep -c FG_Multiplier=9 "$t/avisos")" 1
@@ -108,14 +109,18 @@ put(motivo="usa HDR\n", fps="120 FPS\n"); assert "por fuera" in feet() and "usa 
 put(motivo="usa HDR\n", fps="120 FPS\n", dentro=""); assert feet() == normal
 put(motivo="usa HDR\n", fps="apagado\n"); assert feet() == normal
 put(); assert feet() == normal
+def items(i):  # lo que crea un Repeater no sale en findChildren
+    yield i
+    for c in i.childItems(): yield from items(c)
 def click(name):
-    item = next(c for c in win.findChildren(QQuickItem) if c.isVisible() and c.property("text") == name and c.metaObject().indexOfSignal("clicked()") >= 0)
+    item = next(c for c in items(win.contentItem()) if c.isVisible() and c.property("text") == name and c.metaObject().indexOfSignal("clicked()") >= 0)
     QTest.mouseClick(win, Qt.MouseButton.LeftButton, pos=item.mapToScene(QPointF(item.width() / 2, item.height() / 2)).toPoint())
 assert b.seen == "limpio" and "en línea" in b.why  # que no se encuentre anticheat no promete nada
 click("Dentro del juego"); assert b.p["FG_INSIDE"] == 1; b.store(); assert v.load("42")["FG_INSIDE"] == "1"
 click("Dentro del juego"); click("Gastar menos GPU"); assert b.p["FG_INSIDE"] == 0 and b.p["FG_PERFORMANCE"] == 0; b.store(); assert v.load("42")["FG_INSIDE"] == "0"
 click("Suavizar (más retraso)"); assert b.p["FG_SMOOTH"] == 1
 click("+"); assert b.p["FG_FPS_LIMIT"] == 51
+more = win.findChild(QObject, "more"); more.open(); QTest.qWait(400); click("Calidad"); assert b.p["FG_SCALE"] == 2; click("No"); assert b.p["FG_SCALE"] == 0; click("Rápido"); b.store(); assert v.load("42")["FG_SCALE"] == "1"; more.close(); QTest.qWait(400)
 click("Maximizar"); assert win.visibility() == v.QWindow.Visibility.Maximized; click("Restaurar"); assert win.visibility() == v.QWindow.Visibility.Windowed  # sin barra de título, los botones son suyos
 b.set("FG_FLOW_SCALE", 0.3); b.set("FG_MULTIPLIER", 4); b.pick(1)  # cambiar de juego guarda lo pendiente
 p = v.load("42"); assert p["FG_FLOW_SCALE"] == "0.3" and p["FG_MULTIPLIER"] == "4" and p["FG_LOG"] == "1" and p["FG_FPS_LIMIT"] == "51" and p["FG_SMOOTH"] == "1", p

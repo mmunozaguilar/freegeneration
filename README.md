@@ -78,6 +78,7 @@ Se escriben delante del comando, como los de LSFG. Da igual usar mayúsculas o m
 | `FG_Adaptive` | 0, 1 o 2 (0) | 1 = elige solo el multiplicador, siempre entero, para acercarse al objetivo sin pasarlo. 2 = el juego va a todo lo que pueda y [solo se generan los cuadros que faltan](#rellenar) (en Windows, igual que 1) |
 | `FG_Target_FPS` | `auto` o fps (`auto`) | Objetivo de `FG_Adaptive`. `auto` = Hz de la pantalla |
 | `FG_Smooth` | 0 o 1 (0) | Solo Linux, por fuera y por dentro. Ritmo parejo y tirones más cortos, a cambio de [algo más de retraso](#suavizar) |
+| `FG_Scale` | `no`, `rapido` o `calidad` (`no`) | Solo Linux y solo por fuera. [Agranda el juego](#agrandar) hasta llenar la pantalla |
 | `FG_Inside` | 0, 1 o `solo` (0) | Solo Linux y solo al abrir el juego. 1 = dentro, 0 = por fuera, `solo` = dentro y nunca por fuera (para juegos con lanzador propio, cuya ventana se interpolaría). [Lo elige usted](#dentro-o-por-fuera): no use 1 ni `solo` en juegos en línea |
 | `FG_FPS_Limit` | `auto` o fps (`auto`) | Solo Linux. Tope del juego, sin contar los generados; manda sobre el `fps_limit` de MangoHud. Por fuera lo pone MangoHud (si no está activo, se carga sin dibujar nada) y solo vale al abrir el juego |
 | `FG_MangoHud` | 0 o 1 (0) | Solo Linux y solo al abrir el juego. 1 = como `MANGOHUD=1` |
@@ -121,6 +122,7 @@ Tiene 5 s para enfocar el juego, en ventana o sin bordes. Enter en la consola pa
 - `linux/fuera.cpp`: el programa de Linux: captura, ritmo y ventana encima.
 - `linux/layer.cpp`: la capa de Vulkan que va dentro del juego. Duerme si el lanzador no la despierta. Mientras trabaja deja `~/.cache/freegeneration/dentro`, y `fuera` no entra.
 - `linux/interpolator_vk.h`: las mismas pasadas de `interpolator.h`, en Vulkan.
+- `linux/escala_vk.h` y `linux/escala/`: el agrandado. FSR 1 es de AMD (MIT) y CuNNy, de funnyplanter (LGPL-3); sus licencias van al lado y se instalan.
 - `linux/video.cpp` y `probar.fish`: interpolan un vídeo.
 - `linux/ventana.py` y `ventana.qml`: la ventana de ajustes (datos y aspecto).
 - `linux/freegeneration`: el comando; carga el perfil del juego y pasa las `FG_*` a `~/.cache/freegeneration/ajustes`.
@@ -351,6 +353,25 @@ Longshot (lo limita la CPU) a 1440p, RX 9070 XT, su benchmark de 175 s en una pa
 El desvío del ritmo es de 0,5 ms de media, con saltos de hasta 200 ms en los cambios de zona. Sin probar en un monitor real, a 4K, por fuera con un juego, ni con el retraso medido.
 
 A cambio, cada cuadro real puede salir hasta medio turno antes o después de su momento (2,8 ms a 180 Hz). Si la imagen se ve menos pareja que con x2, usa `FG_Adaptive=1`.
+
+### Agrandar
+`FG_Scale` toma un juego en ventana sin bordes, a menos resolución que la pantalla, y lo agranda hasta llenarla sin deformarlo (barras negras si hace falta). `rapido` es FSR 1 de AMD; `calidad` es CuNNy 3x12 DS, una red neuronal pequeña. Medido el 24-dic-2026 en la RX 9070 XT, de 1440p a 4K:
+
+| | ms por cuadro mostrado | PSNR fotos | VMAF fotos | PSNR 3D suave | PSNR 3D con dientes de sierra |
+|---|---|---|---|---|---|
+| Bilineal (lo que hace el escritorio) | casi 0 | 42,02 | 96,22 | 32,03 | 27,82 |
+| `rapido` | 0,32 | 42,68 | 97,59 | 33,05 | 26,68 |
+| `calidad` | 2,98 | 43,32 | 97,67 | 35,47 | 26,09 |
+| LS1 (Lossless Scaling) | 0,59 | 43,33 | 97,54 | 34,11 | 25,49 |
+| FSR 4 sin datos del juego | 1,5 | 42,44 | 97,09 | 33,14 | 30,30 |
+
+- `calidad` corre en cada cuadro mostrado: a 144 Hz son unos 430 ms de GPU por segundo (43 %). Si el juego ya usa toda la tarjeta, bajará sus fps. `rapido` gasta un 5 %.
+- Ninguno arregla dientes de sierra: conviene dejar puesto el antialias del juego. Solo FSR 4 los suaviza, pero pierde en imagen limpia; no está incluido.
+- Si hay que agrandar 1,3 veces o menos, o la tarjeta no admite cálculo de 16 bits, `calidad` usa `rapido`.
+- Con ratón, el cursor no coincide con la imagen agrandada: mejor con mando. A pantalla completa no hace nada: ahí ya agrandan KDE o Proton.
+- La cifra «GPU» de `FG_Log` no incluye el agrandado.
+- Probado con vkcube en un KDE virtual: 60 -> 120 fps de 1440p a 4K, sin cuadros descartados en ninguno de los dos modos. Sin probar con un juego ni en la TV.
+- El FSR 1 incluido lleva un arreglo propio: el original divide 0 entre 0 junto a colores al tope y deja píxeles sueltos mal.
 
 ## Límites conocidos
 - **Linux:** solo KDE Plasma en Wayland. Probado a mano en un juego comercial (Clair Obscur), sin medir. Sin probar en la TV ni con otra GPU. Por fuera añade más latencia que

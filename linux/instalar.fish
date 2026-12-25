@@ -28,7 +28,7 @@ cmake -S $src -B $build >/dev/null; and cmake --build $build -j --target fuera f
 rm -rf $lib
 mkdir -p $lib (path dirname $bin $app $key); or exit 1
 install -m755 $build/fuera $build/libfreegeneration_capa.so $lib/; or exit 1
-install -m644 $src/ventana.py $src/ventana.qml $lib/; or exit 1
+install -m644 $src/ventana.py $src/ventana.qml $src/escala/LICENCIA-*.txt $lib/; or exit 1
 install -m755 $src/freegeneration $bin; or exit 1
 string replace @BIN@ $bin <$src/freegeneration-ajustes.desktop.in >$menu; or exit 1
 python3 -c "import PyQt6.QtQuick" 2>/dev/null; or echo "La ventana de ajustes necesita PyQt6 con QtQuick (en Arch, python-pyqt6 y qt6-declarative). Lo demás funciona sin él." >&2

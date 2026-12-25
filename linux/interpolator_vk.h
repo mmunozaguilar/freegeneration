@@ -173,7 +173,7 @@ public:
         const VkImageUsageFlags cp = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
         for (int s = 0; s < SLOTS; s++) {
             FG_VK(make(color[s], w, h, fmt, VK_IMAGE_USAGE_SAMPLED_BIT | cp, writers));
-            for (auto& o : out[s]) FG_VK(make(o, w, h, fmt, VK_IMAGE_USAGE_STORAGE_BIT | cp));
+            for (auto& o : out[s]) FG_VK(make(o, w, h, fmt, rw | cp));
         }
         FG_VK(make(hud, w, h, VK_FORMAT_R16_SFLOAT, rw));
         uint32_t lw = std::max(16u, (uint32_t)(w * flowScale)), lh = std::max(16u, (uint32_t)(h * flowScale));

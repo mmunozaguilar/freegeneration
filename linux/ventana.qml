@@ -483,6 +483,25 @@ ApplicationWindow {
                 Amount { width: parent.width; key: "FG_TARGET_FPS"; name: "Fps que busca Auto" }
                 Toggle { width: parent.width; key: "FG_ADAPTIVE"; on: 2; off: 1; text: "Generar solo los que falten"; note: "El juego va a todo lo que pueda y Auto completa el resto." }
             }
+            Column {
+                width: parent.width; spacing: 8 * win.u; opacity: win.p.FG_INSIDE ? 0.45 : 1; enabled: !win.p.FG_INSIDE
+                Text { text: "Agrandar hasta llenar la pantalla"; color: win.ink; font: win.font }
+                Row {
+                    spacing: 10 * win.u
+                    Repeater {
+                        model: ["No", "Rápido", "Calidad"]
+                        PlainButton {
+                            required property int index
+                            required property string modelData
+                            readonly property bool chosen: win.p.FG_SCALE === index
+                            text: modelData; onClicked: backend.set("FG_SCALE", index)
+                            strong: chosen; checkable: true; autoExclusive: true; checked: chosen
+                            Accessible.role: Accessible.RadioButton; Accessible.name: "Agrandar: " + modelData
+                        }
+                    }
+                }
+                Text { width: parent.width; wrapMode: Text.Wrap; color: win.soft; font.family: win.font.family; font.pixelSize: 13 * win.u; text: "Ponga el juego sin bordes y a menos resolución que la pantalla. Calidad gasta bastante más GPU. Solo por fuera, mejor con mando: el cursor no coincide." }
+            }
             Toggle { width: parent.width; key: "FG_MANGOHUD"; text: "Abrir con MangoHud" }
             Toggle { width: parent.width; key: "FG_FREESYNC"; inverted: true; enabled: !win.p.FG_INSIDE; text: "Apagar FreeSync al interpolar"; note: "Solo por fuera." }
             Row {

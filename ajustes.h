@@ -18,6 +18,7 @@ struct Settings {
     float flow = 0.5f;      // resolución del flujo óptico respecto al juego: 0,25 a 1
     bool perf = false;      // más barato, algo peor
     float ui = 0.5f;        // protección del HUD: 0 nada, 1 máxima
+    int scale = 0;                         // solo Linux por fuera: 0 no, 1 rápido (FSR 1), 2 calidad (CuNNy)
     int adaptive = 0;       // 1: elige el multiplicador entero que más se acerca al objetivo. 2 (solo Linux): el juego va suelto y solo se generan los cuadros que faltan
     int target = 0;         // objetivo de adaptive, en fps; 0 = los Hz de la pantalla
     int limit = 0;          // fps del juego, sin contar los generados; 0 = automático. Solo lo aplica la capa de Linux
@@ -42,6 +43,7 @@ struct Settings {
         else if (is("FG_FREESYNC", 0, 1, true)) freesync = (int)v;
         else if (is("FG_INSIDE", 0, 1, true)) inside = v;
         else if (is("FG_SMOOTH", 0, 1, true)) smooth = v;
+        else if (is("FG_SCALE", 0, 2, true)) scale = (int)v;
         else if (is("FG_LOG", 0, 1, true)) log = v;
         else return false;
         return true;

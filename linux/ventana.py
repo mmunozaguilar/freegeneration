@@ -193,7 +193,7 @@ class Backend(QObject):
                   "FG_FPS_LIMIT": int(number("FG_FPS_LIMIT", 0, 0, 1000)), "FG_ADAPTIVE": int(number("FG_ADAPTIVE", 0, 0, 2)),
                   "FG_TARGET_FPS": int(number("FG_TARGET_FPS", 0, 0, 1000)), "FG_PERFORMANCE": int(number("FG_PERFORMANCE", 0, 0, 1)), "FG_SMOOTH": int(number("FG_SMOOTH", 0, 0, 1)),
                   "FG_FLOW_SCALE": number("FG_FLOW_SCALE", 0.5, 0.25, 1), "FG_UI_THRESHOLD": number("FG_UI_THRESHOLD", 0.5, 0, 1),
-                  "FG_MANGOHUD": int(number("FG_MANGOHUD", 0, 0, 1)), "FG_FREESYNC": int(number("FG_FREESYNC", freesync(), 0, 1))}
+                  "FG_SCALE": int(number("FG_SCALE", 0, 0, 2)), "FG_MANGOHUD": int(number("FG_MANGOHUD", 0, 0, 1)), "FG_FREESYNC": int(number("FG_FREESYNC", freesync(), 0, 1))}
         self.changed.emit()
 
     @pyqtSlot(str, float)
