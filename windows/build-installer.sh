@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Compila freegeneration para Windows x64 (DLL + host.exe) y genera:
+# Compila freegeneration para Windows x64 (DLL + GUI + host.exe) y genera:
 #   dist/freegeneration-setup-x64.exe  (instalador/desinstalador nativo Win32 autocontenido)
 #   dist/freegeneration-windows-x64.zip (paquete portable)
 set -euo pipefail
@@ -18,7 +18,7 @@ mkdir -p "$BUILD" "$DIST"
 
 FLAGS=(-std=c++17 -O2 -s -Wall -Wextra -DUNICODE -D_UNICODE -DNOMINMAX -DWINVER=0x0A00 -D_WIN32_WINNT=0x0A00)
 
-# 1. Recurso de fg.hlsl + DLL + host.exe
+# 1. Recurso de fg.hlsl + DLL + host.exe + freegeneration-gui.exe
 "$RC" -I "$ROOT" "$ROOT/fg.rc" -O coff -o "$BUILD/fg.res"
 "$CXX" "${FLAGS[@]}" -shared -static \
   "$ROOT/dllmain.cpp" "$BUILD/fg.res" \
@@ -30,11 +30,17 @@ FLAGS=(-std=c++17 -O2 -s -Wall -Wextra -DUNICODE -D_UNICODE -DNOMINMAX -DWINVER=
   "$ROOT/host.cpp" "$BUILD/libfreegeneration.a" \
   -o "$BUILD/host.exe"
 
+"$CXX" "${FLAGS[@]}" -mwindows -municode -static \
+  "$ROOT/windows/gui.cpp" \
+  -lcomctl32 -lshell32 -lole32 -luuid \
+  -o "$BUILD/freegeneration-gui.exe"
+
 # 2. Instalador nativo Win32 con los binarios incrustados como recursos RT_RCDATA
 cat > "$BUILD/setup.rc" <<EOF
 101 RCDATA "$BUILD/freegeneration.dll"
 102 RCDATA "$BUILD/host.exe"
 103 RCDATA "$ROOT/README.md"
+104 RCDATA "$BUILD/freegeneration-gui.exe"
 EOF
 "$RC" "$BUILD/setup.rc" -O coff -o "$BUILD/setup.res"
 
@@ -50,6 +56,7 @@ b, readme, out = sys.argv[1:]
 with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as z:
     z.write(f"{b}/freegeneration.dll", "freegeneration/freegeneration.dll")
     z.write(f"{b}/host.exe", "freegeneration/host.exe")
+    z.write(f"{b}/freegeneration-gui.exe", "freegeneration/freegeneration-gui.exe")
     z.write(readme, "freegeneration/README.md")
 PY
 

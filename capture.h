@@ -53,7 +53,7 @@ class Capture {
     Com<Pool> pool;
     Com<ABI::Windows::Graphics::Capture::IGraphicsCaptureSession> session;
     EventRegistrationToken token{};
-    static constexpr auto FORMAT = ABI::Windows::Graphics::DirectX::DirectXPixelFormat_B8G8R8A8UIntNormalized;
+    ABI::Windows::Graphics::DirectX::DirectXPixelFormat pixelFormat = ABI::Windows::Graphics::DirectX::DirectXPixelFormat_B8G8R8A8UIntNormalized;
 
     template <class T> static HRESULT factory(const wchar_t* name, Com<T>& out) {
         HSTRING_HEADER h; HSTRING s;
@@ -68,9 +68,16 @@ class Capture {
 
 public:
     static constexpr DXGI_FORMAT DXGI = DXGI_FORMAT_B8G8R8A8_UNORM;
+    static constexpr DXGI_FORMAT DXGI_HDR = DXGI_FORMAT_R16G16B16A16_FLOAT;
 
-    HRESULT start(ID3D11Device* d3d, HWND target, HANDLE arrived, SIZE& size) {
+    DXGI_FORMAT dxgiFormat() const {
+        return pixelFormat == ABI::Windows::Graphics::DirectX::DirectXPixelFormat_R16G16B16A16Float ? DXGI_HDR : DXGI;
+    }
+
+    HRESULT start(ID3D11Device* d3d, HWND target, HANDLE arrived, SIZE& size, bool hdr = false) {
         using namespace ABI::Windows::Graphics::Capture;
+        using namespace ABI::Windows::Graphics::DirectX;
+        pixelFormat = hdr ? DirectXPixelFormat_R16G16B16A16Float : DirectXPixelFormat_B8G8R8A8UIntNormalized;
         Com<IDXGIDevice> dxgi; Com<IInspectable> insp;
         FG_TRY(d3d->QueryInterface(IID_PPV_ARGS(&dxgi)));
         FG_TRY(CreateDirect3D11DeviceFromDXGIDevice(dxgi.Get(), &insp));
@@ -84,7 +91,13 @@ public:
 
         Com<IDirect3D11CaptureFramePoolStatics2> pools;
         FG_TRY(factory(L"Windows.Graphics.Capture.Direct3D11CaptureFramePool", pools));
-        FG_TRY(pools->CreateFreeThreaded(dev.Get(), FORMAT, 2, sz, &pool));
+        HRESULT hrPool = pools->CreateFreeThreaded(dev.Get(), pixelFormat, 2, sz, &pool);
+        if (FAILED(hrPool) && hdr) {
+            // Si la captura HDR no está soportada en este equipo/sistema, caer de forma limpia a SDR.
+            pixelFormat = DirectXPixelFormat_B8G8R8A8UIntNormalized;
+            hrPool = pools->CreateFreeThreaded(dev.Get(), pixelFormat, 2, sz, &pool);
+        }
+        FG_TRY(hrPool);
         Com<Handler> h; h.Attach(new Arrived(arrived));
         FG_TRY(pool->add_FrameArrived(h.Get(), &token));
         FG_TRY(pool->CreateCaptureSession(item.Get(), &session));
@@ -117,7 +130,7 @@ public:
     }
     void release() { close(current); }
 
-    HRESULT resize(SIZE s) { return pool->Recreate(dev.Get(), FORMAT, 2, SizeI{ (INT32)s.cx, (INT32)s.cy }); }
+    HRESULT resize(SIZE s) { return pool->Recreate(dev.Get(), pixelFormat, 2, SizeI{ (INT32)s.cx, (INT32)s.cy }); }
 
     void stop() {
         if (pool) pool->remove_FrameArrived(token);

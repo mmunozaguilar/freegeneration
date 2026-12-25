@@ -4,8 +4,11 @@
 #include "interpolator.h"
 #include "capture.h"
 #include "ajustes.h"
+#include "windows/scaler.h"
 #include <dwmapi.h>
+#include <dxgi1_4.h>
 #include <dxgi1_5.h>
+#include <dxgi1_6.h>
 #include <d3d10.h>
 #include <algorithm>
 #include <atomic>
@@ -20,19 +23,116 @@ static SRWLOCK g_lock = SRWLOCK_INIT;
 static HANDLE g_thread, g_stop, g_ready;
 static HWND g_target;
 static HRESULT g_result;
+
 // Variables FG_* del proceso que carga la DLL. Las funciones SetX mandan sobre ellas.
 static const Settings g_env = [] {
     Settings s;
-    for (auto n : { "FG_MULTIPLIER", "FG_FLOW_SCALE", "FG_PERFORMANCE", "FG_UI_THRESHOLD", "FG_ADAPTIVE", "FG_TARGET_FPS" })
+    for (auto n : { "FG_MULTIPLIER", "FG_FLOW_SCALE", "FG_PERFORMANCE", "FG_UI_THRESHOLD", "FG_ADAPTIVE", "FG_TARGET_FPS", "FG_SMOOTH", "FG_SCALE" })
         if (const char* v = getenv(n); v && !s.set(n, v)) fprintf(stderr, "freegeneration: %s=%s no vale; uso el de serie\n", n, v);
     return s;
 }();
-static std::atomic<int> g_mult{ g_env.mult };
-static std::atomic<float> g_scale{ g_env.flow };
+
+// FG_HDR opcional: 0 = forzar SDR, 1 = forzar HDR si el monitor/captura lo soportan, -1 = autodetección por monitor.
+static const int g_envHdr = [] {
+    if (const char* v = getenv("FG_HDR")) {
+        if (strcmp(v, "1") == 0) return 1;
+        if (strcmp(v, "0") == 0) return 0;
+        fprintf(stderr, "freegeneration: FG_HDR=%s no vale; uso autodeteccion\n", v);
+    }
+    return -1;
+}();
+
+// Ajustes en vivo (actualizables sin reiniciar la sesión).
+static std::atomic<int>   g_mult{ g_env.mult };
+static std::atomic<float> g_flowScale{ g_env.flow };
+static std::atomic<int>   g_perf{ g_env.perf ? 1 : 0 };
+static std::atomic<float> g_ui{ g_env.ui };
+static std::atomic<int>   g_adaptive{ g_env.adaptive };
+static std::atomic<int>   g_targetFps{ g_env.target };
+static std::atomic<int>   g_smooth{ g_env.smooth ? 1 : 0 };
+static std::atomic<int>   g_scaleMode{ g_env.scale > 0 ? 1 : 0 };
+
+// Estadísticas expuestas vía GetStats.
+static std::atomic<int>   g_statActive{ 0 };
+static std::atomic<float> g_statRealFps{ 0.0f };
+static std::atomic<float> g_statOutFps{ 0.0f };
+static std::atomic<int>   g_statMult{ 1 };
 
 static INT64 now() { // 100 ns
     LARGE_INTEGER c, f; QueryPerformanceCounter(&c); QueryPerformanceFrequency(&f);
     return (INT64)(c.QuadPart * 1e7 / f.QuadPart);
+}
+
+static bool rectIsValid(const RECT& r) { return r.right > r.left && r.bottom > r.top; }
+
+// Obtiene el rectángulo del área cliente en coordenadas de pantalla (sin bordes ni barra de título).
+// Si no está disponible o es inválido, cae a DWMWA_EXTENDED_FRAME_BOUNDS y luego GetWindowRect.
+static bool getWindowFrameRect(HWND hwnd, RECT& out) {
+    if (FAILED(DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &out, sizeof(out))) || !rectIsValid(out)) {
+        if (!GetWindowRect(hwnd, &out)) return false;
+    }
+    return rectIsValid(out);
+}
+
+static bool getClientScreenRect(HWND hwnd, RECT& out) {
+    RECT c{};
+    if (GetClientRect(hwnd, &c) && c.right >= 64 && c.bottom >= 64) {
+        POINT p0{ c.left, c.top }, p1{ c.right, c.bottom };
+        if (ClientToScreen(hwnd, &p0) && ClientToScreen(hwnd, &p1)) {
+            out = { p0.x, p0.y, p1.x, p1.y };
+            return rectIsValid(out);
+        }
+    }
+    return getWindowFrameRect(hwnd, out);
+}
+
+// Busca el adaptador DXGI dueño del monitor donde reside la ventana del juego (útil en portátiles con iGPU + dGPU).
+static ComPtr<IDXGIAdapter1> findAdapterForMonitor(HMONITOR mon, bool& outMonitorHdr) {
+    outMonitorHdr = false;
+    if (!mon) return nullptr;
+    ComPtr<IDXGIFactory1> fac;
+    if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&fac)))) return nullptr;
+
+    ComPtr<IDXGIAdapter1> found;
+    for (UINT ai = 0; ; ai++) {
+        ComPtr<IDXGIAdapter1> ad;
+        if (fac->EnumAdapters1(ai, &ad) == DXGI_ERROR_NOT_FOUND) break;
+        for (UINT oi = 0; ; oi++) {
+            ComPtr<IDXGIOutput> out;
+            if (ad->EnumOutputs(oi, &out) == DXGI_ERROR_NOT_FOUND) break;
+            DXGI_OUTPUT_DESC desc{};
+            if (SUCCEEDED(out->GetDesc(&desc)) && desc.Monitor == mon) {
+                ComPtr<IDXGIOutput6> out6;
+                if (SUCCEEDED(out.As(&out6))) {
+                    DXGI_OUTPUT_DESC1 d1{};
+                    if (SUCCEEDED(out6->GetDesc1(&d1))) {
+                        outMonitorHdr = (d1.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 ||
+                                         d1.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709);
+                    }
+                }
+                found = ad;
+                return found;
+            }
+        }
+    }
+    return nullptr;
+}
+
+static bool monitorUsesHdr(HMONITOR mon) {
+    bool hdr = false;
+    findAdapterForMonitor(mon, hdr);
+    return hdr;
+}
+
+static double queryMonitorRefresh(HWND hwnd) {
+    MONITORINFOEXW mi{}; mi.cbSize = sizeof(mi);
+    DEVMODEW dm{}; dm.dmSize = sizeof(dm);
+    if (GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mi) &&
+        EnumDisplaySettingsW(mi.szDevice, ENUM_CURRENT_SETTINGS, &dm) &&
+        dm.dmDisplayFrequency > 1) {
+        return (double)dm.dmDisplayFrequency;
+    }
+    return 60.0;
 }
 
 struct Engine {
@@ -42,57 +142,177 @@ struct Engine {
     ComPtr<IDXGISwapChain1> swap;
     ComPtr<ID3D11UnorderedAccessView> back;
     std::unique_ptr<Interpolator> ip;
+    FastScaler scaler;
     Capture cap;
     HANDLE arrived = nullptr, timer = nullptr;
-    SIZE size{};
-    float scale = 0;
+
+    SIZE capSize{};       // tamaño de la textura capturada por WGC
+    SIZE srcSize{};       // tamaño efectivo del área cliente (<= capSize)
+    SIZE outSize{};       // tamaño del swapchain (srcSize o monitor si FG_Scale=1)
+    D3D11_BOX cropBox{};  // recorte aplicado dentro de capSize
+    bool hasCrop = false;
+
+    float flowScale = 0;
+    int scaleModeUsed = 0;
+    bool hdrActive = false;
     UINT flags = 0;
     bool visible = false;
 
-    // Estado del ritmo
-    int frames = 0;            // cuadros reales seguidos (hacen falta 2 para interpolar)
-    int step = 0, steps = 0;   // presentaciones hechas y previstas para el cuadro actual
-    int chosen = 1;            // multiplicador en uso
-    double goal = 60;          // fps que busca FG_ADAPTIVE
-    INT64 lastTime = 0, base = 0;
-    double dt = 0;             // duración media de un cuadro real, en 100 ns
+    // Estado del ritmo y telemetría
+    int frames = 0;
+    int chosen = 1;
+    double monitorHz = 60.0;
+    INT64 lastCapTime = 0;
+    INT64 birthTime = 0;
+    double dt100 = 0;     // duración media entre cuadros reales, en 100 ns
+    double latMs = 0;     // latencia media de captura + GPU, en ms
+    FrameMean meanMs;
+    Smoother smoother;
+    Smoother::Out plan[Smoother::MAX]{};
+    int planIdx = 0, planCount = 0;
+    bool usingSmoothPlan = false;
 
-    HRESULT buildSize(SIZE s) {
-        if (s.cx < 64 || s.cy < 64) return E_INVALIDARG;
+    // Modo clásico (sin FG_Smooth ni FG_Adaptive=2)
+    INT64 base = 0;
+    int step = 0, steps = 0;
+
+    // Estadísticas por ventana de tiempo (~0.5 s)
+    INT64 statStart = 0;
+    int statReal = 0, statOut = 0;
+
+    void resetPacing() {
+        frames = 0;
+        planIdx = planCount = 0;
+        step = steps = 0;
+        dt100 = 0;
+        meanMs = {};
+        smoother.live = false;
+        smoother.next = 0;
+        smoother.shift = 0;
+        usingSmoothPlan = false;
+    }
+
+    DXGI_FORMAT swapFormat() const {
+        return hdrActive ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_R8G8B8A8_UNORM;
+    }
+
+    void updateCropFromWindow() {
+        RECT client{}, frame{};
+        hasCrop = false;
+        srcSize = capSize;
+        cropBox = { 0, 0, (UINT)capSize.cx, (UINT)capSize.cy, 0, 1 };
+        if (capSize.cx < 64 || capSize.cy < 64) return;
+        if (!getClientScreenRect(g_target, client) || !getWindowFrameRect(g_target, frame)) return;
+
+        LONG cw = client.right - client.left;
+        LONG ch = client.bottom - client.top;
+        LONG ox = client.left - frame.left;
+        LONG oy = client.top - frame.top;
+        if (cw >= 64 && ch >= 64 && ox >= 0 && oy >= 0 && ox + cw <= capSize.cx && oy + ch <= capSize.cy) {
+            if (ox != 0 || oy != 0 || cw != capSize.cx || ch != capSize.cy) {
+                cropBox = { (UINT)ox, (UINT)oy, 0, (UINT)(ox + cw), (UINT)(oy + ch), 1 };
+                srcSize = { cw, ch };
+                hasCrop = true;
+            }
+        }
+    }
+
+    SIZE computeTargetOutputSize(int scaleMode) const {
+        if (!scaleMode) return srcSize;
+        MONITORINFO mi{}; mi.cbSize = sizeof(mi);
+        if (!GetMonitorInfoW(MonitorFromWindow(g_target, MONITOR_DEFAULTTONEAREST), &mi)) return srcSize;
+        LONG mw = mi.rcMonitor.right - mi.rcMonitor.left;
+        LONG mh = mi.rcMonitor.bottom - mi.rcMonitor.top;
+        if (mw < 64 || mh < 64) return srcSize;
+        double fit = std::min((double)mw / (double)srcSize.cx, (double)mh / (double)srcSize.cy);
+        if (fit > 1.01) return { mw, mh };
+        return srcSize;
+    }
+
+    HRESULT createOrResizeSwap(SIZE targetOut) {
+        if (targetOut.cx < 64 || targetOut.cy < 64) return E_INVALIDARG;
         back.Reset();
-        if (swap) FG_TRY(swap->ResizeBuffers(0, s.cx, s.cy, DXGI_FORMAT_UNKNOWN, flags));
-        else {
+        const DXGI_FORMAT fmt = swapFormat();
+        if (swap) {
+            FG_TRY(swap->ResizeBuffers(0, (UINT)targetOut.cx, (UINT)targetOut.cy, fmt, flags));
+        } else {
             ComPtr<IDXGIDevice1> dx; ComPtr<IDXGIAdapter> ad; ComPtr<IDXGIFactory2> fac; ComPtr<IDXGIFactory5> f5;
             FG_TRY(dev.As(&dx)); FG_TRY(dx->GetAdapter(&ad)); FG_TRY(ad->GetParent(IID_PPV_ARGS(&fac)));
             dx->SetMaximumFrameLatency(1);
             dx->SetGPUThreadPriority(7); // el juego satura la GPU: sin prioridad, los cuadros generados llegan tarde
             BOOL tear = FALSE;
-            if (SUCCEEDED(fac.As(&f5))) f5->CheckFeatureSupport(DXGI_FEATURE_PRESENT_ALLOW_TEARING, &tear, sizeof tear);
+            if (SUCCEEDED(fac.As(&f5))) f5->CheckFeatureSupport(DXGI_FEATURE_PRESENT_ALLOW_TEARING, &tear, sizeof(tear));
             flags = tear ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0;
             DXGI_SWAP_CHAIN_DESC1 d{};
-            d.Width = s.cx; d.Height = s.cy; d.Format = DXGI_FORMAT_R8G8B8A8_UNORM; d.SampleDesc.Count = 1; d.BufferCount = 3;
+            d.Width = (UINT)targetOut.cx; d.Height = (UINT)targetOut.cy;
+            d.Format = fmt; d.SampleDesc.Count = 1; d.BufferCount = 3;
             d.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT | DXGI_USAGE_UNORDERED_ACCESS;
             d.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD; d.Flags = flags;
-            FG_TRY(fac->CreateSwapChainForHwnd(dev.Get(), wnd, &d, nullptr, nullptr, &swap));
+            HRESULT hr = fac->CreateSwapChainForHwnd(dev.Get(), wnd, &d, nullptr, nullptr, &swap);
+            if (FAILED(hr) && hdrActive) {
+                // Si el swapchain HDR falla, volver a SDR sin romper el arranque.
+                hdrActive = false;
+                d.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+                hr = fac->CreateSwapChainForHwnd(dev.Get(), wnd, &d, nullptr, nullptr, &swap);
+            }
+            FG_TRY(hr);
             fac->MakeWindowAssociation(wnd, DXGI_MWA_NO_ALT_ENTER);
+            if (hdrActive) {
+                ComPtr<IDXGISwapChain3> sc3;
+                UINT support = 0;
+                if (SUCCEEDED(swap.As(&sc3)) &&
+                    SUCCEEDED(sc3->CheckColorSpaceSupport(DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709, &support)) &&
+                    (support & DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT)) {
+                    sc3->SetColorSpace1(DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709);
+                }
+            }
         }
         ComPtr<ID3D11Texture2D> bb;
         FG_TRY(swap->GetBuffer(0, IID_PPV_ARGS(&bb)));
         FG_TRY(dev->CreateUnorderedAccessView(bb.Get(), nullptr, &back));
-        size = s;
-        return buildFlow();
+        outSize = targetOut;
+        return S_OK;
     }
 
     HRESULT buildFlow() {
-        scale = g_scale; frames = steps = step = 0;
-        HRSRC r = FindResource(g_dll, MAKEINTRESOURCE(1), RT_RCDATA);
+        flowScale = g_flowScale.load();
+        resetPacing();
+        HRSRC r = FindResourceW(g_dll, MAKEINTRESOURCEW(1), RT_RCDATA);
+        if (!r) return HRESULT_FROM_WIN32(GetLastError());
+        HGLOBAL res = LoadResource(g_dll, r);
+        if (!res) return HRESULT_FROM_WIN32(GetLastError());
+        const char* hlsl = (const char*)LockResource(res);
+        DWORD hlslSize = SizeofResource(g_dll, r);
+        if (!hlsl || !hlslSize) return E_FAIL;
+
         ip.reset(new Interpolator);
-        ip->perf = g_env.perf; ip->hudOpt = 2 * g_env.ui;
-        MONITORINFOEXW mi{}; mi.cbSize = sizeof mi; DEVMODEW dm{}; dm.dmSize = sizeof dm;
-        if (g_env.target) goal = g_env.target;
-        else if (GetMonitorInfoW(MonitorFromWindow(g_target, MONITOR_DEFAULTTONEAREST), &mi) && EnumDisplaySettingsW(mi.szDevice, ENUM_CURRENT_SETTINGS, &dm) && dm.dmDisplayFrequency > 1)
-            goal = dm.dmDisplayFrequency;
-        return ip->init(dev.Get(), size.cx, size.cy, Capture::DXGI, scale, (const char*)LockResource(LoadResource(g_dll, r)), SizeofResource(g_dll, r));
+        ip->perf = g_perf.load() != 0;
+        ip->hudOpt = 2.0f * g_ui.load();
+        monitorHz = queryMonitorRefresh(g_target);
+        return ip->init(dev.Get(), (UINT)srcSize.cx, (UINT)srcSize.cy, cap.dxgiFormat(), flowScale, hlsl, hlslSize);
+    }
+
+    HRESULT buildSize(SIZE newCapSize) {
+        if (newCapSize.cx < 64 || newCapSize.cy < 64) return E_INVALIDARG;
+        capSize = newCapSize;
+        updateCropFromWindow();
+        scaleModeUsed = g_scaleMode.load();
+        SIZE desiredOut = computeTargetOutputSize(scaleModeUsed);
+        FG_TRY(createOrResizeSwap(desiredOut));
+        if (scaleModeUsed && (outSize.cx > srcSize.cx || outSize.cy > srcSize.cy)) {
+            HRESULT hrScale = scaler.init(dev.Get(), (UINT)srcSize.cx, (UINT)srcSize.cy,
+                                          (UINT)outSize.cx, (UINT)outSize.cy,
+                                          hdrActive ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_R8G8B8A8_UNORM,
+                                          hdrActive);
+            if (FAILED(hrScale)) {
+                scaler.reset();
+                scaleModeUsed = 0;
+                FG_TRY(createOrResizeSwap(srcSize));
+            }
+        } else {
+            scaler.reset();
+        }
+        return buildFlow();
     }
 
     HRESULT init() {
@@ -106,12 +326,32 @@ struct Engine {
         timer = CreateWaitableTimerExW(nullptr, nullptr, 2 /* CREATE_WAITABLE_TIMER_HIGH_RESOLUTION */, TIMER_ALL_ACCESS);
         if (!timer) timer = CreateWaitableTimerW(nullptr, FALSE, nullptr);
         if (!arrived || !timer) return HRESULT_FROM_WIN32(GetLastError());
-        // shortcut: usa la GPU predeterminada; en portátiles con dos GPU habría que elegir la del monitor del juego
-        FG_TRY(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT, nullptr, 0, D3D11_SDK_VERSION, &dev, nullptr, &ctx));
+
+        // Elegir la GPU asociada al monitor donde está el juego (portátiles con dos GPUs).
+        HMONITOR mon = MonitorFromWindow(g_target, MONITOR_DEFAULTTONEAREST);
+        bool monHdr = false;
+        ComPtr<IDXGIAdapter1> adapter = findAdapterForMonitor(mon, monHdr);
+        HRESULT hrDev = E_FAIL;
+        if (adapter) {
+            hrDev = D3D11CreateDevice(adapter.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr,
+                                      D3D11_CREATE_DEVICE_BGRA_SUPPORT, nullptr, 0, D3D11_SDK_VERSION,
+                                      &dev, nullptr, &ctx);
+        }
+        if (FAILED(hrDev)) {
+            FG_TRY(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr,
+                                     D3D11_CREATE_DEVICE_BGRA_SUPPORT, nullptr, 0, D3D11_SDK_VERSION,
+                                     &dev, nullptr, &ctx));
+            monHdr = monitorUsesHdr(mon);
+        }
+
         ComPtr<ID3D10Multithread> mt; // la captura usa el dispositivo desde un hilo de Windows
         if (SUCCEEDED(dev.As(&mt))) mt->SetMultithreadProtected(TRUE);
+
+        const bool wantHdr = (g_envHdr == 1) || (g_envHdr == -1 && monHdr);
         SIZE s{};
-        FG_TRY(cap.start(dev.Get(), g_target, arrived, s));
+        FG_TRY(cap.start(dev.Get(), g_target, arrived, s, wantHdr));
+        hdrActive = (cap.dxgiFormat() == Capture::DXGI_HDR);
+        statStart = now();
         return buildSize(s);
     }
 
@@ -119,59 +359,185 @@ struct Engine {
         if (v == visible) return;
         visible = v;
         ShowWindow(wnd, v ? SW_SHOWNOACTIVATE : SW_HIDE);
+        if (!v) g_statActive = 0;
     }
 
-    // Sigue al juego. Devuelve false si no es la ventana activa: entonces no se dibuja nada encima.
+    // Sigue al área cliente del juego (o al monitor completo cuando escala).
+    // Devuelve false si no es la ventana activa: entonces no se dibuja nada encima.
     bool follow() {
         HWND fg = GetForegroundWindow(); // NULL un instante mientras Windows cambia de ventana: no cuenta
-        if ((fg && fg != g_target && fg != wnd) || IsIconic(g_target)) { setVisible(false); frames = steps = step = 0; return false; }
-        RECT r, own;
-        if (FAILED(DwmGetWindowAttribute(g_target, DWMWA_EXTENDED_FRAME_BOUNDS, &r, sizeof r))) GetWindowRect(g_target, &r);
-        r.right = r.left + size.cx; r.bottom = r.top + size.cy;
+        if ((fg && fg != g_target && fg != wnd) || IsIconic(g_target)) {
+            setVisible(false);
+            resetPacing();
+            return false;
+        }
+        RECT r{}, own{};
+        if (scaler.isReady()) {
+            MONITORINFO mi{}; mi.cbSize = sizeof(mi);
+            if (!GetMonitorInfoW(MonitorFromWindow(g_target, MONITOR_DEFAULTTONEAREST), &mi)) return true;
+            r = mi.rcMonitor;
+        } else {
+            if (!getClientScreenRect(g_target, r)) return true;
+        }
+        r.right = r.left + outSize.cx;
+        r.bottom = r.top + outSize.cy;
         GetWindowRect(wnd, &own);
-        if (!EqualRect(&r, &own)) SetWindowPos(wnd, HWND_TOPMOST, r.left, r.top, size.cx, size.cy, SWP_NOACTIVATE);
+        if (!EqualRect(&r, &own)) {
+            SetWindowPos(wnd, HWND_TOPMOST, r.left, r.top, outSize.cx, outSize.cy, SWP_NOACTIVATE);
+        }
         return true;
     }
 
+    void updateStats(bool didReal, bool didOut) {
+        if (didReal) statReal++;
+        if (didOut) statOut++;
+        INT64 tNow = now();
+        double elapsedSec = (tNow - statStart) / 1e7;
+        if (elapsedSec >= 0.5) {
+            g_statRealFps = (float)(statReal / elapsedSec);
+            g_statOutFps = (float)(statOut / elapsedSec);
+            g_statMult = chosen;
+            g_statActive = visible ? 1 : 0;
+            statReal = 0;
+            statOut = 0;
+            statStart = tNow;
+        }
+    }
+
+    void renderAndPresent(float t) {
+        ID3D11UnorderedAccessView* targetUav = scaler.isReady() ? scaler.inputUav() : back.Get();
+        ip->render(t, targetUav);
+        if (scaler.isReady()) scaler.apply(back.Get());
+    }
+
     HRESULT onFrame() {
-        ComPtr<ID3D11Texture2D> tex; SIZE s; INT64 time;
-        HRESULT hr = cap.latest(tex, s, time);
+        ComPtr<ID3D11Texture2D> tex; SIZE s{}; INT64 capTime = 0;
+        HRESULT hr = cap.latest(tex, s, capTime);
         if (hr != S_OK) return hr;
-        if (s.cx != size.cx || s.cy != size.cy) { // el siguiente cuadro ya llega con el tamaño nuevo
+        if (s.cx != capSize.cx || s.cy != capSize.cy) { // el siguiente cuadro ya llega con el tamaño nuevo
             tex.Reset(); cap.release();
             if (s.cx < 64 || s.cy < 64) return S_FALSE;
             FG_TRY(cap.resize(s));
             return buildSize(s);
         }
-        if (scale != g_scale) FG_TRY(buildFlow());
+
+        // Cambios en vivo desde la GUI / API externa
+        const int wantScale = g_scaleMode.load() > 0 ? 1 : 0;
+        if (wantScale != scaleModeUsed) {
+            tex.Reset(); cap.release();
+            return buildSize(capSize);
+        }
+        if (std::fabs(flowScale - g_flowScale.load()) > 1e-4f) {
+            FG_TRY(buildFlow());
+        }
+        ip->perf = g_perf.load() != 0;
+        ip->hudOpt = 2.0f * g_ui.load();
+
+        // Actualizar recorte del área cliente si el usuario movió/cambió el borde de la ventana
+        SIZE oldSrc = srcSize;
+        updateCropFromWindow();
+        if (srcSize.cx != oldSrc.cx || srcSize.cy != oldSrc.cy) {
+            tex.Reset(); cap.release();
+            return buildSize(capSize);
+        }
+
         if (!follow()) { cap.release(); return S_FALSE; }
 
-        ip->push(tex.Get());
+        const INT64 t0 = now();
+        ip->push(tex.Get(), hasCrop ? &cropBox : nullptr);
         tex.Reset(); cap.release();
-        double d = double(time - lastTime);
-        lastTime = time;
-        bool steady = ++frames > 1 && d > 0 && d < 1e6; // parones de más de 100 ms: no se interpola
-        if (!steady) dt = 0;
-        else dt = dt > 0 && std::fabs(d - dt) < dt * 0.5 ? dt + (d - dt) * 0.2 : d;
-        if (steady) chosen = g_env.adaptive ? adaptiveMultiplier(dt / 1e7 * goal, chosen) : g_mult.load();
-        base = now(); step = 0; steps = steady ? chosen : 1;
+        const INT64 t1 = now();
+
+        if (!birthTime) birthTime = capTime;
+        const double d100 = double(capTime - lastCapTime);
+        lastCapTime = capTime;
+        const bool steady = ++frames > 1 && d100 > 0 && d100 < 1e6; // parones > 100 ms: no se interpola
+        const double gapMs = d100 / 1e4;
+        if (!steady) {
+            dt100 = 0;
+            meanMs = {};
+        } else {
+            dt100 = dt100 > 0 && std::fabs(d100 - dt100) < dt100 * 0.5 ? dt100 + (d100 - dt100) * 0.2 : d100;
+            meanMs.add(gapMs);
+        }
+
+        const int cfgTarget = g_targetFps.load();
+        const int cfgAdapt = g_adaptive.load();
+        const double hz = monitorHz > 1.0 ? monitorHz : queryMonitorRefresh(g_target);
+        const double goalFps = cfgTarget > 0 ? (double)cfgTarget : hz;
+        const double goalMs = goalFps > 0 ? 1000.0 / goalFps : 0.0;
+        const double refreshMs = hz > 1.0 ? 1000.0 / hz : 0.0;
+        const bool fill = (cfgAdapt == 2 && goalMs > 0.0);
+
+        if (steady) {
+            const double ratio = goalMs > 0.0 ? (meanMs.value / goalMs) : 1.0;
+            if (fill) chosen = 1 + fillGaps(ratio, chosen > 1);
+            else if (cfgAdapt == 1 && goalMs > 0.0) chosen = adaptiveMultiplier(ratio, chosen);
+            else chosen = g_mult.load();
+        } else {
+            chosen = 1;
+        }
+        g_statMult = chosen;
+
+        // Latencia estimada del procesado de este cuadro
+        const double curLat = std::max(0.0, (t1 - t0) / 1e4);
+        latMs += (curLat - latMs) * (latMs == 0.0 ? 1.0 : (curLat > latMs ? 0.3 : 0.05));
+
+        updateStats(true, false);
+
+        const bool wantSmooth = (g_smooth.load() != 0 || fill) && chosen > 1;
+        if (wantSmooth) {
+            usingSmoothPlan = true;
+            const double atMs = (capTime - birthTime) / 1e4;
+            const double paceMs = fill ? std::max(goalMs, refreshMs) : 0.0;
+            planCount = smoother.plan(atMs, latMs, chosen, refreshMs, plan, paceMs);
+            planIdx = 0;
+        } else {
+            usingSmoothPlan = false;
+            smoother.live = false;
+            smoother.next = 0;
+            smoother.shift = 0;
+            base = t1;
+            step = 0;
+            steps = steady ? chosen : 1;
+        }
         return present();
     }
 
-    // Reparte los cuadros: generado en base, base + dt/M, ... y el real al final (base + dt·(M-1)/M).
     HRESULT present() {
+        if (usingSmoothPlan) {
+            const double nowRelMs = (now() - birthTime) / 1e4;
+            while (planIdx < planCount) {
+                const double waitMs = plan[planIdx].at - nowRelMs;
+                if (waitMs > 0.05) { // > 50 µs
+                    LARGE_INTEGER due; due.QuadPart = -(INT64)(waitMs * 1e4);
+                    SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE);
+                    return S_OK;
+                }
+                const float t = plan[planIdx++].t;
+                renderAndPresent(t);
+                HRESULT hr = swap->Present(0, flags ? DXGI_PRESENT_ALLOW_TEARING : 0);
+                if (FAILED(hr)) return hr;
+                setVisible(true);
+                updateStats(false, true);
+            }
+            return S_OK;
+        }
+
+        // Modo clásico: reparte los cuadros uniformemente dentro del intervalo dt100.
         while (step < steps) {
-            INT64 wait = base + (INT64)(dt * step / steps) - now();
+            INT64 wait = base + (INT64)(dt100 * step / steps) - now();
             if (wait > 500) { // más de 50 µs
                 LARGE_INTEGER due; due.QuadPart = -wait;
                 SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE);
                 return S_OK;
             }
             step++;
-            ip->render((float)step / steps, back.Get());
+            renderAndPresent((float)step / steps);
             HRESULT hr = swap->Present(0, flags ? DXGI_PRESENT_ALLOW_TEARING : 0);
             if (FAILED(hr)) return hr;
             setVisible(true);
+            updateStats(false, true);
         }
         return S_OK;
     }
@@ -184,7 +550,10 @@ struct Engine {
             HRESULT hr = S_OK;
             if (w == WAIT_OBJECT_0 + 1) hr = onFrame(); // un cuadro nuevo anula lo que quedara del anterior
             else if (w == WAIT_OBJECT_0 + 2) hr = follow() ? present() : S_OK;
-            else if (w == WAIT_TIMEOUT) follow();
+            else if (w == WAIT_TIMEOUT) {
+                follow();
+                updateStats(false, false);
+            }
             else if (w == WAIT_FAILED) return HRESULT_FROM_WIN32(GetLastError());
             for (MSG m; PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE);) DispatchMessageW(&m);
             if (FAILED(hr)) return hr; // p. ej. controlador reiniciado: se quita el overlay y el juego sigue
@@ -192,6 +561,11 @@ struct Engine {
     }
 
     ~Engine() {
+        g_statActive = 0;
+        g_statRealFps = 0.0f;
+        g_statOutFps = 0.0f;
+        g_statMult = 1;
+        scaler.reset();
         cap.stop();
         if (wnd) DestroyWindow(wnd);
         UnregisterClassW(L"FreegenerationOverlay", g_dll);
@@ -221,6 +595,9 @@ static void stopLocked() {
     WaitForSingleObject(g_thread, INFINITE);
     CloseHandle(g_thread); CloseHandle(g_stop); CloseHandle(g_ready);
     g_thread = nullptr;
+    g_statActive = 0;
+    g_statRealFps = 0.0f;
+    g_statOutFps = 0.0f;
 }
 
 #define FG_API extern "C" __declspec(dllexport)
@@ -255,7 +632,33 @@ FG_API HRESULT Init() {
 FG_API void SetMultiplier(int m) { g_mult = std::min(std::max(m, 1), 4); }
 
 // Resolución del flujo óptico respecto al juego: 0,25 a 1.
-FG_API void SetFlowScale(float s) { if (s == s) g_scale = std::min(std::max(s, 0.25f), 1.0f); }
+FG_API void SetFlowScale(float s) { if (s == s) g_flowScale = std::min(std::max(s, 0.25f), 1.0f); }
+
+// Modo rendimiento: 0 normal, 1 rápido.
+FG_API void SetPerformance(int p) { g_perf = p ? 1 : 0; }
+
+// Protección del HUD: 0 a 1.
+FG_API void SetUiThreshold(float u) { if (u == u) g_ui = std::min(std::max(u, 0.0f), 1.0f); }
+
+// Modo adaptativo: 0 fijo, 1 adaptativo entero, 2 rellenar hasta objetivo.
+FG_API void SetAdaptive(int a) { g_adaptive = std::min(std::max(a, 0), 2); }
+
+// Objetivo de FPS para modos adaptativos (0 = Hz de la pantalla).
+FG_API void SetTargetFps(int fps) { g_targetFps = std::min(std::max(fps, 0), 1000); }
+
+// Suavizado de ritmo (FG_Smooth): 0 apagado, 1 encendido.
+FG_API void SetSmooth(int s) { g_smooth = s ? 1 : 0; }
+
+// Escalado rápido (FG_Scale): 0 no, 1 rápido (Lanczos3 + RCAS).
+FG_API void SetScale(int s) { g_scaleMode = s > 0 ? 1 : 0; }
+
+// Estado y métricas actuales del motor en vivo.
+FG_API void GetStats(int* active, float* realFps, float* outFps, int* mult) {
+    if (active)  *active  = g_statActive.load();
+    if (realFps) *realFps = g_statRealFps.load();
+    if (outFps)  *outFps  = g_statOutFps.load();
+    if (mult)    *mult    = g_statMult.load();
+}
 
 // Llámela antes de FreeLibrary, nunca desde un DllMain.
 FG_API void Shutdown() {
