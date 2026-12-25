@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 # Ventana de ajustes (el aspecto está en ventana.qml): un perfil por juego en ~/.config/freegeneration/perfiles, que lee el lanzador «freegeneration».
-import json, os, re, shutil, sqlite3, struct, subprocess, sys, tempfile, zlib
+import fcntl, json, os, re, shutil, signal, socket, sqlite3, struct, subprocess, sys, tempfile, zlib
 from pathlib import Path
-from PyQt6.QtCore import QObject, QTimer, QUrl, pyqtProperty, pyqtSignal, pyqtSlot
+from PyQt6.QtCore import QObject, QSocketNotifier, QTimer, QUrl, pyqtProperty, pyqtSignal, pyqtSlot
 from PyQt6.QtGui import QColor, QGuiApplication, QIcon, QImage, QSurfaceFormat
 from PyQt6.QtQml import QQmlApplicationEngine
 
@@ -260,6 +260,7 @@ class Backend(QObject):
     def __init__(self, steam=HOME / ".local/share/Steam", extra=True, screens=None):
         super().__init__()
         self.key, self.p, self._message, self._live, self._hz, self._window_hz, self._selected_screen = "", {}, "", {}, 0, 0, 0
+        self._paused, self._log_touched = False, False
         games = steam_games(steam)
         self.lines = {k: line for k, (_, line, _) in games.items()}
         self.dirs = {k: where for k, (_, _, where) in games.items()}
@@ -304,7 +305,10 @@ class Backend(QObject):
             try: fps = (CACHE / "fps").read_text().strip()
             except OSError: pass
         live = {"key": key or "", "fps": fps, "why": why_not(fps) if key else ""}
-        if live != self._live: self._live = live; self.told.emit()
+        paused = (CACHE / "parado").exists() or (bool(key) and fps == "apagado")
+        if live != self._live or paused != self._paused:
+            self._live, self._paused = live, paused
+            self.told.emit()
 
     @pyqtSlot(int)
     def pick(self, i):
@@ -332,7 +336,9 @@ class Backend(QObject):
                   "FG_FPS_LIMIT": int(number("FG_FPS_LIMIT", 0, 0, 1000)), "FG_ADAPTIVE": int(number("FG_ADAPTIVE", 0, 0, 2, ("true", "false"))),
                   "FG_TARGET_FPS": int(number("FG_TARGET_FPS", 0, 0, 1000)), "FG_PERFORMANCE": int(number("FG_PERFORMANCE", 0, 0, 1, ("true", "false"))), "FG_SMOOTH": int(number("FG_SMOOTH", 0, 0, 1, ("true", "false"))),
                   "FG_FLOW_SCALE": number("FG_FLOW_SCALE", 0.5, 0.25, 1), "FG_UI_THRESHOLD": number("FG_UI_THRESHOLD", 0.5, 0, 1),
-                  "FG_SCALE": int(number("FG_SCALE", 0, 0, 2, ("no", "rapido", "rápido", "calidad"))), "FG_MANGOHUD": int(number("FG_MANGOHUD", 0, 0, 1, ("true", "false"))), "FG_FREESYNC": int(number("FG_FREESYNC", freesync(), 0, 1, ("true", "false")))}
+                  "FG_SCALE": int(number("FG_SCALE", 0, 0, 2, ("no", "rapido", "rápido", "calidad"))), "FG_MANGOHUD": int(number("FG_MANGOHUD", 0, 0, 1, ("true", "false"))), "FG_FREESYNC": int(number("FG_FREESYNC", freesync(), 0, 1, ("true", "false"))),
+                  "FG_LOG": int(number("FG_LOG", 0, 0, 1, ("true", "false")))}
+        self._log_touched = False
         self.changed.emit()
 
     @pyqtSlot(str, float)
@@ -340,6 +346,7 @@ class Backend(QObject):
         value = round(value, 2) if name in ("FG_FLOW_SCALE", "FG_UI_THRESHOLD") else int(value)
         if self.p[name] == value: return
         self.p[name] = value
+        if name == "FG_LOG": self._log_touched = True
         self.changed.emit(); self.timer.start()
 
     def values(self): return {k: "auto" if k == "FG_TARGET_FPS" and not v else str(v) for k, v in self.p.items()}
@@ -351,8 +358,12 @@ class Backend(QObject):
         old, new = load(self.key), self.values()
         if old.get("FG_INSIDE", "").strip().lower() == "solo" and self.p["FG_INSIDE"] == 1: new["FG_INSIDE"] = "solo"  # conserva «solo» salvo si se apaga
         if "FG_FREESYNC" not in old and self.p["FG_FREESYNC"] == freesync(): del new["FG_FREESYNC"]  # sin tocarlo, sigue al ajuste general
-        try: save(self.key, old | new)  # conserva lo que la ventana no enseña, como FG_LOG
+        if not self._log_touched:
+            if "FG_LOG" in old: new["FG_LOG"] = old["FG_LOG"]
+            else: new.pop("FG_LOG", None)
+        try: save(self.key, old | new)  # conserva lo que la ventana no enseña si no se tocó
         except OSError as e: self.say(f"No se pudo guardar: {e}"); return
+        self._log_touched = False
         self.changed.emit()
         self.apply("Guardado")
 
@@ -375,6 +386,56 @@ class Backend(QObject):
         QGuiApplication.clipboard().setText(LINE)
         self.say("Línea copiada. Péguela en Steam: Propiedades del juego, Opciones de lanzamiento.")
 
+    @pyqtSlot()
+    def togglePause(self):
+        flag = CACHE / "parado"
+        if (CACHE / "dentro").exists():
+            try:
+                if flag.exists():
+                    flag.unlink(missing_ok=True)
+                    self._paused = False
+                    self.say("Interpolación reanudada.")
+                else:
+                    CACHE.mkdir(parents=True, exist_ok=True)
+                    flag.touch()
+                    self._paused = True
+                    self.say("Interpolación pausada.")
+            except OSError as e:
+                self.say(f"No se pudo alternar pausa: {e}")
+                return
+            self.told.emit()
+            return
+        if not running():
+            self.say("No hay ningún juego abierto con freegeneration.")
+            return
+        want_pause = not self._paused
+        try:
+            if want_pause:
+                CACHE.mkdir(parents=True, exist_ok=True)
+                flag.touch()
+            else:
+                flag.unlink(missing_ok=True)
+        except OSError as e:
+            self.say(f"No se pudo alternar pausa: {e}")
+            return
+        env = {k: v for k, v in os.environ.items() if not k.upper().startswith("FG_")}
+        overrides = {"FG_MULTIPLIER": "1", "FG_ADAPTIVE": "0"} if want_pause else {k: v for k, v in self.values().items() if k not in ONLY_AT_START}
+        if Path(COMMAND).exists():
+            r = subprocess.run([COMMAND], env=env | overrides, capture_output=True, text=True)
+            if r.returncode != 0:
+                self.say(f"No se pudo alternar pausa: {r.stderr.strip()}")
+                return
+        self._paused = want_pause
+        self.say("Interpolación pausada." if want_pause else "Interpolación reanudada.")
+        self.told.emit()
+
+    @pyqtSlot()
+    def openFull(self):
+        self.flush()
+        script = str(Path(__file__).resolve())
+        subprocess.Popen([sys.executable, script], start_new_session=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        QGuiApplication.quit()
+
     @pyqtProperty("QVariantList", notify=listed)
     def games(self): return [{k: g[k] for k in ("key", "name", "cover", "source")} for g in self._games]
 
@@ -396,6 +457,9 @@ class Backend(QObject):
 
     @pyqtProperty("QVariantMap", notify=told)
     def live(self): return self._live
+
+    @pyqtProperty(bool, notify=told)
+    def paused(self): return self._paused
 
     @pyqtProperty(str, notify=told)
     def message(self): return self._message
@@ -453,10 +517,32 @@ class Backend(QObject):
         return {"ok": True, "text": "Steam ya abre este juego con freegeneration."}
 
 
-def show(backend):
+def hud_lock():
+    """Lockfile de instancia única para --hud. Si ya hay otro HUD abierto, le envía SIGTERM y devuelve None."""
+    base = Path(os.environ.get("XDG_RUNTIME_DIR") or "/tmp")
+    path = base / "freegeneration-hud.pid"
+    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        try:
+            pid = int(os.read(fd, 32).decode(errors="ignore").strip())
+            if pid > 1 and pid != os.getpid():
+                os.kill(pid, signal.SIGTERM)
+        except (OSError, ValueError):
+            pass
+        os.close(fd)
+        return None
+    os.ftruncate(fd, 0)
+    os.write(fd, f"{os.getpid()}\n".encode())
+    return fd
+
+
+def show(backend, hud=False):
     engine = QQmlApplicationEngine()
     engine.rootContext().setContextProperty("backend", backend)
-    engine.load(QUrl.fromLocalFile(str(Path(__file__).resolve().with_name("ventana.qml"))))
+    qml = "hud.qml" if hud else "ventana.qml"
+    engine.load(QUrl.fromLocalFile(str(Path(__file__).resolve().with_name(qml))))
     if engine.rootObjects():
         win = engine.rootObjects()[0]
         sync = lambda s=None: backend.setScreenHz((s or win.screen()).refreshRate() if (s or win.screen()) else 0)
@@ -465,11 +551,30 @@ def show(backend):
 
 
 if __name__ == "__main__":
-    f = QSurfaceFormat.defaultFormat(); f.setSamples(4); f.setStencilBufferSize(8); QSurfaceFormat.setDefaultFormat(f)  # cortes inclinados sin dientes
+    hud = "--hud" in sys.argv[1:]
+    lock_fd = hud_lock() if hud else None
+    if hud and lock_fd is None:
+        sys.exit(0)
+    if not hud:
+        f = QSurfaceFormat.defaultFormat(); f.setSamples(4); f.setStencilBufferSize(8); QSurfaceFormat.setDefaultFormat(f)  # cortes inclinados sin dientes
     app = QGuiApplication(sys.argv)
-    app.setApplicationName("freegeneration"); app.setDesktopFileName("freegeneration-ajustes"); app.setWindowIcon(QIcon.fromTheme("video-display"))
+    app.setApplicationName("freegeneration"); app.setDesktopFileName("freegeneration-hud" if hud else "freegeneration-ajustes"); app.setWindowIcon(QIcon.fromTheme("video-display"))
+    sig_notifier = sig_rs = sig_ws = None
+    if hud:
+        sig_rs, sig_ws = socket.socketpair()
+        sig_rs.setblocking(False); sig_ws.setblocking(False)
+        old_wakeup = signal.set_wakeup_fd(sig_ws.fileno(), warn_on_full_buffer=False)
+        signal.signal(signal.SIGTERM, lambda *_: None)
+        sig_notifier = QSocketNotifier(sig_rs.fileno(), QSocketNotifier.Type.Read, app)
+        sig_notifier.activated.connect(lambda: (sig_rs.recv(1024), app.quit()))
     backend = Backend(); app.aboutToQuit.connect(backend.flush)
-    engine = show(backend)
+    engine = show(backend, hud=hud)
     code = app.exec() if engine.rootObjects() else 1
     del engine  # antes que el backend, o el QML se queja al cerrar
+    if sig_notifier is not None:
+        sig_notifier.setEnabled(False)
+        signal.set_wakeup_fd(old_wakeup)
+        sig_rs.close(); sig_ws.close()
+    if lock_fd is not None:
+        os.close(lock_fd)
     sys.exit(code)

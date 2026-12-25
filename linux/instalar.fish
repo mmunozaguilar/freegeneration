@@ -4,7 +4,9 @@ set -l lib ~/.local/lib/freegeneration
 set -l bin ~/.local/bin/freegeneration
 set -l app ~/.local/share/applications/freegeneration.desktop # KWin solo deja capturar a programas declarados aquí
 set -l menu ~/.local/share/applications/freegeneration-ajustes.desktop # la ventana de ajustes, en el menú
+set -l hudmenu ~/.local/share/applications/freegeneration-hud.desktop # el menú HUD flotante
 set -l key ~/.local/share/kglobalaccel/freegeneration.desktop # atajo de teclado
+set -l hudkey ~/.local/share/kglobalaccel/freegeneration-hud.desktop # atajo de teclado del HUD
 function soltar -a app # KDE no suelta en caliente el atajo de un .desktop borrado: hay que quitárselo
     busctl --user call org.kde.kglobalaccel /kglobalaccel org.kde.KGlobalAccel unregister ss $app.desktop _launch >/dev/null 2>&1
     kbuildsycoca6 --noincremental >/dev/null 2>&1
@@ -16,9 +18,10 @@ end
 set -l capas ~/.local/share/vulkan/implicit_layer.d
 rm -f $capas/{interpolador,freegeneration}.json
 if test "$argv[1]" = quitar
-    rm -rf $lib $bin $app $key $menu
+    rm -rf $lib $bin $app $key $menu $hudmenu $hudkey
     test -L ~/.local/bin/interpolador; and rm ~/.local/bin/interpolador
     soltar freegeneration
+    soltar freegeneration-hud
     echo "Quitado. Los perfiles de los juegos siguen en ~/.config/freegeneration."
     exit
 end
@@ -28,12 +31,14 @@ cmake -S $src -B $build >/dev/null; and cmake --build $build -j --target fuera f
 rm -rf $lib
 mkdir -p $lib (path dirname $bin $app $key); or exit 1
 install -m755 $build/fuera $build/libfreegeneration_capa.so $lib/; or exit 1
-install -m644 $src/ventana.py $src/ventana.qml $src/escala/LICENCIA-*.txt $lib/; or exit 1
+install -m644 $src/ventana.py $src/ventana.qml $src/hud.qml $src/escala/LICENCIA-*.txt $lib/; or exit 1
 install -m755 $src/freegeneration $bin; or exit 1
 string replace @BIN@ $bin <$src/freegeneration-ajustes.desktop.in >$menu; or exit 1
+string replace @BIN@ $bin <$src/freegeneration-hud.desktop.in >$hudmenu; or exit 1
 python3 -c "import PyQt6.QtQuick" 2>/dev/null; or echo "La ventana de ajustes necesita PyQt6 con QtQuick (en Arch, python-pyqt6 y qt6-declarative). Lo demás funciona sin él." >&2
 string replace @LIB@ $lib <$src/freegeneration.desktop.in >$app; or exit 1
 cp $app $key; or exit 1
+cp $hudmenu $hudkey; or exit 1
 mkdir -p $capas; and string replace @LIB@ $lib/libfreegeneration_capa.so <$src/freegeneration.json.in >$capas/freegeneration.json; or exit 1 # dormida salvo que el lanzador elija ir por dentro
 # Antes se llamaba «interpolador»: pasa sus ajustes, quita su atajo y deja el nombre viejo como enlace para la línea de Steam
 if test -d ~/.local/lib/interpolador
@@ -50,4 +55,4 @@ if string match -qi '*kde*' "$XDG_CURRENT_DESKTOP"
     busctl --user call org.kde.kglobalaccel /component/freegeneration_desktop org.kde.kglobalaccel.Component allShortcutInfos >/dev/null 2>&1
     or echo "KDE aún no reconoce Ctrl+Alt+S: cierre la sesión y vuelva a entrar." >&2
 end
-echo "Listo. Con «freegeneration %command%» en Steam se enciende solo; Ctrl+Alt+S apaga y enciende (en KDE). Ajustes: freegeneration --help"
+echo "Listo. Con «freegeneration %command%» en Steam se enciende solo; Ctrl+Alt+S apaga y enciende, Ctrl+Alt+O abre el HUD (en KDE). Ajustes: freegeneration --help"

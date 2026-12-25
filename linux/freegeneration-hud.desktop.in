@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=freegeneration HUD
+Comment=Abre o cierra el menú HUD de freegeneration
+Exec=@BIN@ hud
+Icon=video-display
+NoDisplay=true
+StartupNotify=false
+X-KDE-Shortcuts=Ctrl+Alt+O

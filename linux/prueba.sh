@@ -112,6 +112,15 @@ l SteamGameId=0 ./freegeneration game-performance gamemoderun true; es "salta en
 l SteamGameId=0 ./freegeneration gamescope -W 2560 -H 1440 -- env FOO=1 /usr/bin/true; es "salta gamescope y env" "$(cut -d' ' -f2 "$t/.cache/freegeneration/juego")" true
 l FG_MangoHud=1 ./freegeneration; es "FG_MangoHud solo al abrir" "$r" 2
 
+# Subcomando hud (--in-game, FG_HUD_INGAME=1 y sin entorno gráfico)
+rm -f "$t/.cache/freegeneration/hud-toggle"
+l ./freegeneration hud --in-game; es "hud --in-game crea hud-toggle" "$r $(test -e "$t/.cache/freegeneration/hud-toggle" && echo si || echo no)" "0 si"
+rm -f "$t/.cache/freegeneration/hud-toggle"
+l FG_HUD_INGAME=1 DISPLAY=:0 ./freegeneration hud; es "FG_HUD_INGAME=1 hud crea hud-toggle" "$r $(test -e "$t/.cache/freegeneration/hud-toggle" && echo si || echo no)" "0 si"
+rm -f "$t/.cache/freegeneration/hud-toggle"
+l ./freegeneration hud; es "hud sin DISPLAY/WAYLAND crea hud-toggle" "$r $(test -e "$t/.cache/freegeneration/hud-toggle" && echo si || echo no)" "0 si"
+python3 -m py_compile ventana.py || { mal=1; echo "MAL py_compile ventana.py"; }
+
 if python3 -c 'import PyQt6.QtQuick' 2>/dev/null; then # la ventana, sin mostrarla, contra un Steam de mentira
   st=$t/.local/share/Steam; mkdir -p "$st/steamapps" "$st/userdata/1/config" "$t/.local/bin"; cp freegeneration "$t/.local/bin/"
   printf '"libraryfolders"\n{\n"0"\n{\n"path" "%s"\n}\n}' "$st" > "$st/steamapps/libraryfolders.vdf"
@@ -176,6 +185,16 @@ b.forget(); (v.PROFILES / "42").write_text("FG_MULTIPLIER=dos\nFG_FPS_LIMIT=auto
 assert b.p["FG_INSIDE"] == 1 and b.p["FG_SCALE"] == 2 and b.p["FG_PERFORMANCE"] == 1 and b.p["FG_FLOW_SCALE"] == 0.75, b.p
 b.set("FG_SMOOTH", 1); b.store(); assert v.load("42")["FG_INSIDE"] == "solo" and v.load("42")["FG_SCALE"] == "2"  # preserva «solo»
 b.set("FG_INSIDE", 0); b.store(); assert v.load("42")["FG_INSIDE"] == "0"
+# HUD: Backend.paused, togglePause() con «dentro» y FG_LOG
+(v.CACHE / "dentro").write_text(""); (v.CACHE / "parado").unlink(missing_ok=True)
+b.look(); assert not b.paused
+b.togglePause(); assert b.paused and (v.CACHE / "parado").exists()
+b.look(); assert b.paused
+b.togglePause(); assert not b.paused and not (v.CACHE / "parado").exists()
+(v.CACHE / "dentro").unlink(missing_ok=True)
+b.set("FG_LOG", 1); b.store(); assert v.load("42")["FG_LOG"] == "1"
+b.set("FG_LOG", 0); b.store(); assert v.load("42")["FG_LOG"] == "0"
+hud_engine = v.show(b, hud=True); assert hud_engine.rootObjects(), "no carga hud.qml"; del hud_engine
 b.forget()
 (v.HOME / ".local/share/Steam/steamapps/common/Cuarenta y dos/EasyAntiCheat").mkdir(); b2 = v.Backend(); assert b2.p["FG_INSIDE"] == 0 and "apagado" in b2.why; b2.set("FG_INSIDE", 1); assert "Cuidado" in b2.why; b2.timer.stop()
 mine = next(i for i, g in enumerate(b2.games) if g["name"] == "Mío"); b2.pick(mine); assert b2.p["FG_INSIDE"] == 0 and "en línea" in b2.why
