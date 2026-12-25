@@ -448,19 +448,10 @@ static VKAPI_ATTR VkResult VKAPI_CALL CreateInstance(const VkInstanceCreateInfo*
     VkInstanceCreateInfo mod = *ci;
     bool addedCaps2 = false;
     if (hasSurface && !hasCaps2) {
-        if (auto enumExt = (PFN_vkEnumerateInstanceExtensionProperties)gipa(nullptr, "vkEnumerateInstanceExtensionProperties")) {
-            uint32_t c = 0;
-            if (enumExt(nullptr, &c, nullptr) == VK_SUCCESS && c) {
-                std::vector<VkExtensionProperties> avail(c);
-                if (enumExt(nullptr, &c, avail.data()) == VK_SUCCESS)
-                    for (uint32_t j = 0; j < c; j++)
-                        if (!strcmp(avail[j].extensionName, VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME)) {
-                            exts.push_back(VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME);
-                            mod.enabledExtensionCount = exts.size(); mod.ppEnabledExtensionNames = exts.data();
-                            addedCaps2 = hasCaps2 = true; break;
-                        }
-            }
-        }
+        // Preguntar antes de crear la instancia rompe capas como device_select; si no la hay, se reintenta sin ella.
+        exts.push_back(VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME);
+        mod.enabledExtensionCount = exts.size(); mod.ppEnabledExtensionNames = exts.data();
+        addedCaps2 = hasCaps2 = true;
     }
     auto create = (PFN_vkCreateInstance)gipa(nullptr, "vkCreateInstance");
     VkResult res = create(&mod, al, out);

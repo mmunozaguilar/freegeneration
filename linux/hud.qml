@@ -17,15 +17,36 @@ Window {
     readonly property bool isPaused: backend.paused
 
     title: "freegeneration HUD"
-    width: 360
-    height: Math.min(580, Math.max(500, content.implicitHeight + 28))
+    width: capa ? screen.width : 360
+    height: capa ? screen.height : panel.height
     minimumWidth: 340
     minimumHeight: 480
     x: 24
     y: 24
-    visible: true
+    visible: false
     color: "transparent"
     flags: Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool
+
+    // En Plasma va en la capa de arriba, como la interpolación: una ventana normal quedaría debajo de ella.
+    // La capa ocupa la pantalla y el panel se arrastra dentro; ventana.py deja pasar los clics fuera del panel.
+    property var capa: null
+    Component.onCompleted: {
+        if (kde && Qt.platform.pluginName.startsWith("wayland")) try {
+            capa = Qt.createQmlObject(`import QtQuick
+                import org.kde.layershell as LS
+                QtObject {
+                    Component.onCompleted: {
+                        win.LS.Window.scope = "freegeneration-hud"
+                        win.LS.Window.layer = LS.Window.LayerOverlay
+                        win.LS.Window.anchors = LS.Window.AnchorTop | LS.Window.AnchorBottom | LS.Window.AnchorLeft | LS.Window.AnchorRight
+                        win.LS.Window.exclusionZone = -1
+                        win.LS.Window.keyboardInteractivity = LS.Window.KeyboardInteractivityOnDemand
+                        win.LS.Window.wantsToBeOnActiveScreen = true
+                    }
+                }`, win, "capa")
+        } catch (e) { console.warn("HUD sin capa propia:", e) } // falta layer-shell-qt: ventana normal
+        visible = true
+    }
 
     Shortcut { sequence: "Insert"; context: Qt.ApplicationShortcut; onActivated: win.close() }
     Shortcut { sequence: "Escape"; context: Qt.ApplicationShortcut; onActivated: win.close() }
@@ -161,7 +182,11 @@ Window {
 
     Rectangle {
         id: panel
-        anchors.fill: parent
+        objectName: "panel"
+        x: win.capa ? 24 : 0
+        y: win.capa ? 24 : 0
+        width: win.capa ? 360 : win.width
+        height: Math.min(580, Math.max(500, content.implicitHeight + 28))
         radius: 12
         color: Qt.rgba(win.base.r, win.base.g, win.base.b, 0.90)
         border.width: 1
@@ -188,8 +213,10 @@ Window {
                     height: 44
 
                     DragHandler {
-                        target: null
-                        onActiveChanged: if (active) win.startSystemMove()
+                        target: win.capa ? panel : null
+                        xAxis { minimum: 0; maximum: Math.max(0, win.width - panel.width) }
+                        yAxis { minimum: 0; maximum: Math.max(0, win.height - panel.height) }
+                        onActiveChanged: if (active && !win.capa) win.startSystemMove()
                     }
 
                     Column {

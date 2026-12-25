@@ -78,6 +78,20 @@ static void targetChanged();
 
 static bool active(const Window& w) { return (w.state & ORG_KDE_PLASMA_WINDOW_MANAGEMENT_STATE_ACTIVE) && !(w.state & ORG_KDE_PLASMA_WINDOW_MANAGEMENT_STATE_MINIMIZED); }
 
+// El menú flotante le quita el foco al juego, pero se ajusta mirando el resultado: con él abierto y ninguna otra ventana delante, se sigue.
+static bool hudOpen() { // ventana.py --hud bloquea este archivo mientras vive
+    int fd = open((std::string(getenv("XDG_RUNTIME_DIR") ? getenv("XDG_RUNTIME_DIR") : "/tmp") + "/freegeneration-hud.pid").c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+    const bool held = flock(fd, LOCK_SH | LOCK_NB) && errno == EWOULDBLOCK;
+    close(fd); return held;
+}
+static bool inFront(const Window& w) {
+    if (active(w)) return true;
+    if (w.state & ORG_KDE_PLASMA_WINDOW_MANAGEMENT_STATE_MINIMIZED) return false;
+    for (auto& o : windows) if (active(o)) return false;
+    return hudOpen();
+}
+
 static const org_kde_plasma_window_listener winL = [] {
     org_kde_plasma_window_listener l{};
 #define SKIP(name, ...) l.name = [](void*, org_kde_plasma_window*, ##__VA_ARGS__) {}
@@ -86,7 +100,7 @@ static const org_kde_plasma_window_listener winL = [] {
     SKIP(virtual_desktop_entered, const char*); SKIP(virtual_desktop_left, const char*); SKIP(application_menu, const char*, const char*);
     SKIP(activity_entered, const char*); SKIP(activity_left, const char*); SKIP(resource_name_changed, const char*);
 #undef SKIP
-    l.state_changed = [](void* d, org_kde_plasma_window*, uint32_t s) { auto w = (Window*)d; w->state = s; if (w == target) targetChanged(); };
+    l.state_changed = [](void* d, org_kde_plasma_window*, uint32_t s) { auto w = (Window*)d; w->state = s; if (w == target || active(*w)) targetChanged(); };
     l.pid_changed = [](void* d, org_kde_plasma_window*, uint32_t p) { ((Window*)d)->pid = p; };
     l.title_changed = [](void* d, org_kde_plasma_window*, const char* t) { ((Window*)d)->title = t; };
     l.initial_state = [](void* d, org_kde_plasma_window*) { ((Window*)d)->ready = true; };
@@ -568,7 +582,7 @@ static void targetChanged() {
     if (!layer || !target) return;
     if (target->w != homeW || target->hh != homeH || outputOf(*target) != home) { restart(); return; }
     place(); wl_surface_commit(surf);
-    if (!active(*target) && swap) hide();
+    if (!inFront(*target) && swap) hide();
 }
 
 // ---------------------------------------------------------------- captura
@@ -767,7 +781,7 @@ static const pw_stream_events streamL = [] {
             last = b;
         }
         if (!last) return;
-        const bool ok = portalMode ? (swap && ip && !restarting && !portalPaused) : (target && active(*target) && target->w == homeW && target->hh == homeH);
+        const bool ok = portalMode ? (swap && ip && !restarting && !portalPaused) : (target && inFront(*target) && target->w == homeW && target->hh == homeH);
         if (ok) onFrame(last);
         pw_stream_queue_buffer(stream, last);
     };

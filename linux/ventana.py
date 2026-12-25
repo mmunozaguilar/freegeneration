@@ -3,7 +3,7 @@
 import fcntl, json, os, re, shutil, signal, socket, sqlite3, struct, subprocess, sys, tempfile, zlib
 from pathlib import Path
 from PyQt6.QtCore import QObject, QSocketNotifier, QTimer, QUrl, pyqtProperty, pyqtSignal, pyqtSlot
-from PyQt6.QtGui import QColor, QGuiApplication, QIcon, QImage, QSurfaceFormat
+from PyQt6.QtGui import QColor, QGuiApplication, QIcon, QImage, QRegion, QSurfaceFormat
 from PyQt6.QtQml import QQmlApplicationEngine
 
 HOME = Path.home()
@@ -344,7 +344,7 @@ class Backend(QObject):
     @pyqtSlot(str, float)
     def set(self, name, value):
         value = round(value, 2) if name in ("FG_FLOW_SCALE", "FG_UI_THRESHOLD") else int(value)
-        if self.p[name] == value: return
+        if self.p.get(name, value) == value: return  # sin juegos en la lista no hay nada que guardar
         self.p[name] = value
         if name == "FG_LOG": self._log_touched = True
         self.changed.emit(); self.timer.start()
@@ -541,12 +541,19 @@ def hud_lock():
 def show(backend, hud=False):
     engine = QQmlApplicationEngine()
     engine.rootContext().setContextProperty("backend", backend)
+    engine.rootContext().setContextProperty("kde", "KDE" in os.environ.get("XDG_CURRENT_DESKTOP", "").upper())
     qml = "hud.qml" if hud else "ventana.qml"
     engine.load(QUrl.fromLocalFile(str(Path(__file__).resolve().with_name(qml))))
     if engine.rootObjects():
         win = engine.rootObjects()[0]
         sync = lambda s=None: backend.setScreenHz((s or win.screen()).refreshRate() if (s or win.screen()) else 0)
         win.screenChanged.connect(sync); sync()
+        if hud and win.property("capa"):  # la capa llena la pantalla: solo el panel recibe el ratón
+            panel = win.findChild(QObject, "panel")
+            mask = lambda: win.setMask(QRegion(*(round(panel.property(k)) for k in ("x", "y", "width", "height"))))
+            for k in ("x", "y", "width", "height"):
+                getattr(panel, k + "Changed").connect(mask)
+            mask()
     return engine
 
 

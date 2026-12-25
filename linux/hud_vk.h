@@ -163,11 +163,21 @@ private:
     using FnCloseDisplay = int (*)(void*);
     using FnQueryKeymap = int (*)(void*, char[32]);
     using FnKeysymToKeycode = unsigned char (*)(void*, unsigned long);
+    using FnGetInputFocus = int (*)(void*, unsigned long*, int*);
+    using FnXcbConnect = void* (*)(const char*, int*);
+    using FnXcbGrabKey = unsigned (*)(void*, uint8_t, uint32_t, uint16_t, uint8_t, uint8_t, uint8_t);
+    using FnXcbPoll = void* (*)(void*);
+    using FnXcbConn = void (*)(void*);
 
     void* x11Lib = nullptr;
     void* x11Dpy = nullptr;
     FnCloseDisplay pXCloseDisplay = nullptr;
     FnQueryKeymap pXQueryKeymap = nullptr;
+    FnGetInputFocus pXGetInputFocus = nullptr;
+    void* xcbLib = nullptr;
+    void* xcbGrabs = nullptr;           // conexión que retiene las teclas del menú; cerrarla las suelta
+    FnXcbPoll pXcbPoll = nullptr;
+    FnXcbConn pXcbDisconnect = nullptr;
     unsigned char kc[ACT_COUNT][2] = {};
     bool x11Prev[ACT_COUNT] = {};
     Clock::time_point x11DownAt[ACT_COUNT] = {};
@@ -228,6 +238,7 @@ private:
         pXCloseDisplay = loadSym<FnCloseDisplay>(x11Lib, "XCloseDisplay");
         pXQueryKeymap = loadSym<FnQueryKeymap>(x11Lib, "XQueryKeymap");
         auto pKs = loadSym<FnKeysymToKeycode>(x11Lib, "XKeysymToKeycode");
+        pXGetInputFocus = loadSym<FnGetInputFocus>(x11Lib, "XGetInputFocus");
         if (!pOpen || !pXCloseDisplay || !pXQueryKeymap || !pKs) {
             dlclose(x11Lib);
             x11Lib = nullptr;
@@ -239,6 +250,7 @@ private:
             x11Lib = nullptr;
             return;
         }
+        xcbLib = dlopen("libxcb.so.1", RTLD_LAZY | RTLD_LOCAL);
         // Keysyms X11 estándar (sin incluir headers de X11)
         kc[ACT_TOGGLE][0] = pKs(x11Dpy, 0xff63UL); // XK_Insert
         kc[ACT_TOGGLE][1] = pKs(x11Dpy, 0xff9eUL); // XK_KP_Insert
@@ -261,6 +273,31 @@ private:
         }
     }
 
+    // Con el menú abierto, sus teclas no llegan a la ventana con foco. Son reservas por tecla y ventana: Alt+Tab y las
+    // demás teclas siguen igual. Por xcb porque un error de Xlib (ventana ya cerrada) terminaría el juego.
+    void grabKeys() {
+        unsigned long win = 0; int revert = 0;
+        if (!xcbLib || !pXGetInputFocus) return;
+        pXGetInputFocus(x11Dpy, &win, &revert);
+        if (win <= 1) return; // None o PointerRoot: el foco no está en una ventana X
+        auto pConnect = loadSym<FnXcbConnect>(xcbLib, "xcb_connect");
+        auto pGrab = loadSym<FnXcbGrabKey>(xcbLib, "xcb_grab_key");
+        auto pFlush = loadSym<int (*)(void*)>(xcbLib, "xcb_flush");
+        pXcbPoll = loadSym<FnXcbPoll>(xcbLib, "xcb_poll_for_event");
+        pXcbDisconnect = loadSym<FnXcbConn>(xcbLib, "xcb_disconnect");
+        if (!pConnect || !pGrab || !pFlush || !pXcbPoll || !pXcbDisconnect) return;
+        xcbGrabs = pConnect(nullptr, nullptr);
+        for (auto& codes : kc)
+            for (unsigned char code : codes)
+                if (code) pGrab(xcbGrabs, 0, (uint32_t)win, 1 << 15 /* AnyModifier */, code, 1, 1 /* Async */);
+        pFlush(xcbGrabs);
+    }
+
+    void releaseKeys() {
+        if (xcbGrabs) pXcbDisconnect(xcbGrabs);
+        xcbGrabs = nullptr;
+    }
+
     bool tryFire(Action a, Clock::time_point now, int debounceMs) {
         if (lastFired[a].time_since_epoch().count() != 0 &&
             std::chrono::duration_cast<std::chrono::milliseconds>(now - lastFired[a]).count() < debounceMs) {
@@ -281,6 +318,9 @@ public:
     void shutdown() {
         for (int fd : evFds) close(fd);
         evFds.clear();
+        releaseKeys();
+        if (xcbLib) dlclose(xcbLib);
+        xcbLib = nullptr;
         if (x11Dpy && pXCloseDisplay) {
             pXCloseDisplay(x11Dpy);
             x11Dpy = nullptr;
@@ -314,6 +354,9 @@ public:
 
         // Ruta 1: X11 vía dlopen (Proton / Steam / XWayland)
         if (x11Dpy && pXQueryKeymap) {
+            if (!hudOpen) releaseKeys();
+            else if (!xcbGrabs) grabKeys();
+            else while (void* e = pXcbPoll(xcbGrabs)) free(e);
             char keys[32] = {};
             pXQueryKeymap(x11Dpy, keys);
             for (int a = 0; a < ACT_COUNT; a++) {
