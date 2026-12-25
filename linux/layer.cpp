@@ -2,6 +2,7 @@
 // No lee memoria del juego ni sus vectores de movimiento, y no modifica sus archivos.
 #include "interpolator_vk.h"
 #include "../ajustes.h"
+#include "hud_vk.h"
 #include <vulkan/vk_layer.h>
 #include <atomic>
 #include <chrono>
@@ -92,6 +93,8 @@ struct Swap {
     Device* d; const DevFns& f; VkSwapchainKHR real; VkSurfaceKHR surface;
     uint32_t w, h; float scale = settings().flow;
     std::unique_ptr<Interpolator> ip;
+    fg_hud::HudOverlay hud;
+    double hudRealFps = 0, hudOutFps = 0;
 
     // Imágenes que ve el juego. La especificación ya obliga al juego a no llamar a la vez a Acquire y Present.
     struct Virtual { VkImage i = VK_NULL_HANDLE; VkDeviceMemory mem = VK_NULL_HANDLE; VkFence copied = VK_NULL_HANDLE; };
@@ -147,7 +150,9 @@ struct Swap {
 
     VkResult init(const VkSwapchainCreateInfoKHR& ci, VkFormat fmt) {
         ip.reset(new Interpolator);
-        FG_VK(ip->init(f, d->h, d->mp, fmt, w, h, scale, d->families, hdrMode(ci.imageColorSpace)));
+        const int hm = hdrMode(ci.imageColorSpace);
+        FG_VK(ip->init(f, d->h, d->mp, fmt, w, h, scale, d->families, hm));
+        hud.configure(f, d->h, d->gdpa, d->mp, fmt, w, h, (uint32_t)hm);
         virt.resize(std::max(ci.minImageCount, 3u));
         for (uint32_t i = 0; i < virt.size(); i++) {
             VkImageCreateInfo ii{ VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO };
@@ -299,6 +304,8 @@ struct Swap {
 
     // ---- hilo de presentación
     void run() {
+        hud.initInput();
+        struct InputGuard { fg_hud::HudOverlay& h; ~InputGuard() { h.shutdownInput(); } } inputGuard{ hud };
         Clock::time_point t0 = Clock::now(), prev = t0; int real = 0, shown = 0; double sum2 = 0, worst = 0;
         refreshHz();
         for (;;) {
@@ -329,17 +336,23 @@ struct Swap {
             if (realHz.load(std::memory_order_relaxed) == 0) refreshHz();
             if (double e = ms(prev - t0); e >= 1000) {
                 refreshHz();
+                hudRealFps = real * 1000.0 / e;
+                hudOutFps = shown * 1000.0 / e;
                 const Settings cfg = settings();
                 double mean = e / shown;
                 if (FILE* o = fopen(cache("fps.tmp").c_str(), "w")) { fprintf(o, cfg.off ? "apagado\n" : "%.0f FPS\n", shown * 1000 / e); fclose(o); rename(cache("fps.tmp").c_str(), cache("fps").c_str()); } // lo enseña MangoHud (ver el lanzador)
                 if (int fd = open(cache("dentro").c_str(), O_CREAT | O_CLOEXEC, 0600); fd >= 0) close(fd); // «fuera» no hace falta
                 if (cfg.log) LOG("%.1f -> %.1f fps, intervalo %.2f +- %.2f ms, peor %.2f", real * 1000 / e, shown * 1000 / e, mean, std::sqrt(std::max(0.0, sum2 / shown - mean * mean)), worst);
                 t0 = prev; real = shown = 0; sum2 = worst = 0;
+            } else if (hudRealFps == 0 && e >= 250 && real > 0) {
+                hudRealFps = real * 1000.0 / e;
+                hudOutFps = shown * 1000.0 / e;
             }
         }
     }
 
     VkResult show(VkImage img) {
+        hud.pollInput();
         Blit& b = ring[turn++ % RING];
         FG_VK(finish(b.done));
         uint32_t i; VkResult a = VK_SUCCESS;
@@ -350,8 +363,14 @@ struct Swap {
         } while (a == VK_TIMEOUT || a == VK_NOT_READY);
         if (a < 0) return a;
         FG_VK(begin(b.c));
+        VkImage src = img;
+        if (hud.visible()) {
+            static const double envHz = number("FREEGENERATION_HZ");
+            const double liveHz = realHz.load(std::memory_order_relaxed);
+            hud.record(b.c, img, hudRealFps, hudOutFps, liveHz > 0 ? liveHz : envHz, &src);
+        }
         transition(f, b.c, out[i], VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-        copy(b.c, img, VK_IMAGE_LAYOUT_GENERAL, out[i], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        copy(b.c, src, VK_IMAGE_LAYOUT_GENERAL, out[i], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
         transition(f, b.c, out[i], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
         FG_VK(submit(b.c, b.acquired, ready[i], b.done));
         VkPresentInfoKHR pi{ VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, nullptr, 1, &ready[i], 1, &real, &i, nullptr };

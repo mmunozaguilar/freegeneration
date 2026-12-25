@@ -26,7 +26,11 @@ foreach(e Easu Rcas CunnyLuma Cunny0 Cunny1 Cunny2 Cunny3 Cunny4 CunnyUneH Cunny
   list(APPEND escala ${o})
 endforeach()
 
-add_library(freegeneration_capa MODULE layer.cpp ${spv})
+set(hud_spv ${CMAKE_CURRENT_BINARY_DIR}/HudOverlay.h)
+add_custom_command(OUTPUT ${hud_spv} DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/hud.comp VERBATIM
+  COMMAND ${GLSLANG} --quiet --target-env vulkan1.2 -V -S comp --vn spvHudOverlay ${CMAKE_CURRENT_SOURCE_DIR}/hud.comp -o ${hud_spv})
+
+add_library(freegeneration_capa MODULE layer.cpp ${spv} ${hud_spv})
 # Sin -static-libgcc: Wine mata hilos con pthread_exit y dos copias del desenrollador acaban en abort() al cerrar el juego.
 target_link_libraries(freegeneration_capa PRIVATE Vulkan::Headers Threads::Threads -static-libstdc++ -Wl,--no-undefined -Wl,--exclude-libs,ALL)
 add_executable(video video.cpp ${spv})

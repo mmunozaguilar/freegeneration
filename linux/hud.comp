@@ -1,0 +1,222 @@
+#version 460
+// HUD overlay in-game 100% compute shader (SDR / HDR10 PQ / scRGB).
+// Solo lee src via sampler2D y escribe en dst writeonly (no requiere shaderStorageImageReadWithoutFormat).
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(constant_id = 0) const uint HDR = 0u; // 0 = SDR, 1 = HDR10 (PQ), 2 = scRGB (lineal, 1.0 = 80 nits)
+
+layout(set = 0, binding = 0) uniform writeonly image2D dst;
+layout(set = 0, binding = 1) uniform sampler2D src;
+
+layout(std140, set = 0, binding = 2) uniform HudUbo {
+    uvec4 meta;     // x = imgW, y = imgH, z = scale, w = numRows (<= 16)
+    uvec4 box;      // x = panelX, y = panelY, z = panelW, w = panelH
+    uvec4 state;    // x = selectedRow, y = active (1=ACTIVO, 0=PAUSADO), z = valueCol, w = dimMask
+    uvec4 text[48]; // 16 filas * 3 uvec4 = 48 caracteres ASCII por fila
+} u;
+
+// Fuente bitmap 8x8 ASCII (caracteres 32..126, 2 uints por caracter, MSB = izquierda).
+const uint FONT[190] = uint[190](
+    0x00000000u, 0x00000000u, 0x18181818u, 0x00180018u, 0x00246C6Cu, 0x00000000u, 0x367F3636u, 0x0036367Fu,
+    0x3C603E18u, 0x00187C06u, 0x10086462u, 0x00004626u, 0x76386C38u, 0x0076CCDCu, 0x00301818u, 0x00000000u,
+    0x3030180Cu, 0x000C1830u, 0x0C0C1830u, 0x0030180Cu, 0xFF3C6600u, 0x0000663Cu, 0x7E181800u, 0x00001818u,
+    0x00000000u, 0x30181800u, 0x7E000000u, 0x00000000u, 0x00000000u, 0x00181800u, 0x10080402u, 0x00004020u,
+    0x766E663Cu, 0x003C6666u, 0x18183818u, 0x007E1818u, 0x1C06663Cu, 0x007E6030u, 0x1C06663Cu, 0x003C6606u,
+    0x6C3C1C0Cu, 0x000C0C7Eu, 0x067C607Eu, 0x003C6606u, 0x667C603Cu, 0x003C6666u, 0x180C667Eu, 0x00181818u,
+    0x3C66663Cu, 0x003C6666u, 0x3E66663Cu, 0x00380C06u, 0x00181800u, 0x00001818u, 0x00181800u, 0x00301818u,
+    0x6030180Cu, 0x000C1830u, 0x007E0000u, 0x0000007Eu, 0x0C183060u, 0x00603018u, 0x1C06663Cu, 0x00180018u,
+    0x6E6E663Cu, 0x003C6260u, 0x66663C18u, 0x0066667Eu, 0x7C66667Cu, 0x007C6666u, 0x6060663Cu, 0x003C6660u,
+    0x66666C78u, 0x00786C66u, 0x7860607Eu, 0x007E6060u, 0x7860607Eu, 0x00606060u, 0x6E60663Cu, 0x003E6666u,
+    0x7E666666u, 0x00666666u, 0x1818183Cu, 0x003C1818u, 0x0C0C0C1Eu, 0x00386C6Cu, 0x70786C66u, 0x00666C78u,
+    0x60606060u, 0x007E6060u, 0x6B7F7763u, 0x00636363u, 0x7E7E7666u, 0x0066666Eu, 0x6666663Cu, 0x003C6666u,
+    0x7C66667Cu, 0x00606060u, 0x6666663Cu, 0x00366C6Au, 0x7C66667Cu, 0x0066666Cu, 0x3C60663Cu, 0x003C6606u,
+    0x1818187Eu, 0x00181818u, 0x66666666u, 0x003C6666u, 0x66666666u, 0x00183C66u, 0x6B636363u, 0x0063777Fu,
+    0x183C6666u, 0x0066663Cu, 0x3C666666u, 0x00181818u, 0x180C067Eu, 0x007E6030u, 0x3030303Cu, 0x003C3030u,
+    0x08102040u, 0x00000204u, 0x0C0C0C3Cu, 0x003C0C0Cu, 0x00663C18u, 0x00000000u, 0x00000000u, 0x007E0000u,
+    0x000C1830u, 0x00000000u, 0x063C0000u, 0x003E663Eu, 0x667C6060u, 0x007C6666u, 0x663C0000u, 0x003C6660u,
+    0x663E0606u, 0x003E6666u, 0x663C0000u, 0x003C607Eu, 0x307C301Cu, 0x00303030u, 0x663E0000u, 0x3C063E66u,
+    0x667C6060u, 0x00666666u, 0x18380018u, 0x003C1818u, 0x0C1C000Cu, 0x386C0C0Cu, 0x6C666060u, 0x00666C78u,
+    0x18181838u, 0x003C1818u, 0xFE6C0000u, 0x00C6C6D6u, 0x667C0000u, 0x00666666u, 0x663C0000u, 0x003C6666u,
+    0x667C0000u, 0x60607C66u, 0x663E0000u, 0x06063E66u, 0x667C0000u, 0x00606060u, 0x603E0000u, 0x007C063Cu,
+    0x307C3030u, 0x001C3630u, 0x66660000u, 0x003E6666u, 0x66660000u, 0x00183C66u, 0xC6C60000u, 0x006CFED6u,
+    0x3C660000u, 0x00663C18u, 0x66660000u, 0x3C063E66u, 0x0C7E0000u, 0x007E3018u, 0x7018180Eu, 0x000E1818u,
+    0x18181818u, 0x00181818u, 0x0E181870u, 0x00701818u, 0x00004C32u, 0x00000000u
+);
+
+// Convierte color sRGB [0..1] de la UI al espacio de salida (~200 nits en HDR10 PQ / scRGB).
+vec3 toOutputSpace(vec3 srgb) {
+    if (HDR == 0u) return srgb;
+    vec3 lin = pow(max(srgb, vec3(0.0)), vec3(2.2));
+    if (HDR == 1u) {
+        // HDR10 ST 2084 PQ: blanco UI = 200 nits -> ~0.58 PQ
+        vec3 y = clamp(lin * (200.0 / 10000.0), vec3(0.0), vec3(1.0));
+        const float m1 = 0.1593017578125;
+        const float m2 = 78.84375;
+        const float c1 = 0.8359375;
+        const float c2 = 18.8515625;
+        const float c3 = 18.6875;
+        vec3 ym = pow(y, vec3(m1));
+        return pow((vec3(c1) + c2 * ym) / (vec3(1.0) + c3 * ym), vec3(m2));
+    }
+    // scRGB lineal: 1.0 = 80 nits, 200 nits = 2.5 lineal
+    return lin * 2.5;
+}
+
+vec3 blendUi(vec3 bg, vec3 fgSrgb, float alpha) {
+    vec3 fg = toOutputSpace(fgSrgb);
+    if (HDR == 2u) {
+        // Evita que highlights > 1000 nits en scRGB quemen el panel semitransparente
+        bg = clamp(bg, vec3(0.0), vec3(3.0));
+    }
+    return mix(bg, fg, alpha);
+}
+
+uint fetchChar(uint row, uint col) {
+    uvec4 chunk = u.text[row * 3u + (col >> 4u)];
+    uint wIdx = (col >> 2u) & 3u;
+    uint word = (wIdx == 0u) ? chunk.x : (wIdx == 1u) ? chunk.y : (wIdx == 2u) ? chunk.z : chunk.w;
+    return (word >> ((col & 3u) * 8u)) & 0xFFu;
+}
+
+bool glyphBit(uint ch, uint cx, uint cy) {
+    if (ch <= 32u || ch > 126u) return false;
+    uint idx = ch - 32u;
+    uint word = FONT[idx * 2u + (cy >> 2u)];
+    uint rowBits = (word >> ((cy & 3u) * 8u)) & 0xFFu;
+    return ((rowBits >> (7u - cx)) & 1u) != 0u;
+}
+
+void main() {
+    ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
+    if (gid.x >= int(u.meta.x) || gid.y >= int(u.meta.y)) return;
+
+    vec4 orig = texelFetch(src, gid, 0);
+
+    int px = int(u.box.x);
+    int py = int(u.box.y);
+    int pw = int(u.box.z);
+    int ph = int(u.box.w);
+    if (gid.x < px || gid.y < py || gid.x >= px + pw || gid.y >= py + ph) {
+        imageStore(dst, gid, orig);
+        return;
+    }
+
+    uint sc = max(u.meta.z, 1u);
+    float lw = float(pw) / float(sc);
+    float lh = float(ph) / float(sc);
+    vec2 lp = (vec2(gid - ivec2(px, py)) + 0.5) / float(sc);
+
+    // SDF de rectangulo redondeado (radio 6 px logicos)
+    const float rad = 6.0;
+    vec2 halfSz = vec2(lw, lh) * 0.5;
+    vec2 q = abs(lp - halfSz) - (halfSz - vec2(rad));
+    float dist = length(max(q, vec2(0.0))) + min(max(q.x, q.y), 0.0) - rad;
+    if (dist > 0.0) {
+        imageStore(dst, gid, orig);
+        return;
+    }
+
+    int lx = int(floor(lp.x));
+    int ly = int(floor(lp.y));
+    uint numRows = min(u.meta.w, 16u);
+    uint itemCount = (numRows > 3u) ? (numRows - 3u) : 0u;
+    int itemsStartY = 60;
+    int rowH = 24;
+    int itemsEndY = itemsStartY + int(itemCount) * rowH;
+    int footerTopY = itemsEndY + 6;
+
+    bool isActive = u.state.y != 0u;
+    vec3 accent = isActive ? vec3(0.22, 0.74, 0.97) : vec3(0.96, 0.62, 0.04);
+    vec3 okCol = vec3(0.29, 0.87, 0.50);
+    vec3 warnCol = vec3(0.98, 0.75, 0.14);
+
+    // Color de fondo base segun zona del panel
+    vec3 panelCol = vec3(0.055, 0.075, 0.115);
+    float panelAlpha = 0.88;
+
+    int rowIdx = -1;
+    int rowTextY = 0;
+
+    if (ly < 30) {
+        panelCol = vec3(0.095, 0.135, 0.205);
+        panelAlpha = 0.94;
+        rowIdx = 0;
+        rowTextY = 11;
+    } else if (ly < 54) {
+        panelCol = vec3(0.070, 0.100, 0.155);
+        panelAlpha = 0.91;
+        rowIdx = 1;
+        rowTextY = 38;
+    } else if (ly == 54) {
+        panelCol = mix(vec3(0.22, 0.30, 0.42), accent, 0.35);
+        panelAlpha = 0.95;
+    } else if (ly >= itemsStartY && ly < itemsEndY) {
+        int rel = (ly - itemsStartY) / rowH;
+        rowIdx = 2 + rel;
+        rowTextY = itemsStartY + rel * rowH + 8;
+        if (uint(rowIdx) == u.state.x && lx >= 6 && lx < int(lw) - 6) {
+            panelCol = isActive ? vec3(0.11, 0.22, 0.35) : vec3(0.26, 0.18, 0.07);
+            panelAlpha = 0.95;
+            if (lx < 9) {
+                panelCol = accent;
+                panelAlpha = 1.0;
+            }
+        } else if ((rel & 1) == 1 && lx >= 6 && lx < int(lw) - 6) {
+            panelCol = vec3(0.070, 0.092, 0.138);
+            panelAlpha = 0.89;
+        }
+    } else if (ly == footerTopY - 3) {
+        panelCol = vec3(0.18, 0.25, 0.36);
+        panelAlpha = 0.90;
+    } else if (ly >= footerTopY && numRows >= 3u) {
+        panelCol = vec3(0.045, 0.062, 0.095);
+        panelAlpha = 0.90;
+        rowIdx = int(numRows) - 1;
+        rowTextY = footerTopY + 8;
+    }
+
+    // Borde del panel (1.2 px logicos)
+    if (dist > -1.25) {
+        panelCol = mix(vec3(0.24, 0.33, 0.46), accent, 0.55);
+        panelAlpha = 0.96;
+    }
+
+    vec3 outRgb = blendUi(orig.rgb, panelCol, panelAlpha);
+
+    // Renderizado de texto 8x8
+    if (rowIdx >= 0 && uint(rowIdx) < numRows) {
+        int tx = lx - 14;
+        int ty = ly - rowTextY;
+        if (tx >= 0 && tx < 48 * 8 && ty >= 0 && ty < 8) {
+            uint col = uint(tx >> 3);
+            uint ch = fetchChar(uint(rowIdx), col);
+            if (glyphBit(ch, uint(tx & 7), uint(ty))) {
+                vec3 txtCol = vec3(0.86, 0.90, 0.95);
+                if (rowIdx == 0) {
+                    txtCol = (col >= 35u) ? (isActive ? okCol : warnCol) : vec3(0.97, 0.98, 1.0);
+                } else if (rowIdx == 1) {
+                    txtCol = vec3(0.68, 0.86, 0.98);
+                } else if (rowIdx == int(numRows) - 1) {
+                    txtCol = vec3(0.56, 0.65, 0.76);
+                } else {
+                    bool sel = (uint(rowIdx) == u.state.x);
+                    bool dim = ((u.state.w >> uint(rowIdx)) & 1u) != 0u;
+                    bool isVal = col >= u.state.z;
+                    if (sel) {
+                        txtCol = isVal ? (isActive ? vec3(0.54, 0.86, 1.0) : vec3(1.0, 0.83, 0.38)) : vec3(1.0, 1.0, 1.0);
+                    } else if (dim) {
+                        txtCol = vec3(0.48, 0.55, 0.64);
+                    } else if (rowIdx == 2 && isVal) {
+                        txtCol = isActive ? okCol : warnCol;
+                    } else {
+                        txtCol = isVal ? vec3(0.62, 0.82, 0.96) : vec3(0.84, 0.89, 0.94);
+                    }
+                }
+                outRgb = toOutputSpace(txtCol);
+            }
+        }
+    }
+
+    imageStore(dst, gid, vec4(outRgb, orig.a));
+}
