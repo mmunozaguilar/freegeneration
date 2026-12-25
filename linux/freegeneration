@@ -161,8 +161,14 @@ fi
 if [ "$MANGOHUD" = 1 ] && [ ! "$solo" ]; then  # la línea sale en la letra secundaria, que de serie es diminuta
   c=${MANGOHUD_CONFIG-read_cfg}; n=$(valor FG_MULTIPLIER); n=${n:-2}; case $(valor FG_ADAPTIVE) in 1) n=2 ;; 2) n=1 ;; esac # como la capa: con Auto no cuenta el que quedó elegido
   if [ "$dentro" ]; then # MangoHud va por debajo de la capa y limitaría también los generados: el tope lo pone la capa
-    export FREEGENERATION_CAP="$({ cat "${XDG_CONFIG_HOME:-$HOME/.config}/MangoHud/MangoHud.conf" 2>/dev/null; printf '%s\n' "$c" | tr , '\n'; } | sed -n 's/^fps_limit=\([0-9]*\).*/\1/p' | tail -n1)"
+    mh_cfg="${XDG_CONFIG_HOME:-$HOME/.config}/MangoHud/MangoHud.conf"
+    export FREEGENERATION_CAP="$({ cat "$mh_cfg" 2>/dev/null; printf '%s\n' "$c" | tr , '\n'; } | sed -n 's/^fps_limit=\([0-9]*\).*/\1/p' | tail -n1)"
     c="$c,fps_limit=0"
+    # vsync=3 en MangoHud.conf (por defecto en GOverlay/MangoJuice) fuerza FIFO duro y añade latencia/tirones con FG_Inside;
+    # pasarlo a Adaptive (vsync=0, FIFO_RELAXED) salvo que el usuario haya fijado vsync= explícitamente en MANGOHUD_CONFIG.
+    if ! printf '%s\n' "$c" | grep -qE '(^|,)vsync=' && grep -qE '^[[:space:]]*vsync[[:space:]]*=[[:space:]]*3([[:space:]]*(#.*)?)?$' "$mh_cfg" 2>/dev/null; then
+      c="$c,vsync=0"
+    fi
   elif [ "$tope" ]; then c="$c,fps_limit=$tope"
   elif [ "$n" -gt 1 ] && ! printf '%s\n' "$c" | cat - "${XDG_CONFIG_HOME:-$HOME/.config}/MangoHud/MangoHud.conf" 2>/dev/null | grep -qE '(^|,)fps_limit='; then
     hz=; [ "$(valor FG_ADAPTIVE)" = 1 ] && hz=$(valor FG_TARGET_FPS)

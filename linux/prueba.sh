@@ -48,6 +48,11 @@ c=$t/.local/share/vulkan/implicit_layer.d; mkdir -p "$c"; : > "$c/freegeneration
 l FG_Inside=1 MANGOHUD=1 ./freegeneration sh -c "$Q" > "$t/o"; sleep 0.3
 es "dentro" "$(cut -c1-9 "$t/o") $(grep -o 'fps_limit=[0-9]*' "$t/o") $(grep -c juego "$t/auto")$(cd "$t/.cache/freegeneration" && ls parado motivo fallo 2>/dev/null)" "[1] [180] fps_limit=0 1"
 l FG_Inside=1 MANGOHUD=1 MANGOHUD_CONFIG=read_cfg,fps_limit=72 ./freegeneration sh -c 'echo $FREEGENERATION_CAP ${MANGOHUD_CONFIG##*fps_limit=}' > "$t/o"; es "tope propio dentro" "$(cut -d, -f1 "$t/o")" "72 0"
+mkdir -p "$t/.config/MangoHud"; printf 'vsync=3\n' > "$t/.config/MangoHud/MangoHud.conf"
+l FG_Inside=1 MANGOHUD=1 ./freegeneration $P > "$t/o"; es "vsync=3 dentro pasa a adaptive" "$(grep -o 'vsync=[0-9]*' "$t/o")" vsync=0
+l FG_Inside=1 MANGOHUD=1 MANGOHUD_CONFIG=read_cfg,vsync=2 ./freegeneration $P > "$t/o"; es "vsync explícito se respeta" "$(grep -o 'vsync=[0-9]*' "$t/o")" vsync=2
+rm -f "$t/.config/MangoHud/MangoHud.conf"
+l FG_Inside=1 MANGOHUD=1 ./freegeneration $P > "$t/o"; es "sin vsync=3 no añade vsync" "$(grep -c 'vsync=' "$t/o")" 0
 l FREEGENERATION=1 ./freegeneration sh -c "$Q" > "$t/o"; es "por fuera la capa duerme" "$(cat "$t/o")" "[] [] "
 l FG_Inside=0 MANGOHUD=1 ./freegeneration sh -c "$Q" > "$t/o"; es "FG_Inside=0" "$(cut -c1-5 "$t/o") $(grep -o 'fps_limit=[0-9]*' "$t/o") $(ahora)" "[] [] fps_limit=90 "
 
