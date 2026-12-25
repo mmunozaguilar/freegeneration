@@ -92,11 +92,12 @@ public:
     }
 
     // Guarda el cuadro nuevo y calcula el flujo contra el anterior.
-    void push(ID3D11Texture2D* frame) {
+    // srcBox opcional permite recortar el área cliente cuando la captura incluye bordes o barra de título.
+    void push(ID3D11Texture2D* frame, const D3D11_BOX* srcBox = nullptr) {
         cur = 1 - cur;
         ctx->CopyResource(old.t.Get(), lv[cut].luma[cur].t.Get()); // antes de pisarla
         D3D11_BOX box{ 0, 0, 0, color[cur].w, color[cur].h, 1 };
-        ctx->CopySubresourceRegion(color[cur].t.Get(), 0, 0, 0, 0, frame, 0, &box);
+        ctx->CopySubresourceRegion(color[cur].t.Get(), 0, 0, 0, 0, frame, 0, srcBox ? srcBox : &box);
         for (size_t i = 0; i < lv.size(); i++) {
             Tex& o = lv[i].luma[cur];
             run(i ? DOWN : LUMA, o.u.Get(), { (float)o.w, (float)o.h }, { i ? lv[i - 1].luma[cur].s.Get() : color[cur].s.Get() });
