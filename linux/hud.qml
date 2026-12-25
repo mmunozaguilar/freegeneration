@@ -460,14 +460,15 @@ Window {
                     HudSwitch {
                         key: "FG_SMOOTH"
                         text: "Suavizar"
-                        opacity: (win.p.FG_EXTRAPOLATE ?? 0) === 1 ? 0.55 : 1
+                        enabled: (win.p.FG_EXTRAPOLATE ?? 0) === 0
+                        opacity: enabled ? 1 : 0.5
+                        note: enabled ? "" : "Extrapolación la anula"
                     }
                     HudSwitch {
                         key: "FG_LOW_LATENCY"
                         text: "Baja latencia (VRR)"
                         note: "Suelta antes el cuadro real / tearing por fuera (ideal VRR)"
-                        tip: "Reduce la retención del cuadro real (y usa tearing/menos cola por fuera). Ideal en pantallas VRR/FreeSync; sin efecto con Suavizar o Extrapolación."
-                        opacity: (win.p.FG_SMOOTH ?? 0) === 1 || (win.p.FG_EXTRAPOLATE ?? 0) === 1 || (win.p.FG_ADAPTIVE ?? 0) === 2 ? 0.55 : 1
+                        tip: "Reduce la retención del cuadro real (y usa tearing/menos cola por fuera). Ideal en pantallas VRR/FreeSync. Por dentro hace menos con Suavizar, Rellenar o Extrapolación."
                     }
                     HudSwitch {
                         key: "FG_EXTRAPOLATE"

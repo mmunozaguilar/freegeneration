@@ -205,7 +205,15 @@ v.save("42", {k: x for k, x in v.load("42").items() if k not in ("FG_SHOW_FPS", 
 b.read(); assert v.running() == "42" and b.p["FG_SHOW_FPS"] == 1 and b.p["FG_MANGOHUD"] == 0  # MANGOHUD=1 en Steam: otro cambio no lo apaga
 b.set("FG_PERFORMANCE", 1 - b.p["FG_PERFORMANCE"]); b.store(); assert "FG_SHOW_FPS=1" in ajustes.read_text() and "FG_SHOW_FPS" not in v.load("42")
 b.set("FG_SHOW_FPS", 0); b.store(); assert "FG_SHOW_FPS=0" in ajustes.read_text() and v.load("42")["FG_SHOW_FPS"] == "0"
-hud_engine = v.show(b, hud=True); assert hud_engine.rootObjects(), "no carga hud.qml"; del hud_engine
+hud_engine = v.show(b, hud=True); assert hud_engine.rootObjects(), "no carga hud.qml"
+def dim(i): return min(i.opacity(), dim(i.parentItem()) if i.parentItem() else 1)
+def lying(root): return [i.property("key") for i in items(root.contentItem()) if i.property("key") and i.metaObject().indexOfProperty("checked") >= 0 and (dim(i) < 1) == i.isEnabled()]
+for on in (0, 1):  # gris y bloqueado van siempre juntos
+    for k, val in (("FG_EXTRAPOLATE", on), ("FG_SMOOTH", 1), ("FG_LOW_LATENCY", 1), ("FG_ADAPTIVE", 2 * on)): b.set(k, val)
+    QTest.qWait(200); hud = hud_engine.rootObjects()[0]; found = {i.property("key"): i for i in items(hud.contentItem()) if i.metaObject().indexOfProperty("checked") >= 0 and i.property("key")}
+    assert len(found) > 5 and not lying(hud), lying(hud); assert found["FG_SMOOTH"].isEnabled() == (not on) and found["FG_LOW_LATENCY"].isEnabled()
+    assert not [i for i in items(win.contentItem()) if i.property("key") == "FG_SMOOTH" and i.isEnabled() == bool(on)], "ventana"
+del hud_engine, hud, found
 b.forget()
 (v.HOME / ".local/share/Steam/steamapps/common/Cuarenta y dos/EasyAntiCheat").mkdir(); b2 = v.Backend(); assert b2.p["FG_INSIDE"] == 0 and "apagado" in b2.why; b2.set("FG_INSIDE", 1); assert "Cuidado" in b2.why; b2.timer.stop()
 mine = next(i for i, g in enumerate(b2.games) if g["name"] == "Mío"); b2.pick(mine); assert b2.p["FG_INSIDE"] == 0 and "en línea" in b2.why

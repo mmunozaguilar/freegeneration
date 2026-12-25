@@ -384,7 +384,7 @@ ApplicationWindow {
             Text { text: "Límite del juego"; color: win.soft; font: win.font }
             Amount { width: parent.width; key: "FG_FPS_LIMIT"; name: "Límite de fps del juego"; empty: win.rate.free ? "Sin límite" : "Automático" }
             Toggle { width: parent.width; key: "FG_PERFORMANCE"; text: "Gastar menos GPU" }
-            Toggle { width: parent.width; key: "FG_SMOOTH"; text: "Suavizar (más retraso)" }
+            Toggle { width: parent.width; key: "FG_SMOOTH"; enabled: !win.p.FG_EXTRAPOLATE; text: "Suavizar (más retraso)"; note: enabled ? "" : "Extrapolación la anula." }
         }
 
         Toggle {
@@ -535,9 +535,8 @@ ApplicationWindow {
                 Toggle {
                     width: parent.width; key: "FG_LOW_LATENCY"
                     text: "Baja latencia (VRR)"
-                    note: "Suelta antes el cuadro real (y usa tearing/menos cola por fuera). Ideal en monitores con VRR/FreeSync; sin efecto con Suavizar, Rellenar o Extrapolación."
+                    note: "Suelta antes el cuadro real (y usa tearing/menos cola por fuera). Ideal en monitores con VRR/FreeSync. Por dentro hace menos con Suavizar, Rellenar o Extrapolación."
                     tip: "Reduce la retención del cuadro real y solicita presentación asíncrona por fuera (wp_tearing_control_v1). Recomendado en monitores VRR."
-                    opacity: win.p.FG_SMOOTH || win.p.FG_EXTRAPOLATE || win.p.FG_ADAPTIVE === 2 ? 0.55 : 1
                 }
                 Toggle {
                     width: parent.width; key: "FG_EXTRAPOLATE"
