@@ -6,13 +6,13 @@ No lee memoria ni vectores del juego, no toca sus archivos y no elude anticheats
 En Windows va siempre por fuera del juego: captura la ventana y dibuja encima, en una ventana transparente a los clics.
 En Linux va también por fuera, salvo que usted pida [dentro](#dentro-o-por-fuera), que tiene menos retraso. Aun por fuera, algún anticheat puede rechazar ventanas superpuestas.
 
-- **Windows:** DLL con Windows Graphics Capture y D3D11.
-- **Linux:** programa aparte (`fuera`) para **KDE Plasma 6 en Wayland**, con la captura de KWin y Vulkan.
+- **Windows:** DLL con Windows Graphics Capture y D3D11 + interfaz nativa (`freegeneration-gui.exe`) con bandeja del sistema y atajo `Ctrl+Alt+S`.
+- **Linux:** programa aparte (`fuera`) para Wayland (**KDE Plasma 6** nativo, y respaldo automático vía **XDG Desktop Portal** para GNOME, Hyprland y Sway) y capa Vulkan dentro del juego (`FG_Inside=1`, también compatible con Gamescope/SteamOS).
 
 Los dos comparten el algoritmo (`fg.hlsl`).
 
 ## Linux: instalar y usar
-Necesita `cmake`, un compilador de C++, `glslang` y las cabeceras de Vulkan, Wayland y PipeWire. No usa sudo.
+Necesita `cmake`, un compilador de C++, `glslang` y las cabeceras de Vulkan, Wayland, PipeWire y D-Bus (`dbus-1`). No usa sudo.
 
     fish linux/instalar.fish
 
@@ -107,11 +107,12 @@ Windows 10 1903 o posterior, Visual Studio 2022 con «Desarrollo para el escrito
 
     cmake -S . -B build -A x64
     cmake --build build --config Release
-    build\Release\host.exe 2 0.5
+    build\Release\freegeneration-gui.exe
 
-Tiene 5 s para enfocar el juego, en ventana o sin bordes. Enter en la consola para salir.
+La ventana nativa (`freegeneration-gui.exe`) se queda en la bandeja del sistema, guarda los ajustes en `%LOCALAPPDATA%\freegeneration\config.ini` y activa/desactiva sobre el juego en foco con **Ctrl+Alt+S**. También sigue disponible el cargador de consola (`build\Release\host.exe 2 0.5`).
+En Windows ya funcionan `FG_Smooth`, `FG_Adaptive=2`, selección automática de la GPU del monitor del juego, recorte del área cliente (sin barra de título ni bordes), escalado rápido (`FG_Scale=rapido`, Lanczos3 + RCAS) y HDR scRGB opcional (`FG_HDR=0|1`, autodetección por defecto).
 
-**Instalador de Windows desde Linux (mingw-w64):** genera `dist/freegeneration-setup-x64.exe` (instalador/desinstalador nativo Win32 sin permisos de administrador, con modo silencioso `/S` y desinstalación `/U`) y `dist/freegeneration-windows-x64.zip`:
+**Instalador de Windows desde Linux (mingw-w64):** genera `dist/freegeneration-setup-x64.exe` (instalador/desinstalador nativo Win32 sin permisos de administrador, con `freegeneration-gui.exe` en el menú Inicio, modo silencioso `/S` y desinstalación `/U`) y `dist/freegeneration-windows-x64.zip`:
 
     bash windows/build-installer.sh
 
@@ -120,6 +121,8 @@ Tiene 5 s para enfocar el juego, en ventana o sin bordes. Enter en la consola pa
 | `HRESULT Init()` | Trabaja sobre la ventana activa. `S_FALSE` si ya estaba en marcha. Si el juego se cierra, se puede volver a llamar |
 | `void SetMultiplier(int)` | 1 a 4 cuadros mostrados por cada real (por defecto 2) |
 | `void SetFlowScale(float)` | Resolución del flujo, 0,25 a 1 (por defecto 0,5) |
+| `void SetPerformance(int)` / `SetUiThreshold(float)` / `SetAdaptive(int)` / `SetTargetFps(int)` / `SetSmooth(int)` / `SetScale(int)` | Cambios en vivo desde la GUI o un cargador propio |
+| `void GetStats(int*, float*, float*, int*)` | Estado activo, FPS reales, FPS en pantalla y multiplicador actual |
 | `void Shutdown()` | Quita el overlay y libera todo. Llámela antes de `FreeLibrary` |
 
 ## Archivos
@@ -394,11 +397,11 @@ A cambio, cada cuadro real puede salir hasta medio turno antes o después de su 
 - Fallan más las partículas, transparencias, niebla oscura junto al borde y líneas finas repetidas.
 - Si la tarjeta tarda más de 5 segundos en responder, freegeneration se apaga y el juego sigue sin interpolar hasta reiniciarlo; la ventana de ajustes dice el motivo.
   Probado con vkcube y atascos provocados en la gráfica integrada, no con un cuelgue real. Si el atasco cae dentro del controlador al presentar, manda el controlador.
-- HDR solo por dentro en Linux; por fuera y en Windows sigue siendo SDR. HLG y Dolby Vision no se admiten y la ventana de ajustes lo dice.
+- HDR en Linux por dentro (HDR10 y scRGB) y opcional en Windows (scRGB); por fuera en Linux sigue siendo SDR. HLG y Dolby Vision no se admiten y la ventana de ajustes lo dice.
   Probado con un programa mínimo en un KDE virtual de 60 Hz (gráfica integrada, 640x360): HDR10 y scRGB pasan de 27 a 54 fps. Sin probar con un juego ni con una pantalla HDR.
-  En 12 escenas el parecido con el cuadro real es como en SDR (borde: SDR 28,9 dB en objetos y 30,8 en cámara; HDR10 27,4 y 31,3; scRGB 28,3 y 32,3), pero las líneas finas sobre fondo quieto salen peor (31,5 dB en SDR, 29,1 en HDR10 y 24,7 en scRGB).
-  Coste en la RX 9070 XT a 1440p: HDR10 igual que SDR (hasta +0,02 ms por cuadro generado); scRGB, +0,17 a +0,25 ms.
-- No hay pantalla completa exclusiva ni elección de GPU en portátiles con dos.
+  En 12 escenas (actualizado 24-dic-2026 tras corregir el manejo de canales negativos BT.2020 en `Hud` y mover el parche 8×8 de `Search` a memoria compartida LDS sin *spills*): SDR `27,43 / 41,89 dB`, HDR10 `27,12 / 41,88 dB`, scRGB `29,47 / 42,20 dB` (líneas finas sobre fondo quieto en scRGB pasó de `24,74` a **`32,29 dB`**, +7,55 dB).
+  Coste en la RX 9070 XT: **−6 % a −14 %** en 1440p SDR (`0,72–1,18 ms` en vídeos), **−13 % a −14 %** en 1440p scRGB (`1,06–1,38 ms`) y **−8 % a −15 %** en 4K (`1,65–2,30 ms` SDR; `1,88–2,50 ms` scRGB).
+- No hay pantalla completa exclusiva en Windows ni elección manual de GPU en Linux (en Windows se selecciona automáticamente la GPU del monitor del juego).
 - El HUD se detecta píxel a píxel por estar quieto y resaltar de lo que tiene a 2 o 12 px. Si se mueve, es translúcido o apenas contrasta con el fondo, puede temblar.
 - Si la ventana lleva marco, el marco también se captura y se interpola.
 

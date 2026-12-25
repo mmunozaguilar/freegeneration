@@ -818,7 +818,6 @@ static bool portalWaitResponse(const std::string& reqPath, const std::string& al
         if (stopReq) return false;
         if (gamePid > 0 && kill(gamePid, 0) && errno == ESRCH) return false;
         if (deadline && now() > deadline) die("el portal de escritorio no respondió a tiempo");
-        if (!dbus_connection_read_write_dispatch(portalConn, 100)) return false;
         while (DBusMessage* m = dbus_connection_pop_message(portalConn)) {
             if (dbus_message_is_signal(m, "org.freedesktop.portal.Request", "Response")) {
                 const char* p = dbus_message_get_path(m);
@@ -862,6 +861,7 @@ static bool portalWaitResponse(const std::string& reqPath, const std::string& al
             }
             dbus_message_unref(m);
         }
+        if (!dbus_connection_read_write(portalConn, 100)) return false;
     }
 }
 

@@ -352,7 +352,14 @@ struct Engine {
         FG_TRY(cap.start(dev.Get(), g_target, arrived, s, wantHdr));
         hdrActive = (cap.dxgiFormat() == Capture::DXGI_HDR);
         statStart = now();
-        return buildSize(s);
+        HRESULT hr = buildSize(s);
+        if (SUCCEEDED(hr) && !hdrActive && cap.dxgiFormat() == Capture::DXGI_HDR) {
+            // El swapchain HDR hizo fallback a SDR: alinear captura e interpolador a SDR para no mezclar formatos.
+            cap.stop();
+            FG_TRY(cap.start(dev.Get(), g_target, arrived, s, false));
+            hr = buildSize(s);
+        }
+        return hr;
     }
 
     void setVisible(bool v) {
@@ -448,7 +455,7 @@ struct Engine {
         tex.Reset(); cap.release();
         const INT64 t1 = now();
 
-        if (!birthTime) birthTime = capTime;
+        if (!birthTime) birthTime = t1; // mismo reloj QPC que now() en present()
         const double d100 = double(capTime - lastCapTime);
         lastCapTime = capTime;
         const bool steady = ++frames > 1 && d100 > 0 && d100 < 1e6; // parones > 100 ms: no se interpola
@@ -488,7 +495,7 @@ struct Engine {
         const bool wantSmooth = (g_smooth.load() != 0 || fill) && chosen > 1;
         if (wantSmooth) {
             usingSmoothPlan = true;
-            const double atMs = (capTime - birthTime) / 1e4;
+            const double atMs = (t1 - birthTime) / 1e4;
             const double paceMs = fill ? std::max(goalMs, refreshMs) : 0.0;
             planCount = smoother.plan(atMs, latMs, chosen, refreshMs, plan, paceMs);
             planIdx = 0;

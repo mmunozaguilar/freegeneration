@@ -24,11 +24,17 @@ Texture2D<float4> L  : register(t5);
 SamplerState S : register(s0); // lineal, pegado al borde
 RWTexture2D<float>  OutL : register(u0);
 RWTexture2D<float2> OutF : register(u0);
+#if !defined(VULKAN) && defined(FG_HDR_MODE) && FG_HDR_MODE == 2
+RWTexture2D<float4> OutC : register(u0);
+#else
 RWTexture2D<unorm float4> OutC : register(u0);
+#endif
 RWTexture2D<float4> OutV : register(u0);
 
 #ifdef VULKAN
 [[vk::constant_id(0)]] const uint HDR = 0; // 0 = SDR, 1 = HDR10 (curva PQ), 2 = scRGB (lineal, 1 = 80 nits, admite negativos)
+#elif defined(FG_HDR_MODE)
+static const uint HDR = FG_HDR_MODE;
 #else
 static const uint HDR = 0;
 #endif

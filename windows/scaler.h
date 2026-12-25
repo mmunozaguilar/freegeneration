@@ -24,7 +24,11 @@ cbuffer ScaleC : register(b0) {
     uint2 pad;
 };
 Texture2D<float4> Src : register(t0);
+#ifdef FG_SCALE_HDR
 RWTexture2D<float4> Dst : register(u0);
+#else
+RWTexture2D<unorm float4> Dst : register(u0);
+#endif
 
 float3 clampColor(float3 c) {
     return isHdr ? c : saturate(c);
@@ -140,6 +144,7 @@ class FastScaler {
     Com<ID3D11UnorderedAccessView> interUav, midUav;
     Consts c{};
     bool ready = false;
+    bool compiledHdr = false;
 
     HRESULT makeTex(UINT w, UINT h, DXGI_FORMAT fmt, Com<ID3D11Texture2D>& t, Com<ID3D11ShaderResourceView>& s, Com<ID3D11UnorderedAccessView>& u) {
         CD3D11_TEXTURE2D_DESC d(fmt, w, h, 1, 1, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS);
@@ -176,15 +181,21 @@ public:
         reset();
         dev = device;
         dev->GetImmediateContext(&ctx);
-        if (!csScale || !csRcas) {
+        if (!csScale || !csRcas || compiledHdr != hdr) {
+            csScale.Reset(); csRcas.Reset();
+            const D3D_SHADER_MACRO macros[] = {
+                { hdr ? "FG_SCALE_HDR" : "FG_SCALE_SDR", "1" },
+                { nullptr, nullptr }
+            };
             Com<ID3DBlob> code, err;
-            HRESULT hr = D3DCompile(FG_SCALE_HLSL, sizeof(FG_SCALE_HLSL) - 1, "scaler.hlsl", nullptr, nullptr, "ScaleLanczos", "cs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &code, &err);
+            HRESULT hr = D3DCompile(FG_SCALE_HLSL, sizeof(FG_SCALE_HLSL) - 1, "scaler.hlsl", macros, nullptr, "ScaleLanczos", "cs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &code, &err);
             if (FAILED(hr)) { if (err) OutputDebugStringA((const char*)err->GetBufferPointer()); return hr; }
             FG_TRY(dev->CreateComputeShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr, &csScale));
             code.Reset(); err.Reset();
-            hr = D3DCompile(FG_SCALE_HLSL, sizeof(FG_SCALE_HLSL) - 1, "scaler.hlsl", nullptr, nullptr, "ScaleRcas", "cs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &code, &err);
+            hr = D3DCompile(FG_SCALE_HLSL, sizeof(FG_SCALE_HLSL) - 1, "scaler.hlsl", macros, nullptr, "ScaleRcas", "cs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &code, &err);
             if (FAILED(hr)) { if (err) OutputDebugStringA((const char*)err->GetBufferPointer()); return hr; }
             FG_TRY(dev->CreateComputeShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr, &csRcas));
+            compiledHdr = hdr;
         }
         if (!cb) {
             CD3D11_BUFFER_DESC bd(sizeof(Consts), D3D11_BIND_CONSTANT_BUFFER);

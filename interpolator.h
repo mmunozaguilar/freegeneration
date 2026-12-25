@@ -65,9 +65,13 @@ public:
         dev = device;
         dev->GetImmediateContext(&ctx);
         const char* entry[SHADERS] = { "Luma", "Down", "Search", "Median", "Cut", "Hud", "Layers", "Render" };
+        const D3D_SHADER_MACRO macros[] = {
+            { "FG_HDR_MODE", fmt == DXGI_FORMAT_R16G16B16A16_FLOAT ? "2" : "0" },
+            { nullptr, nullptr }
+        };
         for (int i = 0; i < SHADERS; i++) {
             Com<ID3DBlob> code, err;
-            HRESULT hr = D3DCompile(hlsl, hlslSize, "fg.hlsl", nullptr, nullptr, entry[i], "cs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &code, &err);
+            HRESULT hr = D3DCompile(hlsl, hlslSize, "fg.hlsl", macros, nullptr, entry[i], "cs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &code, &err);
             if (FAILED(hr)) { if (err) OutputDebugStringA((char*)err->GetBufferPointer()); return hr; }
             FG_TRY(dev->CreateComputeShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr, &cs[i]));
         }
