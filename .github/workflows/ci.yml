@@ -67,7 +67,7 @@ jobs:
             spirv-val --target-env vulkan1.2 "$spv_dir/${entry}.spv"
           done
 
-          for shader in linux/escala/*.comp; do
+          for shader in linux/escala/*.comp linux/hud.comp; do
             name="$(basename "$shader" .comp)"
             echo "Validating ${shader}"
             glslangValidator --quiet --target-env vulkan1.2 -V -S comp \

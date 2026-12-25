@@ -121,6 +121,7 @@ Extract `dist/freegeneration-windows-x64.zip` anywhere and launch `freegeneratio
 |---|---|
 | `freegeneration %command%` | Loads the game's profile from `~/.config/freegeneration/perfiles/`, applies any `FG_*` overrides from the command line, sets `DISABLE_LSFGVK=1` so `lsfg-vk` won't collide, configures MangoHud/FPS cap, spawns `fuera` (unless `FG_Inside=solo`), and launches the game. Outside mode activates ~2 s after the game window takes focus; inside mode starts from the first frame. |
 | `freegeneration ventana` | Launches the PyQt6/QtQuick settings window (`ventana.py`). |
+| `freegeneration hud [--in-game]` | Toggles the compact floating HUD overlay (`ventana.py --hud`, mouse + keyboard, works both inside and outside games; bound to `Ctrl+Alt+O` on KDE/Portal). With `--in-game` (or without GUI/PyQt6), toggles the Vulkan compute HUD inside `FG_Inside=1` games (`~/.cache/freegeneration/hud-toggle`). |
 | `freegeneration freesync` | Toggles automatic FreeSync disabling on KDE Plasma (`kscreen-doctor`) while interpolating. Off by default. If power fails mid-session, FreeSync is restored on the next launch. |
 | `freegeneration anticheat <dir> <id>` | Internal check used by the UI: scans `<dir>` for known anticheat filenames (EasyAntiCheat, BattlEye, GameGuard, EQU8, XIGNCODE, PunkBuster, etc.) and checks Steam IDs for CS2 (`730`), TF2 (`440`), Dota 2 (`570`), and Overwatch 2 (`2357570`). Prints `anticheat`, `limpio`, or `desconocido`. |
 | `FG_X=val … freegeneration` | Updates only those settings live (even while a game is running). `FG_Flow_Scale` briefly resets interpolation; `FG_FreeSync` takes effect on the next activation. |
@@ -265,9 +266,17 @@ A zero-dependency native Win32 DPI-aware app that sits in the system tray and sa
 | `HRESULT Init()` | Hooks the active foreground window (`S_FALSE` if already running). Can be called again after a game closes. |
 | `void SetMultiplier(int)` | `1`–`4` output frames per real frame (default `2`). |
 | `void SetFlowScale(float)` | Optical flow scale `0.25`–`1.0` (default `0.5`). |
-| `void SetPerformance(int)` / `SetUiThreshold(float)` / `SetAdaptive(int)` / `SetTargetFps(int)` / `SetSmooth(int)` / `SetScale(int)` | Live updates from the GUI or a custom host. |
-| `void GetStats(int*, float*, float*, int*)` | Active flag, real FPS, output FPS, and current multiplier. |
+| `void SetPerformance(int)` / `SetUiThreshold(float)` / `SetAdaptive(int)` / `SetTargetFps(int)` / `SetSmooth(int)` / `SetScale(int)` / `SetPaused(int)` / `ToggleHud()` | Live updates, pause/resume, and HUD toggle from the GUI or a custom host. |
+| `void GetStats(int*, float*, float*, int*)` / `GetSettings(...)` | Active flag, real FPS, output FPS, current multiplier, and live settings snapshot. |
 | `void Shutdown()` | Removes the overlay and releases all resources. Call before `FreeLibrary`. |
+
+### In-Game HUD Menu (`Insert` / `Ctrl+Alt+O`, OptiScaler-style)
+
+Adjust settings live without leaving the game — changes take effect immediately and are persisted to the active game profile:
+
+- **Windows (`Insert`):** while frame generation is active on a game, pressing **`Insert`** opens a dark, compact Win32 HUD panel on top of the game (mouse + keyboard, `Insert` or `Esc` closes and returns focus to the game). Frame generation keeps running live behind the menu so you can compare `Pause / Resume`, `1x–4x`, `Fixed / Adaptive / Fill`, `Target FPS`, `Flow Scale`, `HUD Protection`, `Scaling` (`Off / Lanczos3 / CuNNy`), `Performance`, and `Smooth` in real time. All changes sync automatically back to `freegeneration-gui.exe` and `config.ini`.
+- **Linux — inside the game (`FG_Inside=1` → `Insert`):** a zero-dependency **100% Vulkan compute shader HUD** (`linux/hud.comp`, SDR / HDR10 PQ / scRGB aware, 0 GPU cost when hidden) drawn directly onto the game's presented frames — works even inside **Gamescope / SteamOS** and **GNOME** fullscreen. Open/close with **`Insert`** (via `dlopen` X11 in Proton/XWayland, optional `/dev/input` on native Wayland, or `freegeneration hud --in-game`), select with **↑ / ↓**, adjust with **← / → / Enter**, close with **`Insert` / `Esc`**.
+- **Linux — floating HUD panel (`Ctrl+Alt+O` or `freegeneration hud`):** a compact, translucent mouse + keyboard overlay (`linux/hud.qml`) that works **both inside (`FG_Inside=1`) and outside (`fuera`)** games (Vulkan, Proton, OpenGL, emulators), with Pause/Resume, live FPS, all live `FG_*` controls, and a shortcut to open the full window.
 
 ---
 
