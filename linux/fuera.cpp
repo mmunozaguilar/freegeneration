@@ -432,6 +432,14 @@ static int64_t vblank, period, lastAt; // último refresco conocido y su duraci�
 // En qué punto del refresco (0-1) se entregan los cuadros, y en cuál empieza KWin a componer: lo entregado después sale un refresco más tarde.
 static double phase, cut = 0.5;
 static double lateRun; // cuadros tarde hace poco (se olvidan en 20 a tiempo): uno suelto (GPU, KWin) no mueve el corte; varios salteados, sí
+// Extrapolación y Baja latencia: refrescos que pasan, como mínimo, entre entregar un cuadro y verlo. KWin lo cambia con la carga, así que cada cuadro visto lo corrige en los dos sentidos.
+static double lead = 0.3, slow; static int64_t lostAt;
+static void learn(double e) { // e: refrescos que tardó un cuadro en verse; siempre entre lead y lead + 1
+    if (e <= 0 || e > 3) return;
+    if (e < lead) lead = e;
+    else if (e - 1 <= lead) slow = std::max(0.0, slow - 0.05);
+    else if (++slow > 1.5) { lead = e - 1; slow = 0; } // dos tarde casi juntos; uno suelto es un tropiezo
+}
 static int64_t retryAt, retryGap = 2'000'000'000; // cuándo volver a probar si se llega antes del corte
 
 // Si no se llega antes del corte, se entrega bien pasado: sale en el mismo refresco y no baila.
@@ -489,7 +497,7 @@ static void report(int64_t t) {
     if (FILE* f = fopen(cache("fps.tmp").c_str(), "w")) { fprintf(f, "%d FPS\n", fpsNow); fclose(f); rename(cache("fps.tmp").c_str(), cache("fps").c_str()); } // lo enseña el menú
     if (settings().log) LOG("%.1f -> %.1f fps en pantalla (%d descartados), intervalo %.2f +- %.2f ms, peor %.2f; captura -> pantalla %.1f ms, peor %.1f (llega %.1f, GPU %.1f, cola %.1f, KWin %.1f, entrega %.2f, corte %.2f)%s", st.in / s, st.shown / s, st.lost, mean,
         std::sqrt(std::max(0.0, st.sum2 / n - mean * mean)), st.worst, st.lat / std::max(st.nlat, 1), st.latMax,
-        st.late / std::max(st.in, 1), st.gpu / std::max(st.in, 1), st.buf / std::max(st.in, 1), st.comp / std::max(st.nlat, 1), phase, cut, st.flags & WP_PRESENTATION_FEEDBACK_KIND_ZERO_COPY ? ", directo" : "");
+        st.late / std::max(st.in, 1), st.gpu / std::max(st.in, 1), st.buf / std::max(st.in, 1), st.comp / std::max(st.nlat, 1), phase, settings().extrapolate || (settings().lowLatency && !settings().smooth) ? 1 - lead : cut, st.flags & WP_PRESENTATION_FEEDBACK_KIND_ZERO_COPY ? ", directo" : "");
     int64_t p = st.prev; st = {}; st.t0 = t; st.prev = p;
 }
 struct Sent { int64_t pts, at; };
@@ -502,6 +510,8 @@ static void measure(const Item& it) { // KWin dice cuándo salió de verdad por 
             const int64_t t = (int64_t(hi) << 32 | lo) * 1000000000 + ns, pts = s.pts;
             vblank = t; period = refresh;
             const double e = period ? double(t - s.at) / period : 0;
+            if (lostAt && period) learn(double(t - lostAt) / period); // el que KWin tiró habría salido con este: también dice dónde está el corte
+            lostAt = 0; learn(e);
             if (e > 0 && e < 1) { lateRun = std::max(0.0, lateRun - 0.05); if (early()) cut = std::max(cut, 1 - e); } // llegó a tiempo: el corte es posterior
             else if (e >= 1 && e < 2) { if (++lateRun > 1.5) cut = std::min(cut, 2 - e); } // dos tarde casi juntos: el corte es anterior (un tropiezo suelto no lo baja)
             else lateRun = 0;
@@ -514,7 +524,7 @@ static void measure(const Item& it) { // KWin dice cuándo salió de verdad por 
             st.prev = t; st.flags = flags;
             wp_presentation_feedback_destroy(p); report(t);
         },
-        [](void* d, struct wp_presentation_feedback* p) { delete (Sent*)d; st.lost++; wp_presentation_feedback_destroy(p); } };
+        [](void* d, struct wp_presentation_feedback* p) { if (!lostAt) lostAt = ((Sent*)d)->at; delete (Sent*)d; st.lost++; wp_presentation_feedback_destroy(p); } };
     wp_presentation_feedback_add_listener(wp_presentation_feedback(presentation, surf), &l, new Sent{ it.real ? it.pts : 0, now() });
 }
 
@@ -531,20 +541,20 @@ static int64_t grid(int64_t at) {
     const double p = lane();
     return vblank + std::llround(double(at - vblank) / period - p) * period + int64_t(period * p);
 }
-// Extrapolación: el punto seguro del refresco en que sale un cuadro real que ya está listo (si ya pasó, se entrega al instante). Lo entregado entre dos cortes sale en el mismo refresco, así que cada real ocupa uno.
+// Extrapolación y Baja latencia: el punto seguro del refresco en que sale un cuadro real que ya está listo (si ya pasó, se entrega al instante). Lo entregado entre dos cortes sale en el mismo refresco, así que cada real ocupa uno.
 // Si el juego va a refrescos enteros se mantiene el ritmo aunque alguno llegue antes; solo si a todos les sobra durante 60 cuadros se adelanta uno.
 static int64_t slotFor(int64_t ready, double dt) {
-    static int64_t last; static int spare;
-    const int64_t zero = vblank + int64_t(cut * period);
+    static int64_t last; static int spare; static double margin = 0.1;
+    const int64_t zero = vblank - int64_t(lead * period);
     auto slot = [&](int64_t t, double margin) { return int64_t(std::floor(double(t - zero) / period + margin)); };
-    int64_t n = slot(ready, 0.1);
+    int64_t n = slot(ready, margin);
+    margin = n > slot(ready, 0) ? 0.3 : 0.1; // si suelen estar listos junto al límite, que no salten de un refresco a otro
     const double turns = dt / period;
     // A ritmo entero, los mismos refrescos que separan a los reales; si no, el siguiente al del último generado (lastAt).
     const int64_t want = last && std::abs(turns - std::round(turns)) < 0.05 ? slot(last, 0) + std::llround(turns) : lastAt ? slot(lastAt, 0) + 1 : n;
     // Esperar un refresco evita perder un cuadro; si hace falta siempre, a los 60 se pierde uno y se recupera el retraso.
     if (want == n + 1 && ++spare < 60) n = want; else spare = 0;
-    last = zero + n * period + period / 2;
-    return zero + n * period + period * 3 / 10;
+    return last = zero + n * period + period / 2; // en medio: aguanta medio refresco de cambio en KWin hacia cada lado
 }
 // Un solo cuadro por refresco. Devuelve 0 si no cabe.
 // El cuadro real (last) aguanta hasta 2 refrescos de espera antes de tirarse: un generado perdido apenas se nota, el real sí.
@@ -850,17 +860,14 @@ static void onFrame(pw_buffer* b) {
         return;
     }
     if (lowLat) {
-        // Baja latencia: sin retención artificial de base ni espera a la rejilla lane(); se entrega al instante en cuanto hay un refresco libre
-        // y el resto va a refrescos enteros desde el anterior (como en extrapolación), evitando que KWin junte dos cuadros si la fase deriva.
-        const int64_t gapMin = period ? period : int64_t(llStep);
-        int64_t cur = lastAt && t < lastAt + gapMin ? lastAt + gapMin : t;
-        bool pushed = false;
+        // Baja latencia: el primero en cuanto está listo, en el punto seguro de su refresco (slotFor, como en Extrapolación), y el resto a refrescos enteros.
+        // Entregar en el instante crudo caía a veces junto al corte de KWin, que tiraba uno de cada par.
+        const int64_t safe = period ? slotFor(t, dt) : t, gapMin = period ? period : int64_t(llStep);
         for (int k = 1; k <= M; k++) {
-            const int64_t at = pushed ? cur + int64_t(llStep) : cur;
-            const int64_t limit = t + int64_t(llStep * (k - 1)) + (period ? period * (k == M ? 2 : 3) / (k == M ? 1 : 2) : int64_t(dt));
-            if (at > limit) continue; // el juego va más rápido que los refrescos disponibles: saltar generado antes que acumular cola
-            plan.push_back({ k < M ? ip->generated(s, k) : ip->real(s), lastAt = cur = at, pts, k == M });
-            pushed = true;
+            int64_t at = safe + int64_t(llStep * (k - 1));
+            if (at < lastAt + gapMin / 2) { if (k < M) continue; at = lastAt + gapMin; } // más cuadros que refrescos: se salta un generado
+            if (at > t + int64_t(llStep * (k - 1)) + 2 * gapMin) continue; // nunca acumular cola
+            plan.push_back({ k < M ? ip->generated(s, k) : ip->real(s), lastAt = at, pts, k == M });
         }
         base = t;
         st.buf += (plan.empty() ? 0 : plan.back().at - t) / 1e6;
