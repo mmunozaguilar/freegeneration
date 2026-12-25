@@ -17,6 +17,7 @@ FG_Extrapolate=0|1      extrapolación experimental (t > 1): latencia mínima, m
 FG_Scale=no|rapido|calidad  agranda el juego, en una ventana más pequeña que la pantalla, hasta llenarla. Solo por fuera (no)
 FG_Flow_Scale=0.25…1    resolución a la que busca el movimiento (0.5)
 FG_UI_Threshold=0…1     protección del HUD: 0 ninguna, 1 máxima (0.5)
+FG_Sharpen=0…1          nitidez opcional FidelityFX RCAS sin escalar; solo por dentro (0)
 FG_Adaptive=0|1|2       elige solo el multiplicador, siempre entero, para acercarse a FG_Target_FPS (0)
                         2: el juego va suelto y solo se generan los cuadros que le faltan
 FG_Target_FPS=auto|N    objetivo de FG_Adaptive; auto = Hz de la pantalla (auto)
@@ -24,7 +25,7 @@ FG_FPS_Limit=auto|N     límite de fps del juego, sin contar los generados (auto
 FG_MangoHud=0|1         1: abre el juego con MangoHud. Solo al abrir el juego (0)
 FG_FreeSync=0|1         0: apagar FreeSync mientras interpola; 1: no tocarlo (según «freegeneration freesync»)
 FG_Inside=0|1|solo      1: dentro del juego, con menos retraso; en juegos en línea puede costarle la cuenta. 0: por fuera. solo: como 1, pero nunca por fuera (juegos con lanzador propio). Solo al abrir el juego (0)
-FG_Show_FPS=0|1         1: los fps que salen por la pantalla, generados incluidos, arriba a la derecha; solo por fuera (con MangoHud 1, sin él 0)
+FG_Show_FPS=0|1         1: los fps que salen por la pantalla, generados incluidos, arriba a la derecha (con MangoHud 1, sin él 0)
 FG_Log=0|1              escribe medidas cada segundo en el registro del sistema (0)'
 fallo() { # en la terminal se para; con un juego detrás avisa y lo abre igual
   echo "freegeneration: $1" >&2
@@ -43,6 +44,7 @@ ajuste() {
     FG_SCALE) case $v in 0|no) v=0 ;; 1|rapido|rápido) v=1 ;; 2|calidad) v=2 ;; *) fallo "$1=$2 no vale: no, rapido o calidad"; return ;; esac ;;
     FG_FLOW_SCALE) entre 0.25 "$v" 1 || { fallo "$1=$2 no vale: de 0.25 a 1"; return; } ;;
     FG_UI_THRESHOLD) entre 0 "$v" 1 || { fallo "$1=$2 no vale: de 0 a 1"; return; } ;;
+    FG_SHARPEN) entre 0 "$v" 1 || { fallo "$1=$2 no vale: de 0 a 1"; return; } ;;
     FG_TARGET_FPS) case $v in auto) ;; *[!0-9]*|'') fallo "$1=$2 no vale: auto o un número de fps"; return ;; *) entre 0 "$v" 1000 || { fallo "$1=$2 no vale: hasta 1000"; return; } ;; esac ;;
     FG_FPS_LIMIT) case $v in auto) v=0 ;; *[!0-9]*|'') fallo "$1=$2 no vale: auto o un número de fps"; return ;; *) entre 0 "$v" 1000 || { fallo "$1=$2 no vale: hasta 1000"; return; } ;; esac ;;
     *) fallo "$1 no existe. Ajustes: $(printf '%s\n' "$uso" | sed 's/=.*//' | paste -sd ' ')"; return ;;
@@ -126,11 +128,15 @@ for k in $nombres; do ajuste "$k" "$(printenv "$k")"; done
 [ "$n" ] && ajuste FG_Multiplier "$n"
 [ "$(valor FG_TARGET_FPS)" ] && case $(valor FG_ADAPTIVE) in 1|2) false ;; esac && echo "freegeneration: FG_Target_FPS solo se usa con FG_Adaptive=1 o 2" >&2
 if [ "$juego" ]; then # por fuera, salvo que la persona pida dentro; así queda en «ajustes»
+  dir_juego="$STEAM_COMPAT_INSTALL_PATH"
+  if [ -z "$dir_juego" ] && [ -n "$SteamGameId" ] && [ "$SteamGameId" != 0 ]; then
+    case $PWD in */steamapps/common/*) dir_juego=$PWD ;; esac
+  fi
   capa=; [ -f "$HOME/.local/share/vulkan/implicit_layer.d/freegeneration.json" ] && capa=1
   dentro=$(valor FG_INSIDE); sinfuera=; [ "$dentro" = solo ] && dentro=1 sinfuera=1
   case $dentro in
     1) [ "$capa" ] || { fallo "FG_Inside: falta la capa, repita instalar.fish. Va por fuera"; dentro=; sinfuera=; }
-      [ "$dentro" ] && [ "$(examen "$STEAM_COMPAT_INSTALL_PATH" "$clave")" = anticheat ] && fallo "Este juego trae anticheat y usted pidió abrirlo por dentro: riesgo de expulsión. Ciérrelo y ponga FG_Inside=0" ;;
+      [ "$dentro" ] && [ "$(examen "$dir_juego" "$clave")" = anticheat ] && fallo "Este juego trae anticheat y usted pidió abrirlo por dentro: riesgo de expulsión. Ciérrelo y ponga FG_Inside=0" ;;
     *) dentro= ;;
   esac
   [ "$dentro" ] && [ "$(valor FG_SCALE)" ] && [ "$(valor FG_SCALE)" != 0 ] && echo "freegeneration: FG_Scale solo agranda por fuera; con FG_Inside no hace nada" >&2
@@ -177,10 +183,18 @@ print(round(next(m["refreshRate"] for m in o["modes"] if m["id"]==o["currentMode
   case $h in ''|0|*[!0-9]*) h=60 ;; esac
   echo "$h"
 }
-solo=; tope=$(valor FG_FPS_LIMIT); [ "$tope" = 0 ] && tope=
+solo=; cap_only=; tope=$(valor FG_FPS_LIMIT); [ "$tope" = 0 ] && tope=
 if [ -z "$MANGOHUD" ]; then
   if [ "$(valor FG_MANGOHUD)" = 1 ]; then export MANGOHUD=1
-  elif [ "$tope" ] && [ ! "$dentro" ]; then solo=1; export MANGOHUD=1 MANGOHUD_CONFIG="no_display,fps_limit=$tope"; fi # por fuera solo él puede frenar al juego; sin dibujar nada
+  elif [ "$tope" ] && [ ! "$dentro" ]; then
+    estado_ac=
+    [ "$capa" ] && estado_ac=$(examen "$dir_juego" "$clave")
+    if [ "$capa" ] && { [ "$estado_ac" = limpio ] || { [ "${FREEGENERATION_CAP_ONLY:-}" = 1 ] && [ "$estado_ac" != anticheat ]; }; }; then
+      cap_only=1 # por fuera en juegos limpios: limitador JIT en nuestra capa sin MangoHud ni microstutter a Hz fijos
+    else
+      solo=1; export MANGOHUD=1 MANGOHUD_CONFIG="no_display,fps_limit=$tope" # respaldo seguro en juegos anticheat o sin verificar
+    fi
+  fi
 fi
 if [ "$MANGOHUD" = 1 ] && [ ! "$solo" ]; then
   c=${MANGOHUD_CONFIG-read_cfg}; n=$(valor FG_MULTIPLIER); n=${n:-2}; case $(valor FG_ADAPTIVE) in 1) n=2 ;; 2) n=1 ;; esac # como la capa: con Auto no cuenta el que quedó elegido
@@ -203,8 +217,19 @@ if [ "$MANGOHUD" = 1 ] && [ ! "$solo" ]; then
 fi
 export FREEGENERATION_JUEGO=$$
 [ "$clave" ] && export FREEGENERATION_CLAVE="$clave"
-if [ "$dentro" ]; then export FREEGENERATION=1 FREEGENERATION_HZ="${FREEGENERATION_HZ:-$(hercios)}" # la capa solo despierta con esta variable
-else unset FREEGENERATION; fi
+if [ "$dentro" ]; then
+  unset FREEGENERATION_CAP_ONLY
+  export FREEGENERATION=1 FREEGENERATION_HZ="${FREEGENERATION_HZ:-$(hercios)}" # la capa solo despierta con esta variable
+elif [ "$cap_only" ]; then
+  unset FREEGENERATION
+  export FREEGENERATION_CAP_ONLY=1
+  case ",${VK_LOADER_LAYERS_ENABLE:-}," in
+    *,VK_LAYER_FREEGENERATION_fg,*) ;;
+    *) export VK_LOADER_LAYERS_ENABLE="${VK_LOADER_LAYERS_ENABLE:+$VK_LOADER_LAYERS_ENABLE,}VK_LAYER_FREEGENERATION_fg" ;;
+  esac
+else
+  unset FREEGENERATION FREEGENERATION_CAP_ONLY
+fi
 fuera=$HOME/.local/lib/freegeneration/fuera
 if [ -x "$fuera" ] && [ ! "$sinfuera" ]; then # se enciende solo cuando sale la ventana del juego (dentro, solo si la capa no puede con él); con el entorno limpio, para que no se le enganche nada de Steam
   log=; [ -S /run/systemd/journal/stdout ] && command -v systemd-cat >/dev/null 2>&1 && log="systemd-cat -t freegeneration"

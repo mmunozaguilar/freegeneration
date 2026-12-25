@@ -438,21 +438,34 @@ public:
 
 // ---------------------------------------------------------------- overlay Vulkan 100 % compute
 
+struct Telemetry {
+    double realFps = 0.0;
+    double outFps = 0.0;
+    double hz = 0.0;
+    double gpuMs = 0.0;
+    bool fp16 = false;
+    bool antiLag = false;
+    bool presentWait = false;
+    bool fifoRelaxed = false;
+    float sharpen = 0.0f;
+    bool paused = false;
+};
+
 class HudOverlay {
-    static constexpr uint32_t MAX_ROWS = 16;
+    static constexpr uint32_t MAX_ROWS = 20;
     static constexpr uint32_t MAX_COLS = 48;
-    static constexpr int NUM_ITEMS = 11;
-    static constexpr uint32_t ROW_COUNT = 3u + static_cast<uint32_t>(NUM_ITEMS); // 14 filas (<= MAX_ROWS)
+    static constexpr int NUM_ITEMS = 12;
+    static constexpr uint32_t ROW_COUNT = 4u + static_cast<uint32_t>(NUM_ITEMS); // 16 filas (<= MAX_ROWS)
     static_assert(ROW_COUNT <= MAX_ROWS, "HudOverlay::ROW_COUNT exceeds MAX_ROWS");
-    static constexpr uint32_t MAX_SETS = Interpolator::SLOTS * Interpolator::MAXM + 4;
+    static constexpr uint32_t MAX_SETS = Interpolator::SLOTS * Interpolator::MAXM + 6;
 
     struct alignas(16) Ubo {
-        uint32_t meta[4];               // imgW, imgH, scale, numRows
+        uint32_t meta[4];               // imgW, imgH, scale, numRows (1 = mini-pill FPS)
         uint32_t box[4];                // panelX, panelY, panelW, panelH
         uint32_t state[4];              // selectedRow, active, valueCol, dimMask
-        uint32_t text[MAX_ROWS][12];    // 16 filas * 3 uvec4 = 48 ASCII chars por fila
+        uint32_t text[MAX_ROWS][12];    // 20 filas * 3 uvec4 = 48 ASCII chars por fila
     };
-    static_assert(sizeof(Ubo) == 816, "HudOverlay::Ubo std140 size mismatch");
+    static_assert(sizeof(Ubo) == 1008, "HudOverlay::Ubo std140 size mismatch");
 
     struct SrcEntry {
         VkImageView view = VK_NULL_HANDLE;
@@ -576,6 +589,10 @@ class HudOverlay {
             case 7: // Extrapolar (exp): OFF / ON
                 cfg.extrapolate = !cfg.extrapolate;
                 persistSetting("FG_EXTRAPOLATE", cfg.extrapolate ? "1" : "0");
+                if (cfg.extrapolate && cfg.base.smooth) {
+                    cfg.base.smooth = false;
+                    persistSetting("FG_SMOOTH", "0");
+                }
                 break;
             case 8: { // Flujo (Flow Scale): 0.25 .. 1.00 paso 0.05
                 int step = std::clamp(static_cast<int>(std::lround(cfg.base.flow * 20.0f)), 5, 20);
@@ -606,7 +623,24 @@ class HudOverlay {
                 persistSetting("FG_UI_THRESHOLD", buf);
                 break;
             }
-            case 10: // Log: No / Si
+            case 10: { // Nitidez RCAS: 0% .. 100% paso 10% (FG_SHARPEN=0..1)
+                int tenths = std::clamp(static_cast<int>(std::lround(cfg.base.sharpen * 10.0f)), 0, 10);
+                if (wrapRange) {
+                    tenths += dir;
+                    if (tenths > 10) tenths = 0;
+                    else if (tenths < 0) tenths = 10;
+                } else {
+                    tenths = std::clamp(tenths + dir, 0, 10);
+                }
+                cfg.base.sharpen = tenths / 10.0f;
+                if (tenths == 0) persistSetting("FG_SHARPEN", "0");
+                else {
+                    formatFixed1(buf, sizeof buf, tenths);
+                    persistSetting("FG_SHARPEN", buf);
+                }
+                break;
+            }
+            case 11: // Log: No / Si
                 cfg.base.log = !cfg.base.log;
                 persistSetting("FG_LOG", cfg.base.log ? "1" : "0");
                 break;
@@ -616,27 +650,27 @@ class HudOverlay {
         nextRefresh = Clock::now() + std::chrono::milliseconds(600);
     }
 
-    void buildUbo(Ubo& u, double realFps, double outFps, double hz) {
+    void buildUbo(Ubo& u, const Telemetry& tel) {
         std::memset(&u, 0, sizeof(u));
-        const uint32_t numRows = ROW_COUNT; // 14 filas (cabecera + telemetria + 11 controles + ayuda)
+        const uint32_t numRows = ROW_COUNT; // 16 filas (cabecera + FPS/Hz + estado GPU + 12 controles + ayuda)
         const uint32_t lw = 412u;
-        const uint32_t lh = 60u + static_cast<uint32_t>(NUM_ITEMS) * 24u + 6u + 24u + 6u; // 360 px lógicos
+        const uint32_t lh = 74u + static_cast<uint32_t>(NUM_ITEMS) * 24u + 6u + 24u + 6u; // 398 px lógicos
 
         uint32_t sc = 1u;
         if (h >= 3400u && w >= 3400u) sc = 3u;
         else if (h >= 1800u && w >= 1800u) sc = 2u;
         while (sc > 1u && (lw * sc + 24u > w || lh * sc + 24u > h)) sc--;
 
-        const uint32_t pw = lw * sc;
-        const uint32_t ph = lh * sc;
-        const uint32_t px = (w > pw + 32u) ? (16u * sc) : 4u;
-        const uint32_t py = (h > ph + 32u) ? (16u * sc) : 4u;
+        const uint32_t px = (w > lw * sc + 32u) ? (16u * sc) : 4u;
+        const uint32_t py = (h > lh * sc + 32u) ? (16u * sc) : 4u;
+        const uint32_t pw = std::min(lw * sc, w > px ? (w - px) : 0u);
+        const uint32_t ph = std::min(lh * sc, h > py ? (h - py) : 0u);
         const int sel = std::clamp(selectedItem().load(std::memory_order_relaxed), 0, NUM_ITEMS - 1);
 
         uint32_t dimMask = 0u;
-        if (cfg.base.adaptive == 0) dimMask |= (1u << 5); // Objetivo FPS
-        if (cfg.extrapolate) dimMask |= (1u << 7);        // Suavizar (prioridad: Extrapolar)
-        if (cfg.extrapolate || cfg.base.smooth || cfg.base.adaptive == 2) dimMask |= (1u << 8); // Baja latencia
+        if (cfg.base.adaptive == 0) dimMask |= (1u << (3u + 3u)); // Objetivo FPS
+        if (cfg.extrapolate) dimMask |= (1u << (3u + 5u));        // Suavizar (prioridad: Extrapolar)
+        if (cfg.extrapolate || cfg.base.smooth || cfg.base.adaptive == 2) dimMask |= (1u << (3u + 6u)); // Baja latencia
 
         u.meta[0] = w;
         u.meta[1] = h;
@@ -646,7 +680,7 @@ class HudOverlay {
         u.box[1] = py;
         u.box[2] = pw;
         u.box[3] = ph;
-        u.state[0] = static_cast<uint32_t>(2 + sel);
+        u.state[0] = static_cast<uint32_t>(3 + sel);
         u.state[1] = cfg.base.off ? 0u : 1u;
         u.state[2] = 24u; // columna de inicio de valores
         u.state[3] = dimMask;
@@ -657,23 +691,40 @@ class HudOverlay {
         putText(u, 0, 0, "freegeneration HUD");
         putRight(u, 0, MAX_COLS, cfg.base.off ? "[PAUSADO]" : "[ACTIVO]");
 
-        // Fila 1: telemetría en vivo
+        // Fila 1: telemetría en vivo (FPS / Hz / HDR)
         char info[64];
         const char* hdrStr = (hdr == 1u) ? "HDR10" : (hdr == 2u) ? "scRGB" : "SDR";
         char fpsPart[24];
-        if (realFps > 0.5 && outFps > 0.5) {
+        if (tel.realFps > 0.5 && tel.outFps > 0.5) {
             std::snprintf(fpsPart, sizeof fpsPart, "%d -> %d FPS",
-                          static_cast<int>(std::lround(realFps)), static_cast<int>(std::lround(outFps)));
+                          static_cast<int>(std::lround(tel.realFps)), static_cast<int>(std::lround(tel.outFps)));
         } else {
             std::snprintf(fpsPart, sizeof fpsPart, "-- -> -- FPS");
         }
         char hzPart[16];
-        if (hz > 1.0) std::snprintf(hzPart, sizeof hzPart, "%d Hz", static_cast<int>(std::lround(hz)));
+        if (tel.hz > 1.0) std::snprintf(hzPart, sizeof hzPart, "%d Hz", static_cast<int>(std::lround(tel.hz)));
         else std::snprintf(hzPart, sizeof hzPart, "-- Hz");
         std::snprintf(info, sizeof info, "%s | %s | %s", fpsPart, hzPart, hdrStr);
         putText(u, 1, 0, info);
 
-        // Filas 2..12: controles interactivos
+        // Fila 2: estado técnico GPU + badges activos (columnas fijas: 0..10 GPU ms, 11 '|', 13..16 FP16/FP32, 18.. badges)
+        char gpuPart[16];
+        if (tel.gpuMs > 0.005) {
+            const double clampedMs = std::min(tel.gpuMs, 99.9);
+            std::snprintf(gpuPart, sizeof gpuPart, "GPU %.1fms", clampedMs);
+        } else {
+            std::snprintf(gpuPart, sizeof gpuPart, "GPU --.-ms");
+        }
+        putText(u, 2, 0, gpuPart);
+        putText(u, 2, 11, "|");
+        std::string badges = tel.fp16 ? "FP16" : "FP32";
+        if (tel.antiLag) badges += " AL";
+        if (tel.presentWait) badges += " PW";
+        if (tel.fifoRelaxed) badges += " FR";
+        if (tel.sharpen > 0.01f) badges += " RCAS";
+        putText(u, 2, 13, badges.c_str());
+
+        // Filas 3..14: controles interactivos
         static const char* const LABELS[NUM_ITEMS] = {
             "Estado",
             "Multiplicador",
@@ -685,12 +736,13 @@ class HudOverlay {
             "Extrapolar (exp)",
             "Flujo (Flow Scale)",
             "Proteccion HUD",
+            "Nitidez RCAS",
             "Log"
         };
         char val[32];
         char decorated[40];
         for (int i = 0; i < NUM_ITEMS; i++) {
-            const uint32_t row = static_cast<uint32_t>(2 + i);
+            const uint32_t row = static_cast<uint32_t>(3 + i);
             putText(u, row, 0, (i == sel) ? "> " : "  ");
             putText(u, row, 2, LABELS[i]);
             switch (i) {
@@ -707,7 +759,13 @@ class HudOverlay {
                 case 7: std::snprintf(val, sizeof val, "%s", cfg.extrapolate ? "ON" : "OFF"); break;
                 case 8: formatFixed2(val, sizeof val, std::clamp(static_cast<int>(std::lround(cfg.base.flow * 100.0f)), 25, 100)); break;
                 case 9: formatFixed1(val, sizeof val, std::clamp(static_cast<int>(std::lround(cfg.base.ui * 10.0f)), 0, 10)); break;
-                case 10: std::snprintf(val, sizeof val, "%s", cfg.base.log ? "Si" : "No"); break;
+                case 10: {
+                    const int pct = std::clamp(static_cast<int>(std::lround(cfg.base.sharpen * 100.0f)), 0, 100);
+                    if (pct <= 0) std::snprintf(val, sizeof val, "OFF");
+                    else std::snprintf(val, sizeof val, "%d%%", pct);
+                    break;
+                }
+                case 11: std::snprintf(val, sizeof val, "%s", cfg.base.log ? "Si" : "No"); break;
                 default: val[0] = '\0'; break;
             }
             if (i == sel) std::snprintf(decorated, sizeof decorated, "< %s >", val);
@@ -715,8 +773,62 @@ class HudOverlay {
             putRight(u, row, MAX_COLS, decorated);
         }
 
-        // Fila 13: ayuda
+        // Fila 15: ayuda
         putText(u, numRows - 1u, 0, "Up/Dn:Mover  Lt/Rt:Cambiar  Ins/Esc:Cerrar");
+    }
+
+    void buildMiniUbo(Ubo& u, const Telemetry& tel) {
+        std::memset(&u, 0, sizeof(u));
+        char txt[32];
+        if (tel.paused) {
+            if (tel.outFps > 0.5)
+                std::snprintf(txt, sizeof txt, "%d FPS OFF", static_cast<int>(std::lround(tel.outFps)));
+            else
+                std::snprintf(txt, sizeof txt, "-- FPS OFF");
+        } else if (tel.realFps > 0.5 && tel.outFps > 0.5) {
+            if (tel.outFps > tel.realFps * 1.15)
+                std::snprintf(txt, sizeof txt, "%d->%d FPS",
+                              static_cast<int>(std::lround(tel.realFps)), static_cast<int>(std::lround(tel.outFps)));
+            else
+                std::snprintf(txt, sizeof txt, "%d FPS", static_cast<int>(std::lround(tel.outFps)));
+        } else {
+            std::snprintf(txt, sizeof txt, "-- FPS");
+        }
+
+        const size_t len = std::strlen(txt);
+        const char* fpsPos = std::strstr(txt, "FPS");
+        const uint32_t fpsCol = fpsPos ? static_cast<uint32_t>(fpsPos - txt) : 0u;
+        const uint32_t lw = std::max(72u, static_cast<uint32_t>(len) * 8u + 20u);
+        const uint32_t lh = 24u;
+
+        uint32_t sc = 1u;
+        if (h >= 3400u && w >= 3400u) sc = 3u;
+        else if (h >= 1800u && w >= 1800u) sc = 2u;
+        while (sc > 1u && (lw * sc + 16u > w || lh * sc + 16u > h)) sc--;
+
+        const uint32_t margin = 16u * sc;
+        const uint32_t wantW = lw * sc;
+        const uint32_t wantH = lh * sc;
+        const uint32_t px = (w > wantW + margin) ? (w - wantW - margin) : (w > wantW ? (w - wantW) : 0u);
+        const uint32_t py = (h > wantH + margin) ? margin : 0u;
+        const uint32_t pw = std::min(wantW, w > px ? (w - px) : 0u);
+        const uint32_t ph = std::min(wantH, h > py ? (h - py) : 0u);
+
+        u.meta[0] = w;
+        u.meta[1] = h;
+        u.meta[2] = sc;
+        u.meta[3] = 1u; // modo mini-pill compacto de 1 fila
+        u.box[0] = px;
+        u.box[1] = py;
+        u.box[2] = pw;
+        u.box[3] = ph;
+        u.state[0] = 0u;
+        u.state[1] = tel.paused ? 0u : 1u;
+        u.state[2] = fpsCol;
+        u.state[3] = 0u;
+
+        clearRow(u, 0);
+        putText(u, 0, 0, txt);
     }
 
     VkResult ensureGpu(VkCommandBuffer c) {
@@ -926,34 +1038,34 @@ public:
         }
     }
 
-    // Dibuja el HUD sobre hudOut leyendo src. Si el HUD está oculto, devuelve src sin tocar la GPU.
-    VkResult record(VkCommandBuffer c, VkImage src, double realFps, double outFps, double hz, VkImage* result) {
-        if (!visible()) {
-            *result = src;
-            return VK_SUCCESS;
-        }
-        if (ensureGpu(c) != VK_SUCCESS) {
-            *result = src;
-            return VK_SUCCESS;
-        }
+    // Dibuja el HUD (menú completo o mini-pill FPS) solo sobre la región box de hudOut leyendo src.
+    // Si está oculto y showMiniFps es falso, devuelve VK_NULL_HANDLE con 0 coste de GPU.
+    VkResult record(VkCommandBuffer c, VkImage src, const Telemetry& tel, bool showMiniFps,
+                    VkImage* outImg, VkRect2D* outRect) {
+        *outImg = VK_NULL_HANDLE;
+        *outRect = {};
+        const bool full = visible();
+        if (!full && !showMiniFps) return VK_SUCCESS;
+        if (ensureGpu(c) != VK_SUCCESS) return VK_SUCCESS;
         VkDescriptorSet ds = VK_NULL_HANDLE;
-        if (descriptorFor(src, ds) != VK_SUCCESS) {
-            *result = src;
-            return VK_SUCCESS;
-        }
+        if (descriptorFor(src, ds) != VK_SUCCESS) return VK_SUCCESS;
 
         Ubo ubo{};
-        buildUbo(ubo, realFps, outFps, hz);
+        if (full) buildUbo(ubo, tel);
+        else buildMiniUbo(ubo, tel);
+        if (ubo.box[2] == 0u || ubo.box[3] == 0u) return VK_SUCCESS;
 
         barrier(*f, c);
         pCmdUpdateBuffer(c, uboBuf, 0, sizeof(ubo), &ubo);
         barrier(*f, c);
         f->CmdBindPipeline(c, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
         f->CmdBindDescriptorSets(c, VK_PIPELINE_BIND_POINT_COMPUTE, pl, 0, 1, &ds, 0, nullptr);
-        f->CmdDispatch(c, (w + 7u) / 8u, (h + 7u) / 8u, 1u);
+        f->CmdDispatch(c, (ubo.box[2] + 7u) / 8u, (ubo.box[3] + 7u) / 8u, 1u);
         barrier(*f, c);
 
-        *result = hudOut;
+        *outImg = hudOut;
+        outRect->offset = { static_cast<int32_t>(ubo.box[0]), static_cast<int32_t>(ubo.box[1]) };
+        outRect->extent = { ubo.box[2], ubo.box[3] };
         return VK_SUCCESS;
     }
 

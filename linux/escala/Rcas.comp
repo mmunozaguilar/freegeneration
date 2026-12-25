@@ -36,7 +36,7 @@ void FsrRcasInputF(inout float r,inout float g,inout float b){
 layout(local_size_x=8,local_size_y=8) in;
 void main(){
  if(gl_GlobalInvocationID.x>=uint(OW)||gl_GlobalInvocationID.y>=uint(OH))return;
- uvec4 c;FsrRcasCon(c,NITIDEZ);
+ uvec4 c;FsrRcasCon(c,IW<0.0?IH:NITIDEZ);
  vec3 r;FsrRcasF(r.r,r.g,r.b,gl_GlobalInvocationID.xy,c);
  if(HDR==2u)r=decL(r);
  imageStore(dst,ivec2(gl_GlobalInvocationID.xy),vec4(r,1.0));
