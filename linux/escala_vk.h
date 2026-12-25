@@ -16,7 +16,7 @@
 class Escala { // vive lo que el proceso: nadie la destruye
     static constexpr uint32_t PASSES = 8, SOURCES = Interpolator::SLOTS * Interpolator::MAXM;
     static constexpr int SRC = -1, NONE = -2; // qué lee cada pase: la imagen del juego, nada, o lo que escribió el pase n
-    struct Pass { const uint32_t* code; size_t size; int in[2]; uint32_t w, h, gx, gy; VkFormat fmt; };
+    struct Pass { const uint32_t* code; size_t size; int in[2]; uint32_t w, h, gx, gy; VkFormat fmt; bool usesHdr; };
     struct Tex { VkImage i; VkDeviceMemory m; VkImageView v; };
     const DevFns* f; VkDevice dev; VkFormat fmt; float tam[4];
     std::vector<Pass> pass; Tex out[PASSES]; VkPipeline pipe[PASSES];
@@ -45,20 +45,20 @@ class Escala { // vive lo que el proceso: nadie la destruye
     }
 
 public:
-    VkResult init(const DevFns& fns, VkDevice d, const VkPhysicalDeviceMemoryProperties& mp, VkFormat format, bool quality, uint32_t w, uint32_t h, uint32_t ow, uint32_t oh) {
+    VkResult init(const DevFns& fns, VkDevice d, const VkPhysicalDeviceMemoryProperties& mp, VkFormat format, bool quality, uint32_t w, uint32_t h, uint32_t ow, uint32_t oh, uint32_t hdr = 0) {
         f = &fns; dev = d; fmt = format; tam[0] = w; tam[1] = h; tam[2] = ow; tam[3] = oh;
         const VkFormat half = VK_FORMAT_R16G16B16A16_SFLOAT;
 #define P(n) spv##n, sizeof spv##n
         if (quality) pass = {
-            { P(CunnyLuma), { SRC, NONE }, w, h, w, h, VK_FORMAT_R16_SFLOAT },
-            { P(Cunny0), { 0, NONE }, 3 * w, h, w, h, half },
-            { P(Cunny1), { 1, 0 }, 3 * w, h, w, h, half },
-            { P(Cunny2), { 2, 0 }, 3 * w, h, w, h, half },
-            { P(Cunny3), { 3, 0 }, 3 * w, h, w, h, half },
-            { P(Cunny4), { 4, 0 }, 2 * w, 2 * h, w, h, half },
-            { P(CunnyUneH), { 5, NONE }, ow, 2 * h, ow, 2 * h, VK_FORMAT_R16_SFLOAT },
-            { P(CunnyUneV), { SRC, 6 }, ow, oh, ow, oh, fmt } };
-        else pass = { { P(Easu), { SRC, NONE }, ow, oh, ow, oh, fmt }, { P(Rcas), { 0, NONE }, ow, oh, ow, oh, fmt } };
+            { P(CunnyLuma), { SRC, NONE }, w, h, w, h, VK_FORMAT_R16_SFLOAT, true },
+            { P(Cunny0), { 0, NONE }, 3 * w, h, w, h, half, false },
+            { P(Cunny1), { 1, 0 }, 3 * w, h, w, h, half, false },
+            { P(Cunny2), { 2, 0 }, 3 * w, h, w, h, half, false },
+            { P(Cunny3), { 3, 0 }, 3 * w, h, w, h, half, false },
+            { P(Cunny4), { 4, 0 }, 2 * w, 2 * h, w, h, half, false },
+            { P(CunnyUneH), { 5, NONE }, ow, 2 * h, ow, 2 * h, VK_FORMAT_R16_SFLOAT, false },
+            { P(CunnyUneV), { SRC, 6 }, ow, oh, ow, oh, fmt, true } };
+        else pass = { { P(Easu), { SRC, NONE }, ow, oh, ow, oh, fmt, true }, { P(Rcas), { 0, NONE }, ow, oh, ow, oh, fmt, true } };
 #undef P
         VkSamplerCreateInfo si{ VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO }; si.magFilter = si.minFilter = VK_FILTER_LINEAR;
         si.addressModeU = si.addressModeV = si.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
@@ -74,6 +74,8 @@ public:
         VkDescriptorPoolSize ps[] = { { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, n }, { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2 * n } };
         VkDescriptorPoolCreateInfo di{ VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0, n, 2, ps };
         FG_VK(f->CreateDescriptorPool(dev, &di, nullptr, &pool));
+        const VkSpecializationMapEntry se{ 0, 0, sizeof hdr };
+        const VkSpecializationInfo spec{ 1, &se, sizeof hdr, &hdr };
         for (size_t i = 0; i < pass.size(); i++) {
             const Pass& p = pass[i]; Tex& o = out[i];
             VkImageCreateInfo ci{ VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO };
@@ -88,7 +90,7 @@ public:
             VkShaderModuleCreateInfo mi{ VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0, p.size, p.code };
             VkShaderModule m; FG_VK(f->CreateShaderModule(dev, &mi, nullptr, &m));
             VkComputePipelineCreateInfo pc{ VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO };
-            pc.stage = { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT, m, "main", nullptr };
+            pc.stage = { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT, m, "main", p.usesHdr ? &spec : nullptr };
             pc.layout = pl;
             VkResult e = f->CreateComputePipelines(dev, VK_NULL_HANDLE, 1, &pc, nullptr, &pipe[i]);
             f->DestroyShaderModule(dev, m, nullptr);
