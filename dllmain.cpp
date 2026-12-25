@@ -80,6 +80,17 @@ static std::atomic<int>   g_paused{ 0 };
 static std::atomic<int>   g_hdrActive{ 0 };
 static std::atomic<HWND>  g_overlayWnd{ nullptr };
 
+static std::atomic<int>   g_hudKeyOk{ 1 };
+
+// Texto que el HUD enseña en su título (qué perfil manda). Lo escribe la GUI y lo lee el hilo del motor.
+static SRWLOCK g_labelLock = SRWLOCK_INIT;
+static wchar_t g_label[96] = L"";
+static void copyProfileLabel(wchar_t* out, int n) {
+    AcquireSRWLockShared(&g_labelLock);
+    lstrcpynW(out, g_label, n);
+    ReleaseSRWLockShared(&g_labelLock);
+}
+
 static constexpr int  ID_HOTKEY_HUD    = 1;
 static constexpr UINT WM_FG_TOGGLE_HUD = WM_APP + 10;
 
@@ -427,6 +438,7 @@ struct Engine {
         SetLayeredWindowAttributes(wnd, 0, 255, LWA_ALPHA); // opaca, pero los clics pasan al juego
         g_overlayWnd.store(wnd, std::memory_order_release);
         hotkeyReg = RegisterHotKey(wnd, ID_HOTKEY_HUD, MOD_NOREPEAT, VK_INSERT) != FALSE;
+        g_hudKeyOk = hotkeyReg ? 1 : 0;
 
         HudCallbacks hcb{};
         hcb.mult        = &g_mult;
@@ -448,6 +460,7 @@ struct Engine {
         hcb.statGpuMs   = &g_statGpuMs;
         hcb.statTearing = &g_statTearing;
         hcb.hdrActive   = &g_hdrActive;
+        hcb.profileLabel = copyProfileLabel;
         hud.create(g_dll, hcb);
 
         arrived = CreateEventW(nullptr, FALSE, FALSE, nullptr);
@@ -894,6 +907,24 @@ FG_API int  fgGetExtrapolate() { return g_extrapolate.load(); }
 // Nitidez RCAS opcional (FG_SHARPEN): 0.0 apagado (0 coste) a 1.0 máximo.
 FG_API void  fgSetSharpen(float v) { if (std::isfinite(v)) g_sharpen = std::clamp(v, 0.0f, 1.0f); }
 FG_API float fgGetSharpen() { return g_sharpen.load(); }
+
+// Texto del título del menú in-game, p. ej. «Perfil: juego.exe» (vacío: título normal).
+FG_API void fgSetProfileLabel(const wchar_t* s) {
+    AcquireSRWLockExclusive(&g_labelLock);
+    lstrcpynW(g_label, s ? s : L"", (int)(sizeof(g_label) / sizeof(g_label[0])));
+    ReleaseSRWLockExclusive(&g_labelLock);
+}
+
+// 1 mientras el motor sigue vivo; 0 si se detuvo solo (juego cerrado, controlador reiniciado...).
+FG_API int fgIsRunning() {
+    AcquireSRWLockShared(&g_lock);
+    const int alive = g_thread && WaitForSingleObject(g_thread, 0) == WAIT_TIMEOUT;
+    ReleaseSRWLockShared(&g_lock);
+    return alive;
+}
+
+// 0 si otro programa ya tenía cogida la tecla Insert.
+FG_API int fgHudKeyOk() { return g_hudKeyOk.load(); }
 
 // Muestra u oculta el menú HUD in-game (equivalente a pulsar Insert).
 FG_API void ToggleHud() {

@@ -94,6 +94,13 @@ No requiere permisos de administrador (sin UAC). Se instala en `%LOCALAPPDATA%\f
 | `freegeneration-setup-x64.exe /U` | Desinstalación interactiva (también automática si el ejecutable se llama `desinstalar.exe`). |
 | `freegeneration-setup-x64.exe /U /S` | Desinstalación silenciosa. |
 
+**Primeros pasos:**
+
+1. Descarga el instalador y ábrelo. Como el programa no está firmado, Windows SmartScreen avisará: *Más información* → *Ejecutar de todas formas*, solo si lo bajaste de la página oficial de este repositorio.
+2. Pon el juego en **ventana sin bordes** (la pantalla completa exclusiva no se puede capturar).
+3. Con el juego delante, pulsa **`Ctrl+Alt+S`**. `Insert` abre el menú dentro del juego.
+4. Cambia lo que quieras en ese menú: se crea el perfil de ese juego y la próxima vez se enciende solo.
+
 #### Opción B: ZIP portable
 
 Extrae `dist/freegeneration-windows-x64.zip` donde prefieras y abre `freegeneration-gui.exe` (o `host.exe 2 0.5`).
@@ -258,8 +265,8 @@ Abre **«freegeneration»** en el menú de aplicaciones o ejecuta `freegeneratio
 
 Aplicación nativa Win32 sin dependencias externas, consciente del DPI, que reside en la bandeja del sistema y guarda la configuración en `%LOCALAPPDATA%\freegeneration\config.ini` con secciones `[freegeneration]` (global), `[profiles]` y `[profile:<juego.exe>]`.
 
-- **Estado y botón principal:** muestra `En espera · Pulse Ctrl+Alt+S sobre el juego` y el botón **Activar / Desactivar (`Ctrl+Alt+S`)**.
-- **Perfiles por ejecutable:** selector con **`Global (por defecto)`** y cada `.exe` añadido. Usa **`+ Añadir…`** para elegir el ejecutable del juego o **`Quitar`** para borrar el perfil seleccionado.
+- **Estado y botón principal:** muestra `En espera · Pulse Ctrl+Alt+S sobre el juego` o, en marcha, el juego y si usa `Su perfil` o `Global`; si algo falla, lo explica ahí mismo. Si otro programa ya usa `Ctrl+Alt+S`, el atajo pasa a `Ctrl+Alt+G`. Al lado, el botón **Activar / Desactivar (`Ctrl+Alt+S`)**.
+- **Perfiles por ejecutable:** selector con **`Global (por defecto)`** y cada `.exe` añadido. El perfil se elige solo por el nombre del `.exe` enfocado; sin perfil se usa `Global`. Se crea al cambiar algo en el menú `Insert`, con **`+ Este juego`** (con el juego en marcha) o con **`+ Añadir…`** para buscar el ejecutable; **`Quitar`** borra el perfil seleccionado.
 - **Modo (`FG_ADAPTIVE`):** `Fijo (multiplicador)`, `Adaptativo (entero)` o `Rellenar hasta Hz objetivo`.
 - **Multiplicador (`FG_MULTIPLIER`):** `1x (solo pasar)`, `2x`, `3x` o `4x` (activo en modo Fijo).
 - **Objetivo FPS (`FG_TARGET_FPS`):** `auto` o valor numérico (activo en Adaptativo/Rellenar).
@@ -275,7 +282,7 @@ Aplicación nativa Win32 sin dependencias externas, consciente del DPI, que resi
   - `Auto-activar este perfil al enfocar el juego` (`AutoActivate` por `.exe`)
   - `Activar automáticamente en juegos con perfil` (`AutoEnable` global, se activa tras ~1,5 s enfocado)
   - `Ocultar a la bandeja al cerrar/minimizar` (`HideOnClose`)
-- **Bandeja del sistema:** clic/doble clic restaura la ventana; clic derecho abre `Mostrar/Ocultar ventana`, `Activar/Desactivar (Ctrl+Alt+S)` y `Salir`.
+- **Bandeja del sistema:** clic/doble clic restaura la ventana; clic derecho abre `Mostrar/Ocultar ventana`, `Activar/Desactivar (Ctrl+Alt+S)`, `Menú dentro del juego (Insert)` y `Salir`.
 - **Cargador de consola y API de `freegeneration.dll`:** `host.exe 2 0.5` sigue disponible. Un cargador propio puede enlazar estas funciones:
 
 | Función | Qué hace |
@@ -284,15 +291,16 @@ Aplicación nativa Win32 sin dependencias externas, consciente del DPI, que resi
 | `void SetMultiplier(int)` | `1` a `4` cuadros mostrados por cada real (por defecto `2`). |
 | `void SetFlowScale(float)` | Resolución del flujo, `0.25` a `1.0` (por defecto `0.5`). |
 | `void SetPerformance(int)` / `SetUiThreshold(float)` / `SetAdaptive(int)` / `SetTargetFps(int)` / `SetSmooth(int)` / `SetScale(int)` / `SetPaused(int)` / `ToggleHud()` | Cambios en vivo, pausa/reanudación y menú HUD desde la GUI o un cargador propio. |
-| `void fgSetLowLatency(int)` / `int fgGetLowLatency()` / `void fgSetExtrapolate(int)` / `int fgGetExtrapolate()` / `void fgSetSharpen(float)` / `float fgGetSharpen()` | Lectura y escritura en vivo del modo baja latencia (`FG_LOW_LATENCY`), extrapolación experimental (`FG_EXTRAPOLATE`) y nitidez RCAS (`FG_SHARPEN`, 20 exports totales en la DLL). |
+| `void fgSetLowLatency(int)` / `int fgGetLowLatency()` / `void fgSetExtrapolate(int)` / `int fgGetExtrapolate()` / `void fgSetSharpen(float)` / `float fgGetSharpen()` | Lectura y escritura en vivo del modo baja latencia (`FG_LOW_LATENCY`), extrapolación experimental (`FG_EXTRAPOLATE`) y nitidez RCAS (`FG_SHARPEN`). |
 | `void GetStats(int*, float*, float*, int*)` / `GetSettings(...)` | Estado activo, FPS reales, FPS en pantalla, multiplicador actual y lectura de ajustes en vivo. |
+| `void fgSetProfileLabel(const wchar_t*)` / `int fgIsRunning()` / `int fgHudKeyOk()` | Título del menú `Insert`, si el motor sigue vivo y si la tecla `Insert` está libre. |
 | `void Shutdown()` | Quita el overlay y libera todo. Llámala antes de `FreeLibrary`. |
 
 ### Menú HUD dentro del juego (`Insert` / `Ctrl+Alt+O`, estilo OptiScaler)
 
 Modifica los ajustes en vivo sin salir del juego — los cambios se aplican al instante y se guardan en el perfil activo:
 
-- **Windows (`Insert`):** mientras la generación de cuadros está activa sobre un juego, pulsar **`Insert`** abre un panel HUD oscuro y compacto encima del juego (ratón + teclado, **`Insert`** o **`Esc`** cierra y devuelve el foco al juego). La cabecera muestra los FPS en vivo y una línea compacta de telemetría (`GPU X.Xms · Tearing/Cola · HDR/SDR`). La interpolación sigue corriendo detrás del menú para comparar en tiempo real **Pausar / Reanudar**, `1x–4x`, `Fijo / Adaptativo / Rellenar`, `Objetivo FPS`, `Flow Scale`, `Protección HUD`, `Nitidez RCAS` (`0%–100%` en pasos de `10%`), `Escalado` (`No / Lanczos3 / CuNNy`), `Rendimiento`, `Suavizar` (desactivado y bloqueado al activar `Extrapolar`), `Baja latencia (VRR)` y `Extrapolar (exp.)`. Todos los cambios se sincronizan automáticamente con `freegeneration-gui.exe` y `config.ini`.
+- **Windows (`Insert`):** mientras la generación de cuadros está activa sobre un juego, pulsar **`Insert`** abre un panel HUD oscuro y compacto encima del juego (ratón + teclado, **`Insert`** o **`Esc`** cierra y devuelve el foco al juego). La cabecera muestra el perfil en uso (`Perfil: juego.exe` o `Ajustes globales`), los FPS en vivo y una línea compacta de telemetría (`GPU X.Xms · Tearing/Cola · HDR/SDR`). La interpolación sigue corriendo detrás del menú para comparar en tiempo real **Pausar / Reanudar**, `1x–4x`, `Fijo / Adaptativo / Rellenar`, `Objetivo FPS`, `Flow Scale`, `Protección HUD`, `Nitidez RCAS` (`0%–100%` en pasos de `10%`), `Escalado` (`No / Lanczos3 / CuNNy`), `Rendimiento`, `Suavizar` (desactivado y bloqueado al activar `Extrapolar`), `Baja latencia (VRR)` y `Extrapolar (exp.)`. Todos los cambios se sincronizan automáticamente con `freegeneration-gui.exe` y `config.ini`.
 - **Linux — dentro del juego (`FG_Inside=1` → `Insert`):** menú HUD **100 % compute shader en Vulkan** (`linux/hud.comp`, cero dependencias externas, compatible con SDR / HDR10 PQ / scRGB y 0 coste de GPU cuando está cerrado) dibujado directo sobre el juego — funciona incluso en **Gamescope / SteamOS** y **GNOME** a pantalla completa. Se abre/cierra con **`Insert`** (vía `dlopen` X11 en Proton/XWayland, `/dev/input` opcional en Wayland nativo o `freegeneration hud --in-game`), navegas con **↑ / ↓**, cambias con **← / → / Enter** y cierras con **`Insert` / `Esc`**. Incluye telemetría GPU y badges (`GPU 0.8ms | FP16 AL PW FR RCAS` o `FP32`), y controles en vivo para `Estado`, `Multiplicador`, `Modo`, `Objetivo FPS`, `Rendimiento`, `Suavizar` (se desactiva al activar `Extrapolar`), `Baja latencia`, `Extrapolar (exp)`, `Flujo (Flow Scale)`, `Proteccion HUD`, `Nitidez RCAS` (`OFF` / `10%–100%`) y `Log`. Con el menú cerrado y `FG_SHOW_FPS=1`, muestra un mini-pill compacto arriba a la derecha (`90->180 FPS`, `180 FPS` u `OFF`, `< 0,01 ms`, 0 coste apagado).
 - **Linux — panel HUD flotante (`Ctrl+Alt+O` o `freegeneration hud`):** panel compacto y translúcido con ratón y teclado (`linux/hud.qml`) que funciona **tanto por dentro (`FG_Inside=1`) como por fuera (`fuera`)** en juegos Vulkan, Proton, OpenGL y emuladores, con Pausar/Reanudar, FPS en vivo, todos los ajustes en caliente (incluidos `Nitidez (RCAS)` con `FG_Inside=1`, `Baja latencia (VRR)` y `Extrapolación (experimental)` con notas/tooltips), límite de fps, MangoHud y dentro/fuera (marcados como «se aplican al volver a abrir el juego») y acceso a la ventana completa.
 
@@ -566,6 +574,7 @@ RX 9070 XT, de 1440p a 4K (24-dic-2026). Lanczos separable + `R16F` en luma + Ca
 - **`FG_Adaptive` y cambios en vivo:** probados con `vkcube` a 20 FPS en KDE virtual de 60 Hz (integrada, 720p), no aún con un juego comercial.
 - **Artefactos:** fallan más las partículas, transparencias, niebla oscura junto al borde y líneas finas repetidas.
 - **Protección contra cuelgues de GPU:** si la tarjeta tarda más de 5 s en responder, freegeneration se apaga para no congelar el juego y la ventana explica el motivo.
+- **Ventana e instalador de Windows:** `bash windows/prueba.sh` los prueba en Wine con un motor y un juego simulados (perfiles, atajos, errores, instalar/actualizar/desinstalar). La captura real en un PC con Windows sigue sin probarse.
 - **Sin pantalla completa exclusiva en Windows** ni selector manual de GPU en Linux (en Windows elige sola la GPU del monitor del juego).
 - **Bordes de ventana:** si la ventana lleva marco, en Linux por fuera también se captura e interpola (en Windows se recorta al área cliente).
 - **Detección de HUD:** actúa píxel a píxel buscando elementos quietos de alto contraste a 2 y 12 px. Un HUD móvil, translúcido o de bajo contraste puede temblar.

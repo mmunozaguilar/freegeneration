@@ -46,7 +46,8 @@ cat > "$BUILD/setup.rc" <<EOF
 EOF
 "$RC" "$BUILD/setup.rc" -O coff -o "$BUILD/setup.res"
 
-"$CXX" -std=c++17 -O2 -s -Wall -Wextra -mwindows -municode -static \
+VERSION="$(git -C "$ROOT" describe --tags --always 2>/dev/null || echo 0)"
+"$CXX" -std=c++17 -O2 -s -Wall -Wextra -mwindows -municode -static -DFG_VERSION="L\"${VERSION#v}\"" \
   "$ROOT/windows/setup.cpp" "$BUILD/setup.res" \
   -lole32 -lshell32 -luuid -ladvapi32 \
   -o "$DIST/freegeneration-setup-x64.exe"

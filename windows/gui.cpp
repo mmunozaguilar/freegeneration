@@ -34,7 +34,8 @@ static constexpr int  AUTO_ACTIVATE_TICKS = 3; // ~1,5 s (timer de 500 ms)
 // IDs de menú de bandeja
 static constexpr UINT IDM_SHOW   = 1001;
 static constexpr UINT IDM_TOGGLE = 1002;
-static constexpr UINT IDM_EXIT   = 1003;
+static constexpr UINT IDM_EXIT   = 1003; // setup.cpp lo usa para cerrar el programa al actualizar
+static constexpr UINT IDM_HUD    = 1004;
 
 // IDs de controles
 enum CtrlId {
@@ -71,6 +72,7 @@ using FnSetFloat         = void    (WINAPI*)(float);
 using FnGetFloat         = float   (WINAPI*)();
 using FnGetStats         = void    (WINAPI*)(int*, float*, float*, int*);
 using FnToggleHud        = void    (WINAPI*)();
+using FnSetText          = void    (WINAPI*)(const wchar_t*);
 using FnGetSettings      = void    (WINAPI*)(int*, float*, int*, float*, int*, int*, int*, int*, int*);
 using FnGetOpenFileNameW = BOOL    (WINAPI*)(LPOPENFILENAMEW);
 
@@ -94,6 +96,9 @@ struct DllApi {
     FnSetFloat    fgSetSharpen = nullptr;
     FnGetFloat    fgGetSharpen = nullptr;
     FnToggleHud   ToggleHud = nullptr;
+    FnSetText     fgSetProfileLabel = nullptr;
+    FnGetInt      fgIsRunning = nullptr;
+    FnGetInt      fgHudKeyOk = nullptr;
     FnGetSettings GetSettings = nullptr;
     FnGetStats    GetStats = nullptr;
 
@@ -132,6 +137,9 @@ struct DllApi {
         bind("fgSetSharpen", fgSetSharpen);
         bind("fgGetSharpen", fgGetSharpen);
         bind("ToggleHud", ToggleHud);
+        bind("fgSetProfileLabel", fgSetProfileLabel);
+        bind("fgIsRunning", fgIsRunning);
+        bind("fgHudKeyOk", fgHudKeyOk);
         bind("GetSettings", GetSettings);
         bind("GetStats", GetStats);
         return Init && Shutdown;
@@ -179,7 +187,7 @@ static DllApi g_dll;
 
 // Configuración y perfiles
 static ProfileSettings g_globalCfg;
-static int g_autoEnable = 0;
+static int g_autoEnable = 1; // solo afecta a juegos con perfil propio
 static int g_hideOnClose = 1;
 static std::vector<GameProfile> g_profiles;
 static int g_selectedProfileIdx = 0; // 0 = Global (por defecto), 1..N = g_profiles[idx - 1]
@@ -192,6 +200,9 @@ static bool g_autoStarted = false;
 static HWND g_activeHwnd = nullptr;
 static std::wstring g_activeExe;
 static bool g_activeIsProfile = false;
+static ULONGLONG g_startedAt = 0;
+static std::wstring g_notice;             // último aviso, visible en la ventana mientras no haya motor en marcha
+static std::wstring g_hotkey = L"Ctrl+Alt+S"; // vacío si todos los atajos estaban ocupados
 
 static HWND g_focusCandidateHwnd = nullptr;
 static std::wstring g_focusCandidateExe;
@@ -409,9 +420,17 @@ static void loadConfig() {
     std::wstring p = configPath();
     if (p.empty()) return;
 
+    // Un .ini nuevo nace en UTF-16: sin esa marca Windows lo guarda en ANSI y pierde los .exe con otros alfabetos.
+    HANDLE f = CreateFileW(p.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (f != INVALID_HANDLE_VALUE) {
+        DWORD n = 0;
+        WriteFile(f, L"\xFEFF", sizeof(wchar_t), &n, nullptr);
+        CloseHandle(f);
+    }
+
     ProfileSettings def;
     g_globalCfg = readProfileSettings(p, L"freegeneration", def);
-    g_autoEnable = GetPrivateProfileIntW(L"freegeneration", L"AutoEnable", 0, p.c_str()) ? 1 : 0;
+    g_autoEnable = GetPrivateProfileIntW(L"freegeneration", L"AutoEnable", 1, p.c_str()) ? 1 : 0;
     g_hideOnClose = GetPrivateProfileIntW(L"freegeneration", L"HideOnClose", 1, p.c_str()) ? 1 : 0;
 
     g_profiles.clear();
@@ -512,6 +531,35 @@ static void updateTrayTip(const wchar_t* text) {
     Shell_NotifyIconW(NIM_MODIFY, &g_nid);
 }
 
+// Aviso corto en la ventana y completo en la bandeja (con un juego delante no se puede abrir un diálogo).
+static void notify(const std::wstring& title, const std::wstring& text) {
+    g_notice = title;
+    if (!g_trayAdded) return;
+    wcsncpy_s(g_nid.szInfoTitle, title.c_str(), _TRUNCATE);
+    wcsncpy_s(g_nid.szInfo, text.c_str(), _TRUNCATE);
+    g_nid.dwInfoFlags = NIIF_INFO;
+    g_nid.uFlags = NIF_INFO;
+    Shell_NotifyIconW(NIM_MODIFY, &g_nid);
+}
+
+static std::wstring engineErrorText(HRESULT hr) {
+    if (hr == REGDB_E_CLASSNOTREG || hr == E_NOINTERFACE)
+        return L"Este Windows no permite capturar ventanas: hace falta Windows 10 versión 1903 o más nuevo.";
+    if (hr == E_INVALIDARG || hr == E_ACCESSDENIED)
+        return L"Windows no deja capturar esa ventana. Ponga el juego en ventana sin bordes y pruebe otra vez.";
+    wchar_t code[16];
+    swprintf_s(code, L"0x%08lx", (unsigned long)hr);
+    return std::wstring(L"No se pudo empezar (") + code + L"). Actualice el controlador de la tarjeta gráfica y ponga el juego en ventana sin bordes.";
+}
+
+static std::wstring hotkeyHint() {
+    return g_hotkey.empty() ? L"" : L"  (" + g_hotkey + L")";
+}
+
+static bool activeCanHaveProfile() {
+    return g_running && !g_activeIsProfile && !isIgnoredSystemExe(g_activeExe);
+}
+
 static void refreshStatusUi() {
     if (!g_lblStatus || !g_btnToggle) return;
     int active = 0, mult = g_globalCfg.mult;
@@ -529,11 +577,15 @@ static void refreshStatusUi() {
             std::wstring t = L"freegeneration — Auto-activando " + g_focusCandidateExe;
             wcsncpy_s(status, s.c_str(), _TRUNCATE);
             wcsncpy_s(tip, t.c_str(), _TRUNCATE);
+        } else if (!g_notice.empty()) {
+            wcsncpy_s(status, g_notice.c_str(), _TRUNCATE);
+            wcsncpy_s(tip, L"freegeneration — En espera", _TRUNCATE);
         } else if (g_autoEnable && !g_profiles.empty()) {
-            wcsncpy_s(status, L"En espera (auto)  ·  Ctrl+Alt+S sobre el juego", _TRUNCATE);
+            wcsncpy_s(status, L"En espera  ·  Se activa solo en juegos con perfil", _TRUNCATE);
             wcsncpy_s(tip, L"freegeneration — En espera (auto)", _TRUNCATE);
         } else {
-            wcsncpy_s(status, L"En espera  ·  Pulse Ctrl+Alt+S sobre el juego", _TRUNCATE);
+            std::wstring s = g_hotkey.empty() ? L"En espera" : L"En espera  ·  Pulse " + g_hotkey + L" sobre el juego";
+            wcsncpy_s(status, s.c_str(), _TRUNCATE);
             wcsncpy_s(tip, L"freegeneration — En espera", _TRUNCATE);
         }
     } else if (g_enginePaused) {
@@ -547,10 +599,10 @@ static void refreshStatusUi() {
             wcsncpy_s(tip, L"freegeneration — Pausado", _TRUNCATE);
         }
     } else if (active && realFps > 0.5f) {
-        if (g_activeIsProfile && !g_activeExe.empty()) {
+        if (!g_activeExe.empty()) {
             wchar_t tail[64]{};
             swprintf_s(tail, L" (%dx)  ·  %.0f → %.0f FPS", mult, realFps, outFps);
-            std::wstring s = (g_autoStarted ? L"Auto · " : L"") + g_activeExe + tail;
+            std::wstring s = g_activeExe + tail + (g_activeIsProfile ? L"  ·  Su perfil" : L"  ·  Global");
             wchar_t tipTail[32]{};
             swprintf_s(tipTail, L" (%dx)", mult);
             std::wstring t = L"freegeneration — " + g_activeExe + tipTail;
@@ -572,8 +624,37 @@ static void refreshStatusUi() {
         }
     }
     SetWindowTextW(g_lblStatus, status);
-    SetWindowTextW(g_btnToggle, g_running ? L"Detener  (Ctrl+Alt+S)" : L"Activar  (Ctrl+Alt+S)");
+    SetWindowTextW(g_btnToggle, ((g_running ? L"Detener" : L"Activar") + hotkeyHint()).c_str());
+    SetWindowTextW(g_btnAddProf, activeCanHaveProfile() ? L"+ Este juego" : L"+ Añadir…");
     updateTrayTip(tip);
+}
+
+static void syncControlsFromConfig();
+static void rebuildProfileCombo();
+
+// Tras arrancar o cambiar de perfil: el menú del juego y la ventana enseñan el que manda ahora.
+static void showActiveProfile() {
+    if (g_dll.fgSetProfileLabel)
+        g_dll.fgSetProfileLabel(g_activeIsProfile ? (L"Perfil: " + g_activeExe).c_str() : L"Ajustes globales");
+    g_selectedProfileIdx = g_activeIsProfile ? findProfileIndex(g_activeExe) + 1 : 0;
+    syncControlsFromConfig();
+}
+
+static void addProfile(const std::wstring& exe, const ProfileSettings& s) {
+    GameProfile gp;
+    gp.exe = exe;
+    gp.s = s;
+    g_profiles.push_back(gp);
+    std::wstring p = configPath();
+    saveProfileList(p);
+    saveOneProfile(p, gp);
+    g_selectedProfileIdx = static_cast<int>(g_profiles.size());
+    rebuildProfileCombo();
+    if (g_running && g_activeExe == exe) { // el juego en marcha pasa a usarlo ya
+        g_activeIsProfile = true;
+        applySettingsToDll(s);
+        showActiveProfile();
+    }
 }
 
 static void stopEngine(bool markManualPause) {
@@ -616,8 +697,26 @@ static HRESULT startEngineForForeground(HWND expectedFg, const std::wstring& exe
         g_focusCandidateHwnd = nullptr;
         g_focusCandidateExe.clear();
         g_focusTicks = 0;
+        g_startedAt = GetTickCount64();
+        g_notice.clear();
+        showActiveProfile();
+        if (g_dll.fgHudKeyOk && !g_dll.fgHudKeyOk())
+            notify(L"La tecla Insert está ocupada", L"Otro programa la usa. Abra el menú del juego desde el icono de freegeneration junto al reloj.");
     }
     return hr;
+}
+
+// El motor se paró solo con el juego abierto (controlador reiniciado, suspensión...). Reintenta una vez
+// si llevaba un rato bien; si murió enseguida, avisa y no insiste.
+static void onEngineDied() {
+    const HWND game = g_activeHwnd;
+    const std::wstring exe = g_activeExe;
+    const bool wasAuto = g_autoStarted;
+    const bool early = GetTickCount64() - g_startedAt < 10000;
+    stopEngine(early);
+    if (!early && GetForegroundWindow() == game && startEngineForForeground(game, exe, wasAuto) == S_OK) return;
+    notify(L"La generación se detuvo sola",
+           g_hotkey.empty() ? L"Vuelva al juego y actívela de nuevo." : L"Vuelva al juego y pulse " + g_hotkey + L" para activarla de nuevo.");
 }
 
 static void toggleEngine(bool fromHotkey) {
@@ -634,7 +733,10 @@ static void toggleEngine(bool fromHotkey) {
         HWND fg = GetForegroundWindow();
         if (!fromHotkey && fg == g_hwnd) {
             ShowWindow(g_hwnd, SW_HIDE);
-            MessageBoxW(nullptr, L"Enfoque la ventana del juego y pulse Ctrl+Alt+S para activar freegeneration sobre ella.", L"freegeneration", MB_ICONINFORMATION);
+            MessageBoxW(nullptr, g_hotkey.empty()
+                ? L"Otro programa usa los atajos de freegeneration. Añada un perfil para el juego y se activará solo al abrirlo."
+                : (L"Vaya a la ventana del juego y pulse " + g_hotkey + L" para activar freegeneration sobre ella.").c_str(),
+                L"freegeneration", MB_ICONINFORMATION);
             ShowWindow(g_hwnd, SW_SHOW);
             refreshStatusUi();
             return;
@@ -643,23 +745,23 @@ static void toggleEngine(bool fromHotkey) {
         g_manualPausedHwnd = nullptr;
         g_manualPausedExe.clear();
         std::wstring fgExe = getWindowExeName(fg);
-        HRESULT hr = startEngineForForeground(fg, fgExe, false);
-        if (FAILED(hr)) {
-            g_running = false;
-            if (!fromHotkey) {
-                wchar_t msg[128];
-                swprintf_s(msg, L"No se pudo iniciar la captura (0x%08lx).", (unsigned long)hr);
-                MessageBoxW(g_hwnd, msg, L"freegeneration", MB_ICONERROR);
-            }
+        DWORD pid = 0;
+        GetWindowThreadProcessId(fg, &pid);
+        // Los juegos UWP viven dentro de applicationframehost.exe: esos sí se pueden activar a mano.
+        if (!fg || pid == GetCurrentProcessId() ||
+            (!fgExe.empty() && isIgnoredSystemExe(fgExe) && fgExe != L"applicationframehost.exe")) {
+            notify(L"Primero vaya a la ventana del juego", L"Con el juego delante, pulse " + (g_hotkey.empty() ? std::wstring(L"el atajo") : g_hotkey) + L".");
+            refreshStatusUi();
+            return;
         }
+        HRESULT hr = startEngineForForeground(fg, fgExe, false);
+        if (FAILED(hr)) notify(L"No se pudo activar en " + (fgExe.empty() ? std::wstring(L"esa ventana") : fgExe), engineErrorText(hr));
     }
     refreshStatusUi();
 }
 
-static void syncControlsFromConfig();
-
-// Si el usuario cambió ajustes desde el menú HUD in-game (tecla Insert),
-// sincroniza el perfil activo en la GUI y lo persiste en config.ini.
+// Si el usuario cambió ajustes desde el menú HUD in-game (tecla Insert), los guarda en el perfil del juego;
+// si aún no tenía, se crea en ese momento para no cambiar los demás juegos.
 static void syncConfigFromDll() {
     if (!g_running || !g_dll.GetSettings) return;
 
@@ -696,12 +798,17 @@ static void syncConfigFromDll() {
         std::fabs(cur.ui - next.ui) > 0.005f ||
         std::fabs(cur.sharpen - next.sharpen) > 0.005f ||
         cur.perf != next.perf ||
-        cur.smooth != next.smooth ||
+        (cur.extrapolate ? 0 : cur.smooth) != next.smooth ||
         cur.scale != next.scale ||
         cur.lowLatency != next.lowLatency ||
         cur.extrapolate != next.extrapolate;
 
     if (!changed) return;
+
+    if (activeCanHaveProfile()) {
+        addProfile(g_activeExe, next);
+        return;
+    }
 
     cur = next;
     std::wstring p = configPath();
@@ -723,6 +830,8 @@ static void onAutoTimerTick() {
     if (g_running) {
         if (g_activeHwnd && !IsWindow(g_activeHwnd)) {
             stopEngine(false);
+        } else if (g_dll.fgIsRunning && !g_dll.fgIsRunning()) {
+            onEngineDied();
         } else {
             syncConfigFromDll();
         }
@@ -814,6 +923,7 @@ static void onAutoTimerTick() {
     if (g_focusTicks >= AUTO_ACTIVATE_TICKS) {
         HRESULT hr = startEngineForForeground(fg, exe, true);
         if (FAILED(hr)) {
+            notify(L"No se pudo activar en " + exe, engineErrorText(hr));
             // Evita reintentar en bucle sobre una ventana que falló al capturar hasta que cambie el foco.
             g_manualPausedHwnd = fg;
             g_manualPausedExe = exe;
@@ -1018,6 +1128,11 @@ static bool pickExeWithDialog(std::wstring& outExe, bool& outDialogAvailable) {
 }
 
 static void onAddProfile() {
+    if (activeCanHaveProfile()) {
+        addProfile(g_activeExe, g_globalCfg);
+        refreshStatusUi();
+        return;
+    }
     std::wstring exe;
     bool dialogAvailable = false;
     bool picked = pickExeWithDialog(exe, dialogAvailable);
@@ -1043,18 +1158,7 @@ static void onAddProfile() {
         return;
     }
 
-    GameProfile gp;
-    gp.exe = exe;
-    gp.s = currentSettingsRef(); // copia los ajustes actuales mostrados
-    gp.autoActivate = 1;
-    g_profiles.push_back(gp);
-
-    std::wstring p = configPath();
-    saveProfileList(p);
-    saveOneProfile(p, gp);
-
-    g_selectedProfileIdx = static_cast<int>(g_profiles.size());
-    rebuildProfileCombo();
+    addProfile(exe, ProfileSettings(currentSettingsRef())); // copia los ajustes actuales mostrados
     syncControlsFromConfig();
     refreshStatusUi();
 }
@@ -1084,6 +1188,8 @@ static void onRemoveProfile() {
     }
     if (g_activeIsProfile && g_activeExe == exe) {
         g_activeIsProfile = false;
+        applySettingsToDll(g_globalCfg); // si no, el motor seguiría con los ajustes borrados y volverían a guardarse
+        if (g_dll.fgSetProfileLabel) g_dll.fgSetProfileLabel(L"Ajustes globales");
     }
 
     g_selectedProfileIdx = 0;
@@ -1112,7 +1218,8 @@ static HWND addCtrl(const wchar_t* cls, const wchar_t* text, DWORD style, DWORD 
 static void showTrayMenu() {
     HMENU m = CreatePopupMenu();
     AppendMenuW(m, MF_STRING, IDM_SHOW, IsWindowVisible(g_hwnd) ? L"Ocultar ventana" : L"Mostrar ventana");
-    AppendMenuW(m, MF_STRING, IDM_TOGGLE, g_running ? L"Desactivar (Ctrl+Alt+S)" : L"Activar (Ctrl+Alt+S)");
+    AppendMenuW(m, MF_STRING, IDM_TOGGLE, ((g_running ? L"Desactivar" : L"Activar") + hotkeyHint()).c_str());
+    if (g_running) AppendMenuW(m, MF_STRING, IDM_HUD, L"Menú dentro del juego (Insert)");
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(m, MF_STRING, IDM_EXIT, L"Salir");
     POINT pt{};
@@ -1150,9 +1257,9 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         createFonts();
 
         addCtrl(L"STATIC", L"freegeneration", SS_LEFT, 0, 16, 12, 240, 20, 0, true);
-        g_lblStatus = addCtrl(L"STATIC", L"En espera  ·  Pulse Ctrl+Alt+S sobre el juego", SS_LEFT, 0, 16, 32, 368, 18, IDC_STATUS_BADGE);
+        g_lblStatus = addCtrl(L"STATIC", L"", SS_LEFT | SS_ENDELLIPSIS, 0, 16, 32, 368, 18, IDC_STATUS_BADGE);
 
-        g_btnToggle = addCtrl(L"BUTTON", L"Activar  (Ctrl+Alt+S)", BS_PUSHBUTTON, 0, 16, 56, 368, 30, IDC_BTN_TOGGLE, true);
+        g_btnToggle = addCtrl(L"BUTTON", L"Activar", BS_PUSHBUTTON, 0, 16, 56, 368, 30, IDC_BTN_TOGGLE, true);
 
         // Separador visual
         addCtrl(L"STATIC", L"", SS_ETCHEDHORZ, 0, 16, 96, 368, 2, 0);
@@ -1228,16 +1335,21 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         y += 24;
         g_chkHide = addCtrl(L"BUTTON", L"Ocultar a la bandeja al cerrar/minimizar", BS_AUTOCHECKBOX | WS_TABSTOP, 0, 16, y, 368, 20, IDC_HIDE_CHK);
         y += 28;
-        addCtrl(L"STATIC", L"Menú HUD dentro del juego: pulse Insert (Esc o Insert para cerrar)", SS_LEFT, 0, 16, y, 368, 18, 0);
+        addCtrl(L"STATIC", L"Juego en ventana sin bordes. Menú dentro del juego: tecla Insert", SS_LEFT, 0, 16, y, 368, 18, 0);
 
         loadConfig();
         rebuildProfileCombo();
         syncControlsFromConfig();
         g_dll.load();
         applySettingsToDll(g_globalCfg);
-        refreshStatusUi();
         addTrayIcon();
-        RegisterHotKey(hwnd, ID_HOTKEY_TOGGLE, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 'S');
+        if (!RegisterHotKey(hwnd, ID_HOTKEY_TOGGLE, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 'S')) {
+            const bool alt = RegisterHotKey(hwnd, ID_HOTKEY_TOGGLE, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 'G') != FALSE;
+            g_hotkey = alt ? L"Ctrl+Alt+G" : L"";
+            notify(alt ? L"Ctrl+Alt+S está ocupado: use Ctrl+Alt+G" : L"Atajos ocupados: añada un perfil al juego",
+                   alt ? L"Otro programa ya usa Ctrl+Alt+S." : L"Otro programa usa Ctrl+Alt+S y Ctrl+Alt+G. Con un perfil, el juego se activa solo al abrirlo.");
+        }
+        refreshStatusUi();
         SetTimer(hwnd, ID_TIMER_STATS, 500, nullptr);
         return 0;
     }
@@ -1280,6 +1392,9 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case IDM_SHOW:
             if (IsWindowVisible(hwnd)) ShowWindow(hwnd, SW_HIDE);
             else { ShowWindow(hwnd, SW_RESTORE); SetForegroundWindow(hwnd); }
+            return 0;
+        case IDM_HUD:
+            if (g_dll.ToggleHud) g_dll.ToggleHud();
             return 0;
         case IDM_EXIT:
             g_quitting = true;

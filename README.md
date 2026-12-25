@@ -94,6 +94,13 @@ No administrator privileges (no UAC) are required. It installs to `%LOCALAPPDATA
 | `freegeneration-setup-x64.exe /U` | Interactive uninstall (also triggered automatically when run as `desinstalar.exe`). |
 | `freegeneration-setup-x64.exe /U /S` | Silent uninstall. |
 
+**Getting started:**
+
+1. Download and open the installer. The program is not signed, so Windows SmartScreen will warn: *More info* → *Run anyway*, only if you got it from this repository's official page.
+2. Set the game to **borderless window** (exclusive fullscreen cannot be captured).
+3. With the game in front, press **`Ctrl+Alt+S`**. `Insert` opens the in-game menu.
+4. Change anything in that menu: a profile is created for that game, and next time it turns on by itself.
+
 #### Option B: Portable ZIP
 
 Extract `dist/freegeneration-windows-x64.zip` anywhere and launch `freegeneration-gui.exe` (or `host.exe 2 0.5`).
@@ -258,8 +265,8 @@ Open **"freegeneration"** from your application menu or run `freegeneration vent
 
 A zero-dependency native Win32 DPI-aware app that sits in the system tray and saves settings in `%LOCALAPPDATA%\freegeneration\config.ini` under `[freegeneration]` (global defaults), `[profiles]`, and `[profile:<game.exe>]`.
 
-- **Status badge & main button:** shows current state (`En espera · Pulse Ctrl+Alt+S sobre el juego`) and a manual **Activar / Desactivar (`Ctrl+Alt+S`)** toggle.
-- **Per-game profiles:** dropdown selector with **`Global (por defecto)`** and each added `.exe`. Use **`+ Añadir…`** to pick a game executable via file dialog, or **`Quitar`** to delete the selected profile.
+- **Status badge & main button:** shows current state (`En espera · Pulse Ctrl+Alt+S sobre el juego` or, while running, the game and whether it uses `Su perfil` or `Global`); failures are explained there too. If another program owns `Ctrl+Alt+S`, the shortcut becomes `Ctrl+Alt+G`. Next to it, a manual **Activar / Desactivar (`Ctrl+Alt+S`)** toggle.
+- **Per-game profiles:** dropdown selector with **`Global (por defecto)`** and each added `.exe`. The profile is picked automatically from the focused `.exe` name; games without one use `Global`. A profile is created by changing anything in the `Insert` menu, with **`+ Este juego`** (while the game is running), or with **`+ Añadir…`** to browse for the executable; **`Quitar`** deletes the selected one.
 - **Modo (`FG_ADAPTIVE`):** `Fijo (multiplicador)`, `Adaptativo (entero)`, or `Rellenar hasta Hz objetivo`.
 - **Multiplicador (`FG_MULTIPLIER`):** `1x (solo pasar)`, `2x`, `3x`, or `4x` (active in Fixed mode).
 - **Objetivo FPS (`FG_TARGET_FPS`):** `auto` or a numeric FPS target (active in Adaptive/Fill modes).
@@ -275,7 +282,7 @@ A zero-dependency native Win32 DPI-aware app that sits in the system tray and sa
   - `Auto-activar este perfil al enfocar el juego` (`AutoActivate` per `.exe`)
   - `Activar automáticamente en juegos con perfil` (`AutoEnable` global, triggers after ~1.5 s of focus)
   - `Ocultar a la bandeja al cerrar/minimizar` (`HideOnClose`)
-- **System tray icon & menu:** double-click/left-click restores the window; right-click opens `Mostrar/Ocultar ventana`, `Activar/Desactivar (Ctrl+Alt+S)`, and `Salir`.
+- **System tray icon & menu:** double-click/left-click restores the window; right-click opens `Mostrar/Ocultar ventana`, `Activar/Desactivar (Ctrl+Alt+S)`, `Menú dentro del juego (Insert)`, and `Salir`.
 - **Console host & DLL API:** `host.exe 2 0.5` remains available for headless/CLI testing. Custom loaders can bind `freegeneration.dll` directly:
 
 | Function | Description |
@@ -286,6 +293,7 @@ A zero-dependency native Win32 DPI-aware app that sits in the system tray and sa
 | `void SetPerformance(int)` / `SetUiThreshold(float)` / `SetAdaptive(int)` / `SetTargetFps(int)` / `SetSmooth(int)` / `SetScale(int)` / `SetPaused(int)` / `ToggleHud()` | Live updates, pause/resume, and HUD toggle from the GUI or a custom host. |
 | `void fgSetLowLatency(int)` / `int fgGetLowLatency()` / `void fgSetExtrapolate(int)` / `int fgGetExtrapolate()` / `void fgSetSharpen(float)` / `float fgGetSharpen()` | Live getters/setters for low-latency mode (`FG_LOW_LATENCY`), experimental extrapolation (`FG_EXTRAPOLATE`), and RCAS sharpening (`FG_SHARPEN`, 20 DLL exports total). |
 | `void GetStats(int*, float*, float*, int*)` / `GetSettings(...)` | Active flag, real FPS, output FPS, current multiplier, and live settings snapshot. |
+| `void fgSetProfileLabel(const wchar_t*)` / `int fgIsRunning()` / `int fgHudKeyOk()` | `Insert` menu title, whether the engine is still alive, and whether the `Insert` key is free. |
 | `void Shutdown()` | Removes the overlay and releases all resources. Call before `FreeLibrary`. |
 
 ### In-Game HUD Menu (`Insert` / `Ctrl+Alt+O`, OptiScaler-style)

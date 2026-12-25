@@ -25,6 +25,9 @@ static constexpr int RES_README = 103;
 static constexpr int RES_GUI = 104;
 static constexpr int RES_LIC_CUNNY = 105;
 static constexpr int RES_LIC_GPL3 = 106;
+#ifndef FG_VERSION // la pone build-installer.sh con la etiqueta de git
+#define FG_VERSION L"0"
+#endif
 static constexpr wchar_t UNINST_KEY[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\freegeneration";
 
 static bool extractResource(int id, const std::wstring& path) {
@@ -84,12 +87,24 @@ static bool hasArg(int argc, wchar_t** argv, wchar_t flag) {
     return false;
 }
 
+// Cierra el programa si está abierto: con él en marcha Windows no deja reemplazar ni borrar sus archivos.
+static void closeRunningGui() {
+    HWND w = FindWindowW(L"FreegenerationGuiWindow", nullptr);
+    if (!w) return;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(w, &pid);
+    HANDLE p = OpenProcess(SYNCHRONIZE, FALSE, pid);
+    PostMessageW(w, WM_COMMAND, 1003 /* IDM_EXIT de gui.cpp; WM_CLOSE solo la esconde */, 0);
+    if (p) { WaitForSingleObject(p, 5000); CloseHandle(p); }
+}
+
 static int doInstall(const std::wstring& dir, const std::wstring& menuDir, bool silent) {
     if (!silent) {
         std::wstring msg = L"¿Instalar freegeneration (x64) en:\n\n" + dir +
                            L"\n\nNo requiere permisos de administrador y puede desinstalarse desde Aplicaciones de Windows.";
         if (MessageBoxW(nullptr, msg.c_str(), L"Instalar freegeneration", MB_ICONQUESTION | MB_OKCANCEL) != IDOK) return 0;
     }
+    closeRunningGui();
     CreateDirectoryW(dir.c_str(), nullptr);
     const std::wstring dll = dir + L"\\freegeneration.dll";
     const std::wstring host = dir + L"\\host.exe";
@@ -118,7 +133,7 @@ static int doInstall(const std::wstring& dir, const std::wstring& menuDir, bool 
     HKEY k = nullptr;
     if (RegCreateKeyExW(HKEY_CURRENT_USER, UNINST_KEY, 0, nullptr, 0, KEY_WRITE, nullptr, &k, nullptr) == ERROR_SUCCESS) {
         regStr(k, L"DisplayName", L"freegeneration");
-        regStr(k, L"DisplayVersion", L"1.0");
+        regStr(k, L"DisplayVersion", FG_VERSION);
         regStr(k, L"Publisher", L"freegeneration");
         regStr(k, L"InstallLocation", dir);
         regStr(k, L"UninstallString", L"\"" + uninst + L"\" /U");
@@ -131,8 +146,10 @@ static int doInstall(const std::wstring& dir, const std::wstring& menuDir, bool 
 
     if (!silent) {
         std::wstring done = L"freegeneration quedó instalado en:\n" + dir +
-                            L"\n\nUso rápido:\n1. Abra «freegeneration» en el Menú Inicio.\n2. Ponga el juego en ventana o sin bordes.\n3. Pulse Ctrl+Alt+S sobre el juego para activar o desactivar.";
-        MessageBoxW(nullptr, done.c_str(), L"Instalación completa", MB_ICONINFORMATION);
+                            L"\n\nUso rápido:\n1. Ponga el juego en ventana sin bordes.\n2. Con el juego delante, pulse Ctrl+Alt+S para activar o desactivar.\n3. Insert abre el menú dentro del juego; lo que cambie se guarda para ese juego."
+                            L"\n\n¿Abrir freegeneration ahora?";
+        if (MessageBoxW(nullptr, done.c_str(), L"Instalación completa", MB_ICONINFORMATION | MB_YESNO) == IDYES)
+            ShellExecuteW(nullptr, L"open", gui.c_str(), nullptr, dir.c_str(), SW_SHOWNORMAL);
     }
     return 0;
 }
@@ -141,6 +158,7 @@ static int doUninstall(const std::wstring& dir, const std::wstring& menuDir, boo
     if (!silent) {
         if (MessageBoxW(nullptr, L"¿Desinstalar freegeneration de este usuario?", L"Desinstalar freegeneration", MB_ICONQUESTION | MB_YESNO) != IDYES) return 0;
     }
+    closeRunningGui();
     if (!menuDir.empty()) {
         DeleteFileW((menuDir + L"\\freegeneration.lnk").c_str());
         DeleteFileW((menuDir + L"\\freegeneration consola (2x).lnk").c_str());

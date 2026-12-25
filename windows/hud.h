@@ -429,6 +429,7 @@ struct HudCallbacks {
     std::atomic<float>* statGpuMs   = nullptr;
     std::atomic<int>*   statTearing = nullptr;
     std::atomic<int>*   hdrActive   = nullptr; // 0=SDR, 1=HDR
+    void (*profileLabel)(wchar_t* out, int n) = nullptr; // qué perfil manda («» = título normal)
 };
 
 class InGameHud {
@@ -893,7 +894,10 @@ private:
             HGDIOBJ oldFont = gdi_.SelectObject(mem, fontBold_);
             gdi_.SetTextColor(mem, fg_hud::kColText);
             RECT rTitle{ S(10), S(7), hw - S(96), S(25) };
-            DrawTextW(mem, L"freegeneration HUD", -1, &rTitle, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            wchar_t title[96] = L"";
+            if (cb_.profileLabel) cb_.profileLabel(title, 96);
+            DrawTextW(mem, title[0] ? title : L"freegeneration HUD", -1, &rTitle,
+                      DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
 
             const COLORREF dotCol = paused ? fg_hud::kColPaused : (active ? fg_hud::kColOk : fg_hud::kColMuted);
             const wchar_t* stTxt = paused ? L"Pausado" : (active ? L"Activo" : L"En espera");
