@@ -1,0 +1,31 @@
+#version 460
+// Pasada vertical separable (Lanczos2 1D) sobre luminancia CuNNy + Catmull-Rom 5-tap para croma.
+layout(push_constant) uniform P { vec4 tam; }; // entrada y salida en píxeles
+#define IW tam.x
+#define IH tam.y
+#define OW tam.z
+#define OH tam.w
+layout(set=0,binding=0) uniform writeonly image2D dst;
+layout(set=0,binding=1) uniform sampler2D src;
+layout(set=0,binding=2) uniform sampler2D lumH;
+#define R 2.
+float L(float x){x=abs(x);if(x<1e-4)return 1.;if(x>=R)return 0.;x*=3.14159265;return R*sin(x)*sin(x/R)/(x*x);}
+vec3 sharp5(sampler2D t,vec2 uv){
+ vec2 s=vec2(IW,IH),p=uv*s,c=floor(p-.5)+.5,f=p-c;
+ vec2 w0=f*(-.5+f*(1.-.5*f)),w1=1.+f*f*(1.5*f-2.5),w2=f*(.5+f*(2.-1.5*f)),w3=f*f*(.5*f-.5);
+ vec2 w12=w1+w2,m=(c+w2/w12)/s,a=(c-1.)/s,b=(c+2.)/s;
+ vec4 r=vec4(textureLod(t,m,0.).rgb,1.)*w12.x*w12.y
+       +vec4(textureLod(t,vec2(m.x,a.y),0.).rgb,1.)*w12.x*w0.y+vec4(textureLod(t,vec2(a.x,m.y),0.).rgb,1.)*w0.x*w12.y
+       +vec4(textureLod(t,vec2(b.x,m.y),0.).rgb,1.)*w3.x*w12.y+vec4(textureLod(t,vec2(m.x,b.y),0.).rgb,1.)*w12.x*w3.y;
+ return max(r.rgb/r.a,0.);
+}
+layout(local_size_x=8,local_size_y=8) in;
+void main(){
+ ivec2 p=ivec2(gl_GlobalInvocationID.xy); if(p.x>=int(OW)||p.y>=int(OH))return;
+ float sh=IH*2.,q=((float(p.y)+.5)/OH)*sh-.5,k=max(sh/OH,1.);
+ int b=int(floor(q)),n=min(int(ceil(R*k)),4),hi=int(sh)-1;
+ float a=0.,w=0.;
+ for(int y=1-n;y<=n;y++){float c=L((float(b+y)-q)/k);a+=c*texelFetch(lumH,ivec2(p.x,clamp(b+y,0,hi)),0).r;w+=c;}
+ vec2 uv=(vec2(p)+.5)/vec2(OW,OH); vec3 col=sharp5(src,uv); float yv=a/w;
+ imageStore(dst,p,vec4(clamp(col+yv-dot(col,vec3(.2126,.7152,.0722)),0,1),1));
+}

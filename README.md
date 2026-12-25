@@ -361,11 +361,11 @@ A cambio, cada cuadro real puede salir hasta medio turno antes o después de su 
 |---|---|---|---|---|---|
 | Bilineal (lo que hace el escritorio) | casi 0 | 42,02 | 96,22 | 32,03 | 27,82 |
 | `rapido` | 0,32 | 42,68 | 97,59 | 33,05 | 26,68 |
-| `calidad` | 2,98 | 43,32 | 97,67 | 35,47 | 26,09 |
+| `calidad` | 1,60–1,76 (antes 2,98) | 43,32 | 97,67 | 35,47 | 26,09 |
 | LS1 (Lossless Scaling) | 0,59 | 43,33 | 97,54 | 34,11 | 25,49 |
 | FSR 4 sin datos del juego | 1,5 | 42,44 | 97,09 | 33,14 | 30,30 |
 
-- `calidad` corre en cada cuadro mostrado: a 144 Hz son unos 430 ms de GPU por segundo (43 %). Si el juego ya usa toda la tarjeta, bajará sus fps. `rapido` gasta un 5 %.
+- `calidad` corre en cada cuadro mostrado: a 144 Hz son unos 240 ms de GPU por segundo (~24 %, antes 43 % gracias al Lanczos separable + Catmull-Rom de croma). Si el juego ya usa toda la tarjeta, bajará sus fps. `rapido` gasta un 5 %.
 - Ninguno arregla dientes de sierra: conviene dejar puesto el antialias del juego. Solo FSR 4 los suaviza, pero pierde en imagen limpia; no está incluido.
 - Si hay que agrandar 1,3 veces o menos, o la tarjeta no admite cálculo de 16 bits, `calidad` usa `rapido`.
 - Con ratón, el cursor no coincide con la imagen agrandada: mejor con mando. A pantalla completa no hace nada: ahí ya agrandan KDE o Proton.

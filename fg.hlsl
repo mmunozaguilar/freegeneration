@@ -250,22 +250,32 @@ float3 sharp(Texture2D T, float2 p) {
 float far(float3 a, float3 b) { float3 d = abs(a - b); return max(d.r, max(d.g, d.b)); }
 [numthreads(8, 8, 1)] void Hud(uint3 id : SV_DispatchThreadID) {
     if (any(id.xy >= uint2(size))) return;
+    if (opt <= 0) { OutL[id.xy] = 0; return; }
     float2 p = id.xy + 0.5;
     static const float2 R[8] = { {-2,0}, {2,0}, {0,-2}, {0,2}, {-12,-12}, {12,-12}, {-12,12}, {12,12} };
     float3 a = enc(T0[id.xy].rgb), z = enc(T1[id.xy].rgb);
+    float still = far(a, z);
+    if (HDR == 0 && still >= 0.4 * opt) { OutL[id.xy] = 0; return; } // en SDR g <= 1: el primer factor ya sería 0
     // Con todo el entorno casi parado no hay nada que proteger. El flujo propio no vale: sobre un HUD grande ya es cero.
     float fast = 0; float2 v = 0; // el movimiento más rápido del entorno: el del fondo si esto es HUD
     [unroll] for (uint j = 0; j < 4; j++) { float2 f = flowLin(F0, p + R[j] * 16); if (length(f) > fast) { fast = length(f); v = f; } }
-    float still = far(a, z);
+    if (fast <= 2) { OutL[id.xy] = 0; return; }
     float ida = far(a, enc(T1.SampleLevel(S, (p + flowLin(F0, p)) / size, 0).rgb)), vuelta = far(z, enc(T0.SampleLevel(S, (p + flowLin(F1, p)) / size, 0).rgb)), moved = min(ida, vuelta);
-    if (fast <= 2 || still > moved + 0.01) { OutL[id.xy] = 0; return; }
-    // A 12 px se ve el interior de barras y letras gruesas, pero también el de un objeto que pasa por delante. Para contarlo
-    // como HUD, ni el flujo de aquí ni el del entorno, a medio camino, deben explicar el píxel.
-    float otro = min(max(ida, vuelta), far(enc(T0.SampleLevel(S, (p - v / 2) / size, 0).rgb), enc(T1.SampleLevel(S, (p + v / 2) / size, 0).rgb)));
+    if (still > moved + 0.01) { OutL[id.xy] = 0; return; }
     float g = 0; // contraste con el mismo vecino en los dos cuadros: si cambia de lado, es algo fino que pasa por aquí
-    [unroll] for (uint i = 0; i < 8; i++) {
+    [unroll] for (uint i = 0; i < 4; i++) {
         float2 q = (p + R[i]) / size; // con enteros, el compilador de Wine lee otro vecino
-        g = max(g, min(far(a, enc(T0.SampleLevel(S, q, 0).rgb)), far(z, enc(T1.SampleLevel(S, q, 0).rgb))) * (i < 4 ? 1 : saturate((otro - still) / 0.03 - 1)));
+        g = max(g, min(far(a, enc(T0.SampleLevel(S, q, 0).rgb)), far(z, enc(T1.SampleLevel(S, q, 0).rgb))));
+    }
+    // A 12 px se ve el interior de barras y letras gruesas, pero solo aporta si ni el flujo local ni el del entorno explican el píxel.
+    float hi = max(ida, vuelta);
+    if (hi > still + 0.03) {
+        float otro = min(hi, far(enc(T0.SampleLevel(S, (p - v / 2) / size, 0).rgb), enc(T1.SampleLevel(S, (p + v / 2) / size, 0).rgb)));
+        float w12 = saturate((otro - still) / 0.03 - 1);
+        if (w12 > 0) [unroll] for (uint i = 4; i < 8; i++) {
+            float2 q = (p + R[i]) / size;
+            g = max(g, min(far(a, enc(T0.SampleLevel(S, q, 0).rgb)), far(z, enc(T1.SampleLevel(S, q, 0).rgb))) * w12);
+        }
     }
     OutL[id.xy] = saturate(2 - still / (0.2 * opt * g + 1e-4)) * saturate((g - still) * opt / 0.06 - 0.5) * saturate(fast / 2 - 1);
 }
@@ -306,7 +316,7 @@ float far(float3 a, float3 b) { float3 d = abs(a - b); return max(d.r, max(d.g, 
     float2 f = flowLin(F0, p), b = -flowLin(F1, p);
     bool good = false; float4 acc = 0, sum[3]; float2 done[3]; uint i, j; // lo ya calculado: los 2 primeros y el último distinto
     [unroll] for (i = 0; i < 3; i++) { done[i] = 1e9; sum[i] = 0; }
-    float hud = M[id.xy]; float3 fijo = lerp(enc(T0[id.xy].rgb), enc(T1[id.xy].rgb), t);
+    float hud = M[id.xy]; float3 fijo = hud > 0 ? lerp(enc(T0[id.xy].rgb), enc(T1[id.xy].rgb), t) : 0;
     if (hud > 0.99) { OutC[id.xy] = float4(dec(fijo), 1); return; }
     float4 lay = L[uint2(p * cells()) / 2] * (size / lumaSize).xyxy;
     if (any(lay != 0)) {
@@ -348,7 +358,7 @@ float far(float3 a, float3 b) { float3 d = abs(a - b); return max(d.r, max(d.g, 
         float2 seen = i < 10 ? 1 - float2(M.SampleLevel(S, a / size, 0), M.SampleLevel(S, z / size, 0)) : 1;
         c *= seen; // el HUD tapa el fondo y no viaja con él
         float e = 0;
-        [unroll] for (j = 0; j < 5; j++)
+        if (c.x * c.y > 0) [unroll] for (j = 0; j < 5; j++)
             e += dot(abs(enc(T0.SampleLevel(S, (a + D[j]) / size, 0).rgb) - enc(T1.SampleLevel(S, (z + D[j]) / size, 0).rgb)), 1.0 / 15);
         // peso con cola larga: si nada encaja, se promedian todos en vez de elegir uno por píxel y dejar motas
         float k = 0.01 / (lerp(0.3 + 0.5 * (1 - max(c.x, c.y)), e, c.x * c.y) + (i < 10 ? 0.002 : 0) + 0.01);
@@ -359,5 +369,5 @@ float far(float3 a, float3 b) { float3 d = abs(a - b); return max(d.r, max(d.g, 
         if (i < 2) good = e < 0.012 && c.x * c.y > 0.99;
         acc += sum[j] = float4((w.x * sharp(T0, a) + w.y * sharp(T1, z)) / (w.x + w.y), 1) * k;
     }
-    OutC[id.xy] = float4(dec(lerp(acc.rgb / acc.a, fijo, hud)), 1);
+    OutC[id.xy] = float4(dec(hud > 0 ? lerp(acc.rgb / acc.a, fijo, hud) : acc.rgb / acc.a), 1);
 }

@@ -1,0 +1,20 @@
+#version 460
+// Pasada horizontal separable (Lanczos2 1D) sobre la luminancia 2x de CuNNy.
+layout(push_constant) uniform P { vec4 tam; }; // entrada y salida en píxeles
+#define IW tam.x
+#define IH tam.y
+#define OW tam.z
+#define OH tam.w
+layout(set=0,binding=0) uniform writeonly image2D dst;
+layout(set=0,binding=1) uniform sampler2D lum;
+#define R 2.
+float L(float x){x=abs(x);if(x<1e-4)return 1.;if(x>=R)return 0.;x*=3.14159265;return R*sin(x)*sin(x/R)/(x*x);}
+layout(local_size_x=8,local_size_y=8) in;
+void main(){
+ ivec2 p=ivec2(gl_GlobalInvocationID.xy); int lh=int(IH)*2; if(p.x>=int(OW)||p.y>=lh)return;
+ float sw=IW*2.,q=((float(p.x)+.5)/OW)*sw-.5,k=max(sw/OW,1.);
+ int b=int(floor(q)),n=min(int(ceil(R*k)),4),hi=int(sw)-1;
+ float a=0.,w=0.;
+ for(int x=1-n;x<=n;x++){float c=L((float(b+x)-q)/k);a+=c*texelFetch(lum,ivec2(clamp(b+x,0,hi),p.y),0).r;w+=c;}
+ imageStore(dst,p,vec4(a/w,0,0,1));
+}

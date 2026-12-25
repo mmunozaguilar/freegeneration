@@ -9,11 +9,12 @@
 #include "Cunny2.h"
 #include "Cunny3.h"
 #include "Cunny4.h"
-#include "CunnyUne.h"
+#include "CunnyUneH.h"
+#include "CunnyUneV.h"
 #include <map>
 
 class Escala { // vive lo que el proceso: nadie la destruye
-    static constexpr uint32_t PASSES = 7, SOURCES = Interpolator::SLOTS * Interpolator::MAXM;
+    static constexpr uint32_t PASSES = 8, SOURCES = Interpolator::SLOTS * Interpolator::MAXM;
     static constexpr int SRC = -1, NONE = -2; // qué lee cada pase: la imagen del juego, nada, o lo que escribió el pase n
     struct Pass { const uint32_t* code; size_t size; int in[2]; uint32_t w, h, gx, gy; VkFormat fmt; };
     struct Tex { VkImage i; VkDeviceMemory m; VkImageView v; };
@@ -55,7 +56,8 @@ public:
             { P(Cunny2), { 2, 0 }, 3 * w, h, w, h, half },
             { P(Cunny3), { 3, 0 }, 3 * w, h, w, h, half },
             { P(Cunny4), { 4, 0 }, 2 * w, 2 * h, w, h, half },
-            { P(CunnyUne), { SRC, 5 }, ow, oh, ow, oh, fmt } };
+            { P(CunnyUneH), { 5, NONE }, ow, 2 * h, ow, 2 * h, VK_FORMAT_R16_SFLOAT },
+            { P(CunnyUneV), { SRC, 6 }, ow, oh, ow, oh, fmt } };
         else pass = { { P(Easu), { SRC, NONE }, ow, oh, ow, oh, fmt }, { P(Rcas), { 0, NONE }, ow, oh, ow, oh, fmt } };
 #undef P
         VkSamplerCreateInfo si{ VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO }; si.magFilter = si.minFilter = VK_FILTER_LINEAR;
