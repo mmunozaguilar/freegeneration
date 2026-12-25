@@ -508,6 +508,11 @@ ApplicationWindow {
                 }
                 Percent { width: parent.width; key: "FG_FLOW_SCALE"; name: "Detalle del movimiento"; from: 0.25; note: "Más detalle sigue mejor lo fino y gasta más GPU." }
                 Percent { width: parent.width; key: "FG_UI_THRESHOLD"; name: "Protección del HUD"; note: "Súbala si los marcadores del juego tiemblan." }
+                Percent {
+                    width: parent.width; key: "FG_SHARPEN"; name: "Nitidez (RCAS)"
+                    enabled: !!win.p.FG_INSIDE; opacity: enabled ? 1 : 0.45
+                    note: win.p.FG_INSIDE ? "Contra el borroso del TAA o FSR 2. Empiece por poco." : "Solo dentro del juego. Por fuera, Agrandar ya incluye nitidez."
+                }
                 Column {
                     width: parent.width; spacing: 8 * win.u; opacity: win.p.FG_ADAPTIVE ? 1 : 0.45; enabled: win.p.FG_ADAPTIVE > 0
                     Text { text: "Fps que busca Auto"; color: win.ink; font: win.font }

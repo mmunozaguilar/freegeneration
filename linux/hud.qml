@@ -533,6 +533,10 @@ Window {
                     spacing: 8
                     HudSlider { key: "FG_FLOW_SCALE"; label: "Flujo"; from: 0.25 }
                     HudSlider { key: "FG_UI_THRESHOLD"; label: "Protección HUD"; from: 0 }
+                    HudSlider {
+                        key: "FG_SHARPEN"; label: (win.p.FG_INSIDE ?? 0) === 1 ? "Nitidez (RCAS)" : "Nitidez (RCAS) · solo dentro del juego"; from: 0
+                        enabled: (win.p.FG_INSIDE ?? 0) === 1; opacity: enabled ? 1 : 0.5
+                    }
                 }
 
                 // Escalado
