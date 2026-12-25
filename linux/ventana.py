@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # Ventana de ajustes (el aspecto está en ventana.qml): un perfil por juego en ~/.config/freegeneration/perfiles, que lee el lanzador «freegeneration».
-import fcntl, json, os, re, shutil, signal, socket, sqlite3, struct, subprocess, sys, tempfile, zlib
+import fcntl, json, os, re, shutil, signal, socket, sqlite3, struct, subprocess, sys, tempfile, time, zlib
 from pathlib import Path
 from PyQt6.QtCore import QObject, QSocketNotifier, QTimer, QUrl, pyqtProperty, pyqtSignal, pyqtSlot
 from PyQt6.QtGui import QColor, QGuiApplication, QIcon, QImage, QRegion, QSurfaceFormat
@@ -519,10 +519,10 @@ class Backend(QObject):
         return {"ok": True, "text": "Steam ya abre este juego con freegeneration."}
 
 
-def hud_lock():
-    """Lockfile de instancia única para --hud. Si ya hay otro HUD abierto, le envía SIGTERM y devuelve None."""
+def single(name, replace=False):
+    """Una sola instancia. Si ya hay otra le envía SIGTERM y devuelve None; con replace, espera a que guarde y se cierre, y ocupa su sitio."""
     base = Path(os.environ.get("XDG_RUNTIME_DIR") or "/tmp")
-    path = base / "freegeneration-hud.pid"
+    path = base / f"freegeneration-{name}.pid"
     fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -533,9 +533,18 @@ def hud_lock():
                 os.kill(pid, signal.SIGTERM)
         except (OSError, ValueError):
             pass
-        os.close(fd)
-        return None
+        for _ in range(60 if replace else 0):
+            time.sleep(0.05)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                pass
+        else:
+            os.close(fd)
+            return None
     os.ftruncate(fd, 0)
+    os.lseek(fd, 0, os.SEEK_SET)
     os.write(fd, f"{os.getpid()}\n".encode())
     return fd
 
@@ -561,29 +570,25 @@ def show(backend, hud=False):
 
 if __name__ == "__main__":
     hud = "--hud" in sys.argv[1:]
-    lock_fd = hud_lock() if hud else None
-    if hud and lock_fd is None:
+    lock_fd = single("hud") if hud else single("ajustes", replace=True)
+    if lock_fd is None:
         sys.exit(0)
     if not hud:
         f = QSurfaceFormat.defaultFormat(); f.setSamples(4); f.setStencilBufferSize(8); QSurfaceFormat.setDefaultFormat(f)  # cortes inclinados sin dientes
     app = QGuiApplication(sys.argv)
     app.setApplicationName("freegeneration"); app.setDesktopFileName("freegeneration-hud" if hud else "freegeneration-ajustes"); app.setWindowIcon(QIcon.fromTheme("video-display"))
-    sig_notifier = sig_rs = sig_ws = None
-    if hud:
-        sig_rs, sig_ws = socket.socketpair()
-        sig_rs.setblocking(False); sig_ws.setblocking(False)
-        old_wakeup = signal.set_wakeup_fd(sig_ws.fileno(), warn_on_full_buffer=False)
-        signal.signal(signal.SIGTERM, lambda *_: None)
-        sig_notifier = QSocketNotifier(sig_rs.fileno(), QSocketNotifier.Type.Read, app)
-        sig_notifier.activated.connect(lambda: (sig_rs.recv(1024), app.quit()))
+    sig_rs, sig_ws = socket.socketpair()
+    sig_rs.setblocking(False); sig_ws.setblocking(False)
+    old_wakeup = signal.set_wakeup_fd(sig_ws.fileno(), warn_on_full_buffer=False)
+    signal.signal(signal.SIGTERM, lambda *_: None)
+    sig_notifier = QSocketNotifier(sig_rs.fileno(), QSocketNotifier.Type.Read, app)
+    sig_notifier.activated.connect(lambda: (sig_rs.recv(1024), app.quit()))
     backend = Backend(); app.aboutToQuit.connect(backend.flush)
     engine = show(backend, hud=hud)
     code = app.exec() if engine.rootObjects() else 1
     del engine  # antes que el backend, o el QML se queja al cerrar
-    if sig_notifier is not None:
-        sig_notifier.setEnabled(False)
-        signal.set_wakeup_fd(old_wakeup)
-        sig_rs.close(); sig_ws.close()
-    if lock_fd is not None:
-        os.close(lock_fd)
+    sig_notifier.setEnabled(False)
+    signal.set_wakeup_fd(old_wakeup)
+    sig_rs.close(); sig_ws.close()
+    os.close(lock_fd)
     sys.exit(code)
