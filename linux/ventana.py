@@ -270,8 +270,17 @@ def running():
     """Clave del juego abierto con freegeneration, o None."""
     try:
         pid, key = (CACHE / "juego").read_text().rstrip("\n").split(" ", 1)
-        return key if f"FREEGENERATION_JUEGO={pid}".encode() in Path(f"/proc/{int(pid)}/environ").read_bytes().split(b"\0") else None
-    except (OSError, ValueError): return None
+        if f"FREEGENERATION_JUEGO={pid}".encode() in Path(f"/proc/{int(pid)}/environ").read_bytes().split(b"\0"): return key
+    except (OSError, ValueError): pass
+    # Si el archivo falta o quedó viejo, busca el proceso del juego que el lanzador marcó con FREEGENERATION_JUEGO.
+    for proc in Path("/proc").iterdir():
+        if not proc.name.isdigit(): continue
+        try: env = (proc / "environ").read_bytes().split(b"\0")
+        except OSError: continue
+        if not any(e.startswith(b"FREEGENERATION_JUEGO=") for e in env): continue
+        for e in env:
+            if e.startswith(b"SteamGameId=") and (value := e.split(b"=", 1)[1]).isdigit() and value != b"0": return value.decode()
+    return None
 
 
 # ---------------------------------------------------------------- lo que ve ventana.qml
@@ -291,9 +300,9 @@ class Backend(QObject):
     listed = pyqtSignal()
     told = pyqtSignal()     # mensaje y estado del juego abierto
 
-    def __init__(self, steam=HOME / ".local/share/Steam", extra=True, screens=None):
+    def __init__(self, steam=HOME / ".local/share/Steam", extra=True, screens=None, hud=False):
         super().__init__()
-        self.key, self.p, self._message, self._live, self._hz, self._window_hz, self._selected_screen = "", {}, "", {}, 0, 0, 0
+        self.key, self.p, self._message, self._live, self._hz, self._window_hz, self._selected_screen, self.index = "", {}, "", {}, 0, 0, 0, -1
         self._paused, self._log_touched = False, False
         games = steam_games(steam)
         self.lines = {k: line for k, (_, line, _) in games.items()}
@@ -326,7 +335,7 @@ class Backend(QObject):
         self.timer = QTimer(self, singleShot=True, interval=300); self.timer.timeout.connect(self.store)
         self.watch = QTimer(self, interval=1000); self.watch.timeout.connect(self.look); self.watch.start()
         self.quiet = QTimer(self, singleShot=True, interval=7000); self.quiet.timeout.connect(lambda: self.say(""))
-        if self._games: self.pick(0)
+        if self._games and not (hud and not now): self.pick(0)
         self.look()
 
     def say(self, text):
@@ -385,6 +394,7 @@ class Backend(QObject):
 
     @pyqtSlot(str, float)
     def set(self, name, value):
+        if not self.key: return
         value = round(value, 2) if name in ("FG_FLOW_SCALE", "FG_UI_THRESHOLD") else int(value)
         if name == "FG_SMOOTH" and value and self.p.get("FG_EXTRAPOLATE"): return  # Extrapolación la anula
         if self.p.get(name, value) == value:
@@ -492,7 +502,7 @@ class Backend(QObject):
 
     @pyqtProperty("QVariantMap", notify=changed)
     def game(self):
-        if not self._games: return {"key": "", "name": "", "cover": "", "hero": "", "logo": "", "source": "", "colors": palette(None, "freegeneration"), "saved": False}
+        if not self._games or self.index < 0: return {"key": "", "name": "", "cover": "", "hero": "", "logo": "", "source": "", "colors": palette(None, "freegeneration"), "saved": False}
         g = self._games[self.index]
         return {k: g[k] for k in ("key", "name", "cover", "hero", "logo", "colors", "source")} | {"saved": (PROFILES / self.key).is_file()}
 
@@ -633,7 +643,7 @@ if __name__ == "__main__":
     signal.signal(signal.SIGTERM, lambda *_: None)
     sig_notifier = QSocketNotifier(sig_rs.fileno(), QSocketNotifier.Type.Read, app)
     sig_notifier.activated.connect(lambda: (sig_rs.recv(1024), app.quit()))
-    backend = Backend(); app.aboutToQuit.connect(backend.flush)
+    backend = Backend(hud=hud); app.aboutToQuit.connect(backend.flush)
     engine = show(backend, hud=hud)
     code = app.exec() if engine.rootObjects() else 1
     del engine  # antes que el backend, o el QML se queja al cerrar
