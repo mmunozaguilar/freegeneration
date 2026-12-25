@@ -712,9 +712,8 @@ static void onFrame(pw_buffer* b) {
         aim(t);
         lat += ((t - pts) / 1e6 - lat) * (lat == 0 ? 1 : (t - pts) / 1e6 > lat ? 0.3 : 0.05);
         for (int k = 1; k < M; k++) {
-            const int64_t at = tCopy + int64_t(step * k);
-            const int64_t a = lowLatUsed ? at : snap(at);
-            if (a) plan.push_back({ ip->generated(s, k), a, pts, false });
+            // Refrescos enteros desde su real, no por la rejilla: el real no pasa por ella y, a medio refresco del generado, KWin junta los dos y tira uno.
+            plan.push_back({ ip->generated(s, k), lastAt = tCopy + int64_t(step * k), pts, false });
         }
         base = tCopy;
         st.buf += (plan.empty() ? 0 : plan.back().at - t) / 1e6;
