@@ -53,17 +53,29 @@ static int readEnvBool(const char* name) {
     return 0;
 }
 
+static float readEnvFloat(const char* name, float def, float lo, float hi) {
+    if (const char* v = getenv(name)) {
+        char* end = nullptr;
+        float f = strtof(v, &end);
+        if (end != v && *end == '\0' && std::isfinite(f) && f >= lo && f <= hi) return f;
+        fprintf(stderr, "freegeneration: %s=%s no vale; uso %.2f\n", name, v, def);
+    }
+    return def;
+}
+
 // Ajustes en vivo (actualizables sin reiniciar la sesión).
+static const int g_envExtrap = readEnvBool("FG_EXTRAPOLATE");
 static std::atomic<int>   g_mult{ g_env.mult };
 static std::atomic<float> g_flowScale{ g_env.flow };
 static std::atomic<int>   g_perf{ g_env.perf ? 1 : 0 };
 static std::atomic<float> g_ui{ g_env.ui };
 static std::atomic<int>   g_adaptive{ g_env.adaptive };
 static std::atomic<int>   g_targetFps{ g_env.target };
-static std::atomic<int>   g_smooth{ g_env.smooth ? 1 : 0 };
+static std::atomic<int>   g_smooth{ g_envExtrap ? 0 : (g_env.smooth ? 1 : 0) };
 static std::atomic<int>   g_scaleMode{ std::clamp(g_env.scale, 0, 2) };
 static std::atomic<int>   g_lowLatency{ readEnvBool("FG_LOW_LATENCY") };
-static std::atomic<int>   g_extrapolate{ readEnvBool("FG_EXTRAPOLATE") };
+static std::atomic<int>   g_extrapolate{ g_envExtrap };
+static std::atomic<float> g_sharpen{ readEnvFloat("FG_SHARPEN", 0.0f, 0.0f, 1.0f) };
 static std::atomic<int>   g_paused{ 0 };
 static std::atomic<int>   g_hdrActive{ 0 };
 static std::atomic<HWND>  g_overlayWnd{ nullptr };
@@ -71,11 +83,13 @@ static std::atomic<HWND>  g_overlayWnd{ nullptr };
 static constexpr int  ID_HOTKEY_HUD    = 1;
 static constexpr UINT WM_FG_TOGGLE_HUD = WM_APP + 10;
 
-// Estadísticas expuestas vía GetStats.
+// Estadísticas expuestas vía GetStats y HUD in-game.
 static std::atomic<int>   g_statActive{ 0 };
 static std::atomic<float> g_statRealFps{ 0.0f };
 static std::atomic<float> g_statOutFps{ 0.0f };
 static std::atomic<int>   g_statMult{ 1 };
+static std::atomic<float> g_statGpuMs{ 0.0f };
+static std::atomic<int>   g_statTearing{ 0 };
 
 static INT64 now() { // 100 ns exactos con QPC entero de 64 bits
     static const INT64 freq = [] {
@@ -170,6 +184,7 @@ struct Engine {
     ComPtr<ID3D11UnorderedAccessView> back;
     std::unique_ptr<Interpolator> ip;
     FastScaler scaler;
+    FastScaler rcasOnly;
     CunnyScaler cunny;
     Capture cap;
     InGameHud hud;
@@ -277,6 +292,7 @@ struct Engine {
             BOOL tear = FALSE;
             if (SUCCEEDED(fac.As(&f5))) f5->CheckFeatureSupport(DXGI_FEATURE_PRESENT_ALLOW_TEARING, &tear, sizeof(tear));
             flags = tear ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0;
+            g_statTearing = (flags != 0) ? 1 : 0;
             DXGI_SWAP_CHAIN_DESC1 d{};
             d.Width = (UINT)targetOut.cx; d.Height = (UINT)targetOut.cy;
             d.Format = fmt; d.SampleDesc.Count = 1; d.BufferCount = tear ? 2 : 3;
@@ -331,6 +347,7 @@ struct Engine {
         if (newCapSize.cx < 64 || newCapSize.cy < 64) return E_INVALIDARG;
         capSize = newCapSize;
         updateCropFromWindow();
+        rcasOnly.reset();
         scaleModeUsed = g_scaleMode.load();
         SIZE desiredOut = computeTargetOutputSize(scaleModeUsed);
         FG_TRY(createOrResizeSwap(desiredOut));
@@ -352,8 +369,9 @@ struct Engine {
             }
             if (FAILED(hrScale)) {
                 cunny.reset();
+                const float initSharp = g_sharpen.load() > 0.01f ? std::clamp(g_sharpen.load(), 0.0f, 1.0f) : 0.85f;
                 hrScale = scaler.init(dev.Get(), (UINT)srcSize.cx, (UINT)srcSize.cy,
-                                      (UINT)outSize.cx, (UINT)outSize.cy, sFmt, hdrActive);
+                                      (UINT)outSize.cx, (UINT)outSize.cy, sFmt, hdrActive, initSharp);
             }
             if (FAILED(hrScale)) {
                 scaler.reset();
@@ -421,11 +439,14 @@ struct Engine {
         hcb.scaleMode   = &g_scaleMode;
         hcb.lowLatency  = &g_lowLatency;
         hcb.extrapolate = &g_extrapolate;
+        hcb.sharpen     = &g_sharpen;
         hcb.paused      = &g_paused;
         hcb.statActive  = &g_statActive;
         hcb.statRealFps = &g_statRealFps;
         hcb.statOutFps  = &g_statOutFps;
         hcb.statMult    = &g_statMult;
+        hcb.statGpuMs   = &g_statGpuMs;
+        hcb.statTearing = &g_statTearing;
         hcb.hdrActive   = &g_hdrActive;
         hud.create(g_dll, hcb);
 
@@ -531,10 +552,19 @@ struct Engine {
     }
 
     void renderAndPresent(float t) {
-        ID3D11UnorderedAccessView* targetUav = cunny.isReady() ? cunny.inputUav() : (scaler.isReady() ? scaler.inputUav() : back.Get());
+        ID3D11UnorderedAccessView* finalOut = back.Get();
+        ID3D11UnorderedAccessView* targetUav = cunny.isReady()
+            ? cunny.inputUav()
+            : (scaler.isReady() ? scaler.inputUav() : (rcasOnly.isReady() ? rcasOnly.inputUav() : finalOut));
         ip->render(t, targetUav);
-        if (cunny.isReady()) cunny.apply(back.Get());
-        else if (scaler.isReady()) scaler.apply(back.Get());
+        if (cunny.isReady()) {
+            cunny.apply(rcasOnly.isReady() ? rcasOnly.inputUav() : finalOut);
+            if (rcasOnly.isReady()) rcasOnly.apply(finalOut);
+        } else if (scaler.isReady()) {
+            scaler.apply(finalOut);
+        } else if (rcasOnly.isReady()) {
+            rcasOnly.apply(finalOut);
+        }
         ctx->Flush();
     }
 
@@ -568,6 +598,20 @@ struct Engine {
         }
         ip->perf = g_perf.load() != 0;
         ip->hudOpt = 2.0f * g_ui.load();
+
+        // Nitidez RCAS en vivo: modo ligero RCAS-only sin coste cuando FG_SHARPEN <= 0.01.
+        const float wantSharp = std::clamp(g_sharpen.load(), 0.0f, 1.0f);
+        const bool needRcas = (wantSharp > 0.01f) && !scaler.isReady();
+        if (needRcas && (!rcasOnly.isReady() || rcasOnly.outW() != (UINT)outSize.cx || rcasOnly.outH() != (UINT)outSize.cy)) {
+            const DXGI_FORMAT sFmt = hdrActive ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_R8G8B8A8_UNORM;
+            if (FAILED(rcasOnly.initRcas(dev.Get(), (UINT)outSize.cx, (UINT)outSize.cy, sFmt, hdrActive, wantSharp))) {
+                rcasOnly.reset();
+            }
+        } else if (!needRcas && rcasOnly.isReady()) {
+            rcasOnly.reset();
+        }
+        if (rcasOnly.isReady()) rcasOnly.setSharpness(wantSharp);
+        if (scaler.isReady()) scaler.setSharpness(wantSharp > 0.01f ? wantSharp : 0.85f);
 
         // Actualizar recorte del área cliente si el usuario movió/cambió el borde de la ventana
         SIZE oldSrc = srcSize;
@@ -619,11 +663,12 @@ struct Engine {
         // Latencia estimada del procesado de este cuadro
         const double curLat = std::max(0.0, (t1 - t0) / 1e4);
         latMs += (curLat - latMs) * (latMs == 0.0 ? 1.0 : (curLat > latMs ? 0.3 : 0.05));
+        g_statGpuMs = (float)latMs;
 
         updateStats(true, false);
 
         const bool wantExtrapolate = (g_extrapolate.load() != 0) && steady && chosen > 1;
-        const bool wantSmooth = !wantExtrapolate && (g_smooth.load() != 0 || fill) && chosen > 1;
+        const bool wantSmooth = !wantExtrapolate && (g_extrapolate.load() == 0) && (g_smooth.load() != 0 || fill) && chosen > 1;
         const bool wantLowLatency = !wantExtrapolate && !wantSmooth && (g_lowLatency.load() != 0) && steady && chosen > 1;
         if (wantSmooth) {
             usingSmoothPlan = true;
@@ -740,7 +785,10 @@ struct Engine {
         g_statRealFps = 0.0f;
         g_statOutFps = 0.0f;
         g_statMult = 1;
+        g_statGpuMs = 0.0f;
+        g_statTearing = 0;
         scaler.reset();
+        rcasOnly.reset();
         cunny.reset();
         cap.stop();
         if (wnd) DestroyWindow(wnd);
@@ -822,8 +870,8 @@ FG_API void SetAdaptive(int a) { g_adaptive = std::min(std::max(a, 0), 2); }
 // Objetivo de FPS para modos adaptativos (0 = Hz de la pantalla).
 FG_API void SetTargetFps(int fps) { g_targetFps = std::min(std::max(fps, 0), 1000); }
 
-// Suavizado de ritmo (FG_Smooth): 0 apagado, 1 encendido.
-FG_API void SetSmooth(int s) { g_smooth = s ? 1 : 0; }
+// Suavizado de ritmo (FG_Smooth): 0 apagado, 1 encendido (ignorado si FG_EXTRAPOLATE=1).
+FG_API void SetSmooth(int s) { g_smooth = (s && !g_extrapolate.load()) ? 1 : 0; }
 
 // Escalado (FG_Scale): 0 no, 1 rápido (Lanczos3 + RCAS), 2 calidad (CuNNy 3x12 DS).
 FG_API void SetScale(int s) { g_scaleMode = std::clamp(s, 0, 2); }
@@ -835,9 +883,17 @@ FG_API void SetPaused(int p) { g_paused = p ? 1 : 0; }
 FG_API void fgSetLowLatency(int v) { g_lowLatency = v ? 1 : 0; }
 FG_API int  fgGetLowLatency() { return g_lowLatency.load(); }
 
-// Extrapolación experimental (FG_EXTRAPOLATE): 0 apagado, 1 encendido (real al instante + t > 1).
-FG_API void fgSetExtrapolate(int v) { g_extrapolate = v ? 1 : 0; }
+// Extrapolación experimental (FG_EXTRAPOLATE): 0 apagado, 1 encendido (real al instante + t > 1; anula Suavizar).
+FG_API void fgSetExtrapolate(int v) {
+    const int on = v ? 1 : 0;
+    g_extrapolate = on;
+    if (on) g_smooth = 0;
+}
 FG_API int  fgGetExtrapolate() { return g_extrapolate.load(); }
+
+// Nitidez RCAS opcional (FG_SHARPEN): 0.0 apagado (0 coste) a 1.0 máximo.
+FG_API void  fgSetSharpen(float v) { if (std::isfinite(v)) g_sharpen = std::clamp(v, 0.0f, 1.0f); }
+FG_API float fgGetSharpen() { return g_sharpen.load(); }
 
 // Muestra u oculta el menú HUD in-game (equivalente a pulsar Insert).
 FG_API void ToggleHud() {

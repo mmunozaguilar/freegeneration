@@ -10,8 +10,8 @@ Prototipo tipo Lossless Scaling: calcula flujo óptico en la GPU y presenta cuad
 En **Windows** va siempre **por fuera** del juego: captura la ventana y dibuja encima en una ventana transparente a los clics.
 En **Linux** va también por fuera de serie, salvo que pidas explícitamente [dentro del juego](#dentro-o-por-fuera), que tiene menos retraso. Aun por fuera, algún anticheat puede rechazar ventanas superpuestas.
 
-- **Windows (10 1903+ / 11 x64):** DLL con Windows Graphics Capture y D3D11 (`BufferCount=2` con `ALLOW_TEARING`, `Flush` inmediato, temporizador híbrido + *spin-tail*) + interfaz nativa Win32 (`freegeneration-gui.exe`), HUD in-game (`Insert`), bandeja del sistema, perfiles por juego y atajo global `Ctrl+Alt+S`.
-- **Linux (Wayland):** programa aparte (`fuera`) para **KDE Plasma 6** nativo (y respaldo automático vía **XDG Desktop Portal** con `ScreenCast` y `GlobalShortcuts` para **GNOME, Hyprland y Sway** más soporte `wp_tearing_control_v1`) + capa Vulkan implícita opcional (`FG_Inside=1`, con limitador *just-in-time* + *spin-tail*, `VK_AMD_anti_lag` / `VK_KHR_present_wait` automáticos, pipeline split en `3x`/`4x`, FP16 opcional en `Median`/`Layers`, `VK_PRESENT_MODE_FIFO_RELAXED_KHR`, prioridad alta de cola de cómputo y soporte para Gamescope/SteamOS).
+- **Windows (10 1903+ / 11 x64):** DLL con Windows Graphics Capture y D3D11 (`BufferCount=2` con `ALLOW_TEARING`, `Flush` inmediato, temporizador híbrido + *spin-tail*, nitidez RCAS-only opcional vía `FG_SHARPEN`) + interfaz nativa Win32 (`freegeneration-gui.exe`), HUD in-game (`Insert`) con telemetría GPU/tearing/HDR en vivo, bandeja del sistema, perfiles por juego y atajo global `Ctrl+Alt+S`.
+- **Linux (Wayland):** programa aparte (`fuera`) para **KDE Plasma 6** nativo (con *direct scanout* vía `wl_surface_set_opaque_region` y soporte `wp_tearing_control_v1`) y respaldo automático vía **XDG Desktop Portal** (`ScreenCast` y `GlobalShortcuts`) para **GNOME, Hyprland y Sway** + capa Vulkan implícita opcional (`FG_Inside=1`, con limitador *just-in-time* + *spin-tail*, `VK_AMD_anti_lag` / `VK_KHR_present_wait` automáticos, pipeline split en `3x`/`4x`, FP16 opcional en `Median`/`Layers`, nitidez RCAS opcional vía `FG_SHARPEN`, mini-pill `FG_Show_FPS`, telemetría en vivo en HUD, `VK_PRESENT_MODE_FIFO_RELAXED_KHR`, prioridad alta de cola de cómputo y soporte para Gamescope/SteamOS). Para juegos limpios de un jugador en modo externo sin MangoHud, el lanzador usa automáticamente un modo ligero **solo limitador JIT** (`FREEGENERATION_CAP_ONLY=1`).
 
 Los dos sistemas comparten el mismo algoritmo (`fg.hlsl`).
 
@@ -180,6 +180,7 @@ FG_Performance=1 freegeneration
 FG_Smooth=1 freegeneration
 FG_Low_Latency=1 freegeneration
 FG_Extrapolate=1 freegeneration
+FG_Sharpen=0.4 freegeneration
 freegeneration # ver ajustes actuales
 ```
 
@@ -200,17 +201,20 @@ Da igual usar mayúsculas o minúsculas (también acepta los alias `FG_PERFORMAN
 | `FG_UI_Threshold` | `0`–`1` (`0.5`) | Linux y Windows · en vivo | Protección del HUD: `0` = ninguna, `1` = máxima. Súbela si los marcadores tiemblan. |
 | `FG_Adaptive` | `0`, `1` o `2` (`0`) | Linux y Windows · en vivo | `0` = multiplicador fijo. `1` = elige solo multiplicador entero para acercarse a `FG_Target_FPS` sin pasarlo. `2` = *Rellenar*: el juego va suelto y solo genera los cuadros que faltan hasta ~98 % de los Hz. |
 | `FG_Target_FPS` | `auto` o `0`–`1000` (`auto`) | Linux y Windows · en vivo | Objetivo de `FG_Adaptive=1` o `2`. `auto` = Hz de la pantalla. |
-| `FG_Smooth` | `0` o `1` (`0`) | Linux y Windows · en vivo | Guarda medio cuadro más para ritmo parejo y tirones más cortos, a cambio de algo más de retraso (ver [Suavizar](#suavizar)). |
-| `FG_Low_Latency` | `0` o `1` (`0`) | Linux y Windows · en vivo | Modo baja latencia: suelta antes el cuadro real (~2,7–2,9 ms menos de retención a 60→120 FPS) y reduce cola / habilita tearing (`wp_tearing_control_v1` + `IMMEDIATE` en Linux por fuera; `BufferCount=2` + `ALLOW_TEARING` en Windows). Ideal con VRR/FreeSync; con `FG_Smooth=1`, `FG_Adaptive=2` o `FG_Extrapolate=1` ya no adelanta el cuadro real, pero en Linux la cola corta y el tearing siguen activos. |
-| `FG_Extrapolate` | `0` o `1` (`0`) | Linux y Windows · en vivo | **Extrapolación experimental (`t > 1`):** muestra el cuadro real al instante y proyecta hacia adelante sin esperar al siguiente cuadro del juego. Latencia mínima a cambio de bastante más artefactos en bordes, desoclusiones y giros rápidos que la interpolación normal. Tiene prioridad sobre `FG_Smooth` y `FG_Low_Latency`. |
+| `FG_Smooth` | `0` o `1` (`0`) | Linux y Windows · en vivo | Guarda medio cuadro más para ritmo parejo y tirones más cortos, a cambio de algo más de retraso (ver [Suavizar](#suavizar)). Se desactiva y bloquea automáticamente mientras `FG_Extrapolate=1`. |
+| `FG_Low_Latency` | `0` o `1` (`0`) | Linux y Windows · en vivo | Modo baja latencia: suelta antes el cuadro real (`0,65×` dentro/fuera en Linux, `0,67×` en Windows; ~2,7–2,9 ms menos de retención a 60→120 FPS) y reduce cola / habilita tearing (`minImageCount=2` + `wp_tearing_control_v1` + `IMMEDIATE` en Linux por fuera; `BufferCount=2` + `ALLOW_TEARING` en Windows). Ideal con VRR/FreeSync; con `FG_Smooth=1`, `FG_Adaptive=2` o `FG_Extrapolate=1` ya no adelanta el cuadro real, pero la cola corta y el tearing siguen activos. |
+| `FG_Extrapolate` | `0` o `1` (`0`) | Linux y Windows · en vivo | **Extrapolación experimental (`t > 1`):** muestra el cuadro real al instante y proyecta hacia adelante sin esperar al siguiente cuadro del juego. Latencia mínima a cambio de bastante más artefactos en bordes, desoclusiones y giros rápidos que la interpolación normal. Desactiva/bloquea `FG_Smooth` y tiene prioridad sobre `FG_Low_Latency`. |
+| `FG_Sharpen` | `0`–`1` (`0`) | Linux (dentro) y Windows · en vivo | Nitidez RCAS opcional (`0` = apagado, 0 coste de GPU/VRAM). Compatible con SDR, HDR10 PQ y scRGB (`Rcas.comp` antes del HUD en Linux dentro; pase ligero RCAS-only D3D11 en Windows, ajustando también la nitidez de Lanczos3 cuando escala). Acepta separador decimal `.` o `,`. Sin efecto en Linux por fuera (`FG_Inside=0`). |
 | `FG_Scale` | `no`, `rapido`, `calidad` (`no`) | Linux (por fuera) y Windows · en vivo | Agranda el juego en ventana sin bordes hasta llenar la pantalla: `rapido` = FSR 1 (Linux) / Lanczos3+RCAS (Windows); `calidad` = CuNNy 3×12 DS. Sin efecto con `FG_Inside=1`. |
 | `FG_Inside` | `0`, `1` o `solo` (`0`) | Linux · al abrir | `0` = por fuera (de serie). `1` = capa Vulkan dentro del juego (menos retraso; si no puede, cae a por fuera a los 10 s). `solo` = dentro y nunca por fuera (juegos con lanzador propio). **No usar `1`/`solo` en juegos en línea con anticheat.** |
-| `FG_FPS_Limit` | `auto` o `0`–`1000` (`auto`) | Linux · al abrir (por fuera) | Tope de FPS reales del juego (sin contar generados); manda sobre el `fps_limit` de MangoHud. Por fuera usa MangoHud (invisible con `no_display` si no estaba activo). |
+| `FG_FPS_Limit` | `auto` o `0`–`1000` (`auto`) | Linux · al abrir (por fuera)* | Tope de FPS reales del juego (sin contar generados); manda sobre el `fps_limit` de MangoHud. En modo externo sin MangoHud, en **juegos limpios** (sin anticheat ni `desconocido`) usa automáticamente el **limitador JIT** ligero (`FREEGENERATION_CAP_ONLY=1`); en el resto mantiene el respaldo seguro con MangoHud (`no_display,fps_limit=...`). |
 | `FG_MangoHud` | `0` o `1` (`0`) | Linux · al abrir | `1` = activa `MANGOHUD=1`. MangoHud solo cuenta los cuadros del juego; vea `FG_Show_FPS`. |
 | `FG_FreeSync` | `0` o `1` *(sin fijar)* | Linux · próximo encendido | `0` = apagar FreeSync mientras interpola, `1` = no tocarlo. Sin ponerlo, manda `freegeneration freesync`. |
-| `FG_Show_FPS` | `0` o `1` (`1` con MangoHud, si no `0`) | Linux · en vivo | `1` = dibuja arriba a la derecha los FPS que salen al monitor, generados incluidos. Solo por fuera. |
+| `FG_Show_FPS` | `0` o `1` (`1` con MangoHud, si no `0`) | Linux · en vivo | `1` = dibuja arriba a la derecha los FPS que salen al monitor (generados incluidos), sin `exec=` de MangoHud. Funciona tanto **por fuera** (`fuera`) como **dentro** (`FG_Inside=1`, mini-pill compacto compatible con HDR/4K en `hud.comp`, `< 0,01 ms`, 0 coste apagado). |
 | `FG_Log` | `0` o `1` (`0`) | Linux · en vivo | Escribe medidas cada segundo en `journalctl --user`. |
 | `FG_HDR` | `0` o `1` *(auto)* | Windows · al abrir | Control opcional de HDR scRGB: `0` = forzar SDR, `1` = forzar HDR si el monitor/captura lo soportan. |
+
+*\*En `FG_Inside=1` y `FREEGENERATION_CAP_ONLY=1`, cambiar `FG_FPS_Limit` actualiza el limitador JIT en vivo sin reiniciar el juego. En Linux y Windows, los ajustes **en vivo** se aplican al instante; los de **al abrir** (`FG_Inside`, `FG_MangoHud`, `FG_HDR` y `FG_FPS_Limit` con MangoHud externo) solo aplican al volver a abrir el juego.*
 
 En **Windows**, las variables `FG_*` se leen del entorno al iniciar `host.exe` (p. ej. `set FG_Multiplier=3 && host.exe 2 0.5`), o se cambian en vivo desde `freegeneration-gui.exe` o la API de la DLL.
 
@@ -237,13 +241,14 @@ Abre **«freegeneration»** en el menú de aplicaciones o ejecuta `freegeneratio
 - **Panel «Más ajustes»:**
   - **Detalle del movimiento (`FG_FLOW_SCALE`):** deslizador de 25 % a 100 %.
   - **Protección del HUD (`FG_UI_THRESHOLD`):** deslizador de 0 % a 100 %.
+  - **Nitidez (RCAS) (`FG_SHARPEN`):** deslizador de 0 % a 100 % (paso `0,05`). Activo con `FG_Inside=1`; atenuado con aviso «Solo dentro del juego» en modo externo.
   - **Fps que busca Auto (`FG_TARGET_FPS`)** y **Generar solo los que falten (`FG_ADAPTIVE=2`)**: activos cuando `Auto` está seleccionado.
   - **Agrandar hasta llenar la pantalla (`FG_SCALE`):** `No`, `Rápido` (FSR 1) o `Calidad` (CuNNy 3×12 DS). Solo por fuera; mejor con mando porque el cursor no coincide con la imagen escalada.
   - **Baja latencia (VRR) (`FG_LOW_LATENCY`):** suelta antes el cuadro real y pide tearing/menos cola por fuera (`wp_tearing_control_v1`); recomendado con monitores VRR/FreeSync.
-  - **Extrapolación (experimental) (`FG_EXTRAPOLATE`):** muestra el cuadro real al instante y proyecta hacia adelante (`t > 1`) para latencia mínima, con aviso claro sobre más artefactos en bordes y giros rápidos.
+  - **Extrapolación (experimental) (`FG_EXTRAPOLATE`):** muestra el cuadro real al instante y proyecta hacia adelante (`t > 1`) para latencia mínima, con aviso claro sobre más artefactos en bordes y giros rápidos. Desactiva y bloquea automáticamente `Suavizar` (`FG_SMOOTH`).
   - **Pantalla para calcular Hz:** aparece cuando hay más de un monitor conectado para elegir los Hz usados en el cálculo.
   - **Abrir con MangoHud (`FG_MANGOHUD`)** y **Apagar FreeSync al interpolar (`FG_FREESYNC`, solo por fuera)**.
-  - **Ver FPS en pantalla (`FG_SHOW_FPS`):** los que salen al monitor, generados incluidos; solo por fuera.
+  - **Ver FPS en pantalla (`FG_SHOW_FPS`):** los que salen al monitor, generados incluidos; funciona dentro y por fuera (sin `exec=` de MangoHud).
   - **Guardar registro (`FG_LOG`):** para buscar fallos.
   - **Copiar línea para Steam** y **Valores de serie** (borra el perfil guardado).
 
@@ -260,10 +265,11 @@ Aplicación nativa Win32 sin dependencias externas, consciente del DPI, que resi
 - **Objetivo FPS (`FG_TARGET_FPS`):** `auto` o valor numérico (activo en Adaptativo/Rellenar).
 - **Flow Scale (`FG_FLOW_SCALE`):** deslizador `0.25`–`1.00` (de serie `0.50`).
 - **Protección HUD (`FG_UI_THRESHOLD`):** deslizador `0.00`–`1.00` (de serie `0.50`).
+- **Nitidez RCAS (`FG_SHARPEN`):** deslizador `0%`–`100%` en pasos de `10%` (de serie `0%`, 0 coste apagado).
 - **Escalado (`FG_SCALE`):** `No (tamaño nativo)`, `Rápido (Lanczos3 + RCAS)` o `Calidad (CuNNy 3x12 DS)`.
 - **Casillas:**
   - `Modo rendimiento (más rápido, algo menos preciso)` (`FG_PERFORMANCE`)
-  - `Suavizar ritmo de salida (FG_Smooth)` (`FG_SMOOTH`)
+  - `Suavizar ritmo de salida (FG_Smooth)` (`FG_SMOOTH`, se desactiva y bloquea al marcar `Extrapolar`)
   - `Baja latencia (VRR)` (`FG_LOW_LATENCY`)
   - `Extrapolar (exp.)` (`FG_EXTRAPOLATE`)
   - `Auto-activar este perfil al enfocar el juego` (`AutoActivate` por `.exe`)
@@ -278,7 +284,7 @@ Aplicación nativa Win32 sin dependencias externas, consciente del DPI, que resi
 | `void SetMultiplier(int)` | `1` a `4` cuadros mostrados por cada real (por defecto `2`). |
 | `void SetFlowScale(float)` | Resolución del flujo, `0.25` a `1.0` (por defecto `0.5`). |
 | `void SetPerformance(int)` / `SetUiThreshold(float)` / `SetAdaptive(int)` / `SetTargetFps(int)` / `SetSmooth(int)` / `SetScale(int)` / `SetPaused(int)` / `ToggleHud()` | Cambios en vivo, pausa/reanudación y menú HUD desde la GUI o un cargador propio. |
-| `void fgSetLowLatency(int)` / `int fgGetLowLatency()` / `void fgSetExtrapolate(int)` / `int fgGetExtrapolate()` | Lectura y escritura en vivo del modo baja latencia (`FG_LOW_LATENCY`) y extrapolación experimental (`FG_EXTRAPOLATE`). |
+| `void fgSetLowLatency(int)` / `int fgGetLowLatency()` / `void fgSetExtrapolate(int)` / `int fgGetExtrapolate()` / `void fgSetSharpen(float)` / `float fgGetSharpen()` | Lectura y escritura en vivo del modo baja latencia (`FG_LOW_LATENCY`), extrapolación experimental (`FG_EXTRAPOLATE`) y nitidez RCAS (`FG_SHARPEN`, 20 exports totales en la DLL). |
 | `void GetStats(int*, float*, float*, int*)` / `GetSettings(...)` | Estado activo, FPS reales, FPS en pantalla, multiplicador actual y lectura de ajustes en vivo. |
 | `void Shutdown()` | Quita el overlay y libera todo. Llámala antes de `FreeLibrary`. |
 
@@ -286,9 +292,9 @@ Aplicación nativa Win32 sin dependencias externas, consciente del DPI, que resi
 
 Modifica los ajustes en vivo sin salir del juego — los cambios se aplican al instante y se guardan en el perfil activo:
 
-- **Windows (`Insert`):** mientras la generación de cuadros está activa sobre un juego, pulsar **`Insert`** abre un panel HUD oscuro y compacto encima del juego (ratón + teclado, **`Insert`** o **`Esc`** cierra y devuelve el foco al juego). La interpolación sigue corriendo detrás del menú para comparar en tiempo real **Pausar / Reanudar**, `1x–4x`, `Fijo / Adaptativo / Rellenar`, `Objetivo FPS`, `Flow Scale`, `Protección HUD`, `Escalado` (`No / Lanczos3 / CuNNy`), `Rendimiento`, `Suavizar`, `Baja latencia (VRR)` y `Extrapolar (exp.)`. Todos los cambios se sincronizan automáticamente con `freegeneration-gui.exe` y `config.ini`.
-- **Linux — dentro del juego (`FG_Inside=1` → `Insert`):** menú HUD **100 % compute shader en Vulkan** (`linux/hud.comp`, cero dependencias externas, compatible con SDR / HDR10 PQ / scRGB y 0 coste de GPU cuando está cerrado) dibujado directo sobre el juego — funciona incluso en **Gamescope / SteamOS** y **GNOME** a pantalla completa. Se abre/cierra con **`Insert`** (vía `dlopen` X11 en Proton/XWayland, `/dev/input` opcional en Wayland nativo o `freegeneration hud --in-game`), navegas con **↑ / ↓**, cambias con **← / → / Enter** y cierras con **`Insert` / `Esc`**. Incluye controles en vivo para `Estado`, `Multiplicador`, `Modo`, `Objetivo FPS`, `Rendimiento`, `Suavizar`, `Baja latencia`, `Extrapolar (exp)`, `Flujo (Flow Scale)`, `Proteccion HUD` y `Log`.
-- **Linux — panel HUD flotante (`Ctrl+Alt+O` o `freegeneration hud`):** panel compacto y translúcido con ratón y teclado (`linux/hud.qml`) que funciona **tanto por dentro (`FG_Inside=1`) como por fuera (`fuera`)** en juegos Vulkan, Proton, OpenGL y emuladores, con Pausar/Reanudar, FPS en vivo, todos los ajustes en caliente (incluidos `Baja latencia (VRR)` y `Extrapolación (experimental)` con notas/tooltips), límite de fps, MangoHud y dentro/fuera (se aplican al volver a abrir el juego) y acceso a la ventana completa.
+- **Windows (`Insert`):** mientras la generación de cuadros está activa sobre un juego, pulsar **`Insert`** abre un panel HUD oscuro y compacto encima del juego (ratón + teclado, **`Insert`** o **`Esc`** cierra y devuelve el foco al juego). La cabecera muestra los FPS en vivo y una línea compacta de telemetría (`GPU X.Xms · Tearing/Cola · HDR/SDR`). La interpolación sigue corriendo detrás del menú para comparar en tiempo real **Pausar / Reanudar**, `1x–4x`, `Fijo / Adaptativo / Rellenar`, `Objetivo FPS`, `Flow Scale`, `Protección HUD`, `Nitidez RCAS` (`0%–100%` en pasos de `10%`), `Escalado` (`No / Lanczos3 / CuNNy`), `Rendimiento`, `Suavizar` (desactivado y bloqueado al activar `Extrapolar`), `Baja latencia (VRR)` y `Extrapolar (exp.)`. Todos los cambios se sincronizan automáticamente con `freegeneration-gui.exe` y `config.ini`.
+- **Linux — dentro del juego (`FG_Inside=1` → `Insert`):** menú HUD **100 % compute shader en Vulkan** (`linux/hud.comp`, cero dependencias externas, compatible con SDR / HDR10 PQ / scRGB y 0 coste de GPU cuando está cerrado) dibujado directo sobre el juego — funciona incluso en **Gamescope / SteamOS** y **GNOME** a pantalla completa. Se abre/cierra con **`Insert`** (vía `dlopen` X11 en Proton/XWayland, `/dev/input` opcional en Wayland nativo o `freegeneration hud --in-game`), navegas con **↑ / ↓**, cambias con **← / → / Enter** y cierras con **`Insert` / `Esc`**. Incluye telemetría GPU y badges (`GPU 0.8ms | FP16 AL PW FR RCAS` o `FP32`), y controles en vivo para `Estado`, `Multiplicador`, `Modo`, `Objetivo FPS`, `Rendimiento`, `Suavizar` (se desactiva al activar `Extrapolar`), `Baja latencia`, `Extrapolar (exp)`, `Flujo (Flow Scale)`, `Proteccion HUD`, `Nitidez RCAS` (`OFF` / `10%–100%`) y `Log`. Con el menú cerrado y `FG_SHOW_FPS=1`, muestra un mini-pill compacto arriba a la derecha (`90->180 FPS`, `180 FPS` u `OFF`, `< 0,01 ms`, 0 coste apagado).
+- **Linux — panel HUD flotante (`Ctrl+Alt+O` o `freegeneration hud`):** panel compacto y translúcido con ratón y teclado (`linux/hud.qml`) que funciona **tanto por dentro (`FG_Inside=1`) como por fuera (`fuera`)** en juegos Vulkan, Proton, OpenGL y emuladores, con Pausar/Reanudar, FPS en vivo, todos los ajustes en caliente (incluidos `Nitidez (RCAS)` con `FG_Inside=1`, `Baja latencia (VRR)` y `Extrapolación (experimental)` con notas/tooltips), límite de fps, MangoHud y dentro/fuera (marcados como «se aplican al volver a abrir el juego») y acceso a la ventana completa.
 
 ---
 
@@ -300,8 +306,9 @@ Modifica los ajustes en vivo sin salir del juego — los cambios se aplican al i
   - Limita siempre los FPS base a `Hz ÷ M` para dejar GPU libre a la interpolación.
   - En pantallas **VRR / FreeSync**, prueba **`FG_Low_Latency=1`** (`Baja latencia (VRR)`) para soltar antes el cuadro real y acortar la cola de presentación (`wp_tearing_control_v1` en Linux por fuera; `BufferCount=2` + `ALLOW_TEARING` en Windows).
   - Si buscas la mínima latencia en juegos de un jugador sensibles al control, puedes probar **`FG_Extrapolate=1`** (`Extrapolación (experimental)`), que muestra cada cuadro real al instante sin esperar al siguiente — ten en cuenta que genera bastantes más artefactos en bordes, desoclusiones y giros rápidos que la interpolación normal.
-- **MangoHud:**
-  - El contador de MangoHud solo cuenta los cuadros del juego. Con `MANGOHUD=1` o `FG_MangoHud=1`, `freegeneration` dibuja él mismo, arriba a la derecha, los FPS que salen al monitor, generados incluidos (se quita con `FG_Show_FPS=0` o en el menú). Solo por fuera; por dentro los enseña el menú.
+- **MangoHud y microstutter:**
+  - El contador de MangoHud solo cuenta los cuadros del juego. Con `MANGOHUD=1` o `FG_MangoHud=1`, `freegeneration` dibuja él mismo, arriba a la derecha, los FPS que salen al monitor (generados incluidos), sin usar `exec=` de MangoHud (se quita con `FG_Show_FPS=0`). Funciona **tanto por fuera (`fuera`) como por dentro (`FG_Inside=1`)**.
+  - En monitores de Hz fijos, combinar **MangoHud + modo externo (`fuera`)** puede provocar ligero **microstutter** por solapamiento de limitadores/superposiciones. Para juegos limpios de un jugador sin MangoHud, el lanzador activa automáticamente el **limitador JIT ligero** (`FREEGENERATION_CAP_ONLY=1`); en juegos marcados como `anticheat` o `desconocido` nunca carga la capa y mantiene el respaldo seguro con MangoHud (`no_display,fps_limit=...`).
   - En **modo dentro (`FG_Inside=1`)**, `freegeneration` pasa automáticamente `fps_limit=0` a MangoHud (el límite original se guarda en `FREEGENERATION_CAP` y lo aplica la capa Vulkan para no frenar los generados) y **neutraliza automáticamente `vsync=3`** en `MangoHud.conf` (común en GOverlay/MangoJuice) a **`vsync=0`** (Adaptive / `FIFO_RELAXED`) para evitar tirones y latencia extra, salvo que fijes `vsync=` explícitamente en `MANGOHUD_CONFIG`.
 - **FreeSync en KDE Plasma:**
   - Con FreeSync activo a **pantalla completa**, KWin descarta los cuadros generados. Usa **ventana sin bordes** o ejecuta una vez `freegeneration freesync` para que lo apague mientras interpola y lo devuelva al salir (incluso si se va la luz, en el siguiente encendido).
@@ -531,6 +538,24 @@ RX 9070 XT, de 1440p a 4K (24-dic-2026). Lanczos separable + `R16F` en luma + Ca
 - **`FG_Extrapolate=1` (proyección experimental hacia adelante, `t > 1`):**
   - Presenta el cuadro real del juego **al instante** (`t = 1,0`) sin esperar al siguiente cuadro real, y después genera `M−1` cuadros proyectados hacia adelante (`t = 1 + k/M`) desde el cuadro actual mediante proyección iterativa bidireccional, soporte de capas primer plano/fondo, respaldo del cuadro anterior en desoclusiones, bordes acotados y HUD estático fijado (la interpolación normal `t ≤ 1,0` queda intacta bit a bit).
   - **Compromiso honesto:** elimina por completo la espera de interpolación, pero como las zonas recién destapadas tras objetos en movimiento o que entran por los bordes aún no existen, la extrapolación produce **bastantes más artefactos en bordes, desoclusiones y giros rápidos** que la interpolación normal.
+
+### v0.6.0: Auto-pausa en menús, desoclusiones, *direct scanout* y RCAS (25-dic-2026)
+
+- **Auto-pausa en menús estáticos y cursor móvil (`fg.hlsl` `Cut` + `Render`):**
+  - Rejilla adaptativa 64×36 sobre luminancia (`thr = min(0.35, 0.05 + 0.006 * max(l.x, l.y))`) que exige ≥96 % de celdas quietas (`gStill >= 2212`) y como mucho 4 zonas 4×4 activas (`az <= 4`), devolviendo `T1` bit-exacto tanto en `0 < t < 1` como en `t > 1`.
+  - **Verificado en RX 9070 XT:** menú estático + cursor móvil pasó de `34,51 dB` (ghosting) a **`∞ dB`** (SDR `M=2`/`M=3`/`t=1.5`, HDR10 `M=2`, scRGB `M=2`). **0/19 falsos positivos** en vídeo real (`real.py`: `42,72 / 33,96 → 42,72 / 33,96 dB`), paneo lento oscuro preservado (`dark-pan`: **`56,14 dB`** frente a `48,71 dB` estático) y cortes de plano intactos (`cortes_gpu.py`: 20/20, `78,1 dB`).
+- **Mejora de desoclusiones y halos (`fg.hlsl` `Render`):**
+  - Comprobación de consistencia de flujo en `Layers` (`0 < t < 1`) y ponderación confirmada entre vecinos para limpiar halos del oclusor sin penalizar bordes ni fundidos (`disocc` alto contraste banda: `17,20 → 17,80 dB`, **`+0,60 dB`**).
+  - Detector de estela recién destapada en extrapolación (`t > 1`) (`disocc` `t=1.5`: `18,40 → 18,75 dB`, **`+0,35 dB`**; 1440p `bench_extrap` 6 escenas borde/resto/disocc: `28,57/45,88/18,91 → 28,92/46,02/19,10 dB`, **`+0,35 / +0,14 / +0,19 dB`**).
+  - **Coste GPU en RX 9070 XT:** `±0,01 ms` (`0,00 ms` de diferencia en `objeto`/`rapido` 1440p; 10/10 shaders SPIR-V válidos; 8/8 shaders D3D11 `cs_5_0` limpios).
+- **Afinado de `fuera.cpp` (*direct scanout* y baja latencia en Linux):**
+  - Declara `wl_surface_set_opaque_region(0, 0, layerW, layerH)` en cada cuadro real/generado presentado (y la retira en `hide()` / `resetPortalView()`), habilitando ***direct scanout* en KWin (`ZERO_COPY`)** manteniendo ocultación con alfa premultiplicado.
+  - Baja el swapchain de `FG_LOW_LATENCY=1` de `3` a `minImageCount=2`, aplica pacing real `0,65×` sin espera a `lane()`, exige 2 cuadros tarde seguidos (`lateRun >= 2`) para bajar `cut`, corrige el redondeo de fase con `ceil()` en `snap()` y resincroniza `lastAt` al descartar cuadros en cola.
+- **Paridad Linux y Windows:**
+  - Pase opcional **`FG_SHARPEN` (`0..1`)** RCAS (0 coste cuando es `0.0`, compatible SDR/HDR10/scRGB): `Rcas.comp` antes del HUD en Linux dentro; pase ligero RCAS-only D3D11 en Windows (ajustando también la nitidez de Lanczos3 al escalar).
+  - Telemetría en vivo en ambos HUD `Insert` (`GPU X.Xms | FP16 AL PW FR RCAS` en Linux; `GPU X.Xms · Tearing/Cola · HDR/SDR` en Windows) y mini-pill compacto `FG_SHOW_FPS=1` dentro del juego en Linux (`< 0,01 ms`, sin `exec=` de MangoHud).
+  - **Limitador JIT ligero** (`FREEGENERATION_CAP_ONLY=1`) sin MangoHud para juegos limpios por fuera en Linux.
+  - **Bloqueo coherente `Suavizar` + `Extrapolar`** en UI/HUD de Linux y en GUI/HUD/DLL de Windows (20 exports).
 
 ### Límites conocidos
 
