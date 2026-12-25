@@ -1,5 +1,6 @@
 // Interfaz gráfica nativa Win32 para freegeneration (Windows 10 1903+ / 11 x64).
-// 0 dependencias externas, DPI-aware, bandeja del sistema, atajo global Ctrl+Alt+S y ajustes en vivo.
+// 0 dependencias externas, DPI-aware, bandeja del sistema, atajo global Ctrl+Alt+S,
+// perfiles por juego (.exe), auto-activación y ajustes en vivo.
 #ifndef UNICODE
 #define UNICODE
 #endif
@@ -8,22 +9,27 @@
 #endif
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <commdlg.h>
 #include <shellapi.h>
 #include <commctrl.h>
 #include <shlobj.h>
 #include <objbase.h>
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <cwchar>
+#include <cwctype>
 #include <string>
+#include <vector>
 
 static constexpr UINT WM_TRAY = WM_APP + 1;
 static constexpr UINT ID_TRAY_ICON = 1;
 static constexpr UINT ID_TIMER_STATS = 1;
 static constexpr int  ID_HOTKEY_TOGGLE = 1;
+static constexpr int  AUTO_ACTIVATE_TICKS = 3; // ~1,5 s (timer de 500 ms)
 
 // IDs de menú de bandeja
 static constexpr UINT IDM_SHOW   = 1001;
@@ -32,27 +38,33 @@ static constexpr UINT IDM_EXIT   = 1003;
 
 // IDs de controles
 enum CtrlId {
-    IDC_STATUS_BADGE = 2001,
-    IDC_BTN_TOGGLE   = 2002,
-    IDC_MULT_COMBO   = 2003,
-    IDC_ADAPT_COMBO  = 2004,
-    IDC_TARGET_EDIT  = 2005,
-    IDC_FLOW_SLIDER  = 2006,
-    IDC_FLOW_VAL     = 2007,
-    IDC_UI_SLIDER    = 2008,
-    IDC_UI_VAL       = 2009,
-    IDC_PERF_CHK     = 2010,
-    IDC_SMOOTH_CHK   = 2011,
-    IDC_SCALE_COMBO  = 2012,
-    IDC_HIDE_CHK     = 2013
+    IDC_STATUS_BADGE   = 2001,
+    IDC_BTN_TOGGLE     = 2002,
+    IDC_PROFILE_COMBO  = 2003,
+    IDC_BTN_ADD_PROF   = 2004,
+    IDC_BTN_DEL_PROF   = 2005,
+    IDC_MULT_COMBO     = 2006,
+    IDC_ADAPT_COMBO    = 2007,
+    IDC_TARGET_EDIT    = 2008,
+    IDC_FLOW_SLIDER    = 2009,
+    IDC_FLOW_VAL       = 2010,
+    IDC_UI_SLIDER      = 2011,
+    IDC_UI_VAL         = 2012,
+    IDC_PERF_CHK       = 2013,
+    IDC_SMOOTH_CHK     = 2014,
+    IDC_SCALE_COMBO    = 2015,
+    IDC_AUTO_PROF_CHK  = 2016,
+    IDC_AUTO_GLOB_CHK  = 2017,
+    IDC_HIDE_CHK       = 2018
 };
 
 // Firmas de freegeneration.dll cargada dinámicamente
-using FnInit          = HRESULT (WINAPI*)();
-using FnShutdown      = void    (WINAPI*)();
-using FnSetInt        = void    (WINAPI*)(int);
-using FnSetFloat      = void    (WINAPI*)(float);
-using FnGetStats      = void    (WINAPI*)(int*, float*, float*, int*);
+using FnInit             = HRESULT (WINAPI*)();
+using FnShutdown         = void    (WINAPI*)();
+using FnSetInt           = void    (WINAPI*)(int);
+using FnSetFloat         = void    (WINAPI*)(float);
+using FnGetStats         = void    (WINAPI*)(int*, float*, float*, int*);
+using FnGetOpenFileNameW = BOOL    (WINAPI*)(LPOPENFILENAMEW);
 
 struct DllApi {
     HMODULE mod = nullptr;
@@ -83,7 +95,7 @@ struct DllApi {
         auto bind = [this](const char* name, auto& out) {
             FARPROC p = GetProcAddress(mod, name);
             static_assert(sizeof(p) == sizeof(out));
-            memcpy(&out, &p, sizeof(out));
+            std::memcpy(&out, &p, sizeof(out));
         };
         bind("Init", Init);
         bind("Shutdown", Shutdown);
@@ -108,7 +120,7 @@ struct DllApi {
     }
 };
 
-struct Config {
+struct ProfileSettings {
     int mult = 2;       // 1..4
     int adaptive = 0;   // 0=Fijo, 1=Adaptativo, 2=Rellenar
     int targetFps = 0;  // 0=auto
@@ -116,8 +128,13 @@ struct Config {
     float ui = 0.50f;   // 0.0..1.0
     int perf = 0;       // 0/1
     int smooth = 0;     // 0/1
-    int scale = 0;      // 0=no, 1=rapido
-    int hideOnClose = 1;
+    int scale = 0;      // 0=no, 1=rapido, 2=calidad
+};
+
+struct GameProfile {
+    std::wstring exe;      // nombre en minúsculas, p. ej. L"eldenring.exe"
+    ProfileSettings s;
+    int autoActivate = 1;  // 0/1
 };
 
 static HINSTANCE g_inst = nullptr;
@@ -126,16 +143,39 @@ static HFONT g_font = nullptr;
 static HFONT g_fontBold = nullptr;
 static NOTIFYICONDATAW g_nid{};
 static bool g_trayAdded = false;
-static bool g_running = false;
 static bool g_quitting = false;
 static bool g_updatingUi = false;
 static UINT g_dpi = 96;
 static DllApi g_dll;
-static Config g_cfg;
+
+// Configuración y perfiles
+static ProfileSettings g_globalCfg;
+static int g_autoEnable = 0;
+static int g_hideOnClose = 1;
+static std::vector<GameProfile> g_profiles;
+static int g_selectedProfileIdx = 0; // 0 = Global (por defecto), 1..N = g_profiles[idx - 1]
+static std::wstring g_selfExe;
+
+// Estado de ejecución y auto-activación
+static bool g_running = false;
+static bool g_autoStarted = false;
+static HWND g_activeHwnd = nullptr;
+static std::wstring g_activeExe;
+static bool g_activeIsProfile = false;
+
+static HWND g_focusCandidateHwnd = nullptr;
+static std::wstring g_focusCandidateExe;
+static int g_focusTicks = 0;
+
+static HWND g_manualPausedHwnd = nullptr;
+static std::wstring g_manualPausedExe;
 
 // Handles de controles
 static HWND g_lblStatus = nullptr;
 static HWND g_btnToggle = nullptr;
+static HWND g_cbProfile = nullptr;
+static HWND g_btnAddProf = nullptr;
+static HWND g_btnDelProf = nullptr;
 static HWND g_cbMult = nullptr;
 static HWND g_cbAdapt = nullptr;
 static HWND g_edTarget = nullptr;
@@ -146,9 +186,25 @@ static HWND g_lblUi = nullptr;
 static HWND g_chkPerf = nullptr;
 static HWND g_chkSmooth = nullptr;
 static HWND g_cbScale = nullptr;
+static HWND g_chkAutoProf = nullptr;
+static HWND g_chkAutoGlob = nullptr;
 static HWND g_chkHide = nullptr;
 
 static int S(int px) { return MulDiv(px, (int)g_dpi, 96); }
+
+static std::wstring toLowerW(std::wstring s) {
+    for (wchar_t& ch : s) ch = static_cast<wchar_t>(std::towlower(static_cast<wint_t>(ch)));
+    return s;
+}
+
+static std::wstring baseNameLower(const std::wstring& fullPath) {
+    size_t pos = fullPath.find_last_of(L"\\/");
+    std::wstring name = (pos == std::wstring::npos) ? fullPath : fullPath.substr(pos + 1);
+    while (!name.empty() && (name.back() == L' ' || name.back() == L'\t' || name.back() == L'\r' || name.back() == L'\n')) {
+        name.pop_back();
+    }
+    return toLowerW(name);
+}
 
 static std::wstring configPath() {
     PWSTR p = nullptr;
@@ -167,59 +223,237 @@ static std::wstring configPath() {
     return dir + L"\\config.ini";
 }
 
+static ProfileSettings readProfileSettings(const std::wstring& path, const wchar_t* section, const ProfileSettings& def) {
+    ProfileSettings s = def;
+    s.mult = std::clamp((int)GetPrivateProfileIntW(section, L"FG_MULTIPLIER", def.mult, path.c_str()), 1, 4);
+    s.adaptive = std::clamp((int)GetPrivateProfileIntW(section, L"FG_ADAPTIVE", def.adaptive, path.c_str()), 0, 2);
+    s.targetFps = std::clamp((int)GetPrivateProfileIntW(section, L"FG_TARGET_FPS", def.targetFps, path.c_str()), 0, 1000);
+    s.perf = GetPrivateProfileIntW(section, L"FG_PERFORMANCE", def.perf, path.c_str()) ? 1 : 0;
+    s.smooth = GetPrivateProfileIntW(section, L"FG_SMOOTH", def.smooth, path.c_str()) ? 1 : 0;
+    s.scale = std::clamp((int)GetPrivateProfileIntW(section, L"FG_SCALE", def.scale, path.c_str()), 0, 2);
+
+    wchar_t buf[64]{};
+    wchar_t fdef[32]{};
+    swprintf_s(fdef, L"%.2f", def.flow);
+    GetPrivateProfileStringW(section, L"FG_FLOW_SCALE", fdef, buf, 64, path.c_str());
+    float f = (float)_wtof(buf);
+    if (f >= 0.25f && f <= 1.0f) s.flow = f;
+
+    swprintf_s(fdef, L"%.2f", def.ui);
+    GetPrivateProfileStringW(section, L"FG_UI_THRESHOLD", fdef, buf, 64, path.c_str());
+    float u = (float)_wtof(buf);
+    if (u >= 0.0f && u <= 1.0f) s.ui = u;
+    return s;
+}
+
+static void writeProfileSettings(const std::wstring& path, const wchar_t* section, const ProfileSettings& s) {
+    auto writeInt = [&](const wchar_t* k, int v) {
+        wchar_t b[32];
+        swprintf_s(b, L"%d", v);
+        WritePrivateProfileStringW(section, k, b, path.c_str());
+    };
+    auto writeFloat = [&](const wchar_t* k, float v) {
+        wchar_t b[32];
+        swprintf_s(b, L"%.2f", v);
+        WritePrivateProfileStringW(section, k, b, path.c_str());
+    };
+    writeInt(L"FG_MULTIPLIER", s.mult);
+    writeInt(L"FG_ADAPTIVE", s.adaptive);
+    writeInt(L"FG_TARGET_FPS", s.targetFps);
+    writeFloat(L"FG_FLOW_SCALE", s.flow);
+    writeFloat(L"FG_UI_THRESHOLD", s.ui);
+    writeInt(L"FG_PERFORMANCE", s.perf);
+    writeInt(L"FG_SMOOTH", s.smooth);
+    writeInt(L"FG_SCALE", s.scale);
+}
+
+static bool isIgnoredSystemExe(const std::wstring& exe) {
+    if (exe.empty()) return true;
+    if (!g_selfExe.empty() && exe == g_selfExe) return true;
+    static const wchar_t* const kIgnored[] = {
+        L"freegeneration-gui.exe",
+        L"host.exe",
+        L"explorer.exe",
+        L"dwm.exe",
+        L"shellhost.exe",
+        L"shellexperiencehost.exe",
+        L"startmenuexperiencehost.exe",
+        L"searchhost.exe",
+        L"searchapp.exe",
+        L"applicationframehost.exe",
+        L"taskmgr.exe",
+        L"lockapp.exe",
+        L"logonui.exe",
+        L"sihost.exe",
+        L"ctfmon.exe",
+        L"textinputhost.exe",
+        L"csrss.exe",
+        L"winlogon.exe",
+        L"services.exe",
+        L"lsass.exe",
+        L"svchost.exe",
+        L"systemsettings.exe",
+        L"cmd.exe",
+        L"powershell.exe",
+        L"pwsh.exe",
+        L"conhost.exe"
+    };
+    for (const wchar_t* name : kIgnored) {
+        if (exe == name) return true;
+    }
+    return false;
+}
+
+static bool isSelfOrHelperExe(const std::wstring& exe) {
+    if (exe.empty()) return true;
+    if (!g_selfExe.empty() && exe == g_selfExe) return true;
+    return exe == L"freegeneration-gui.exe" || exe == L"host.exe";
+}
+
+static int findProfileIndex(const std::wstring& exeLower) {
+    for (size_t i = 0; i < g_profiles.size(); ++i) {
+        if (g_profiles[i].exe == exeLower) return static_cast<int>(i);
+    }
+    return -1;
+}
+
+static void saveGlobalConfig(const std::wstring& p) {
+    if (p.empty()) return;
+    writeProfileSettings(p, L"freegeneration", g_globalCfg);
+    wchar_t b[32];
+    swprintf_s(b, L"%d", g_autoEnable ? 1 : 0);
+    WritePrivateProfileStringW(L"freegeneration", L"AutoEnable", b, p.c_str());
+    swprintf_s(b, L"%d", g_hideOnClose ? 1 : 0);
+    WritePrivateProfileStringW(L"freegeneration", L"HideOnClose", b, p.c_str());
+}
+
+static void saveProfileList(const std::wstring& p) {
+    if (p.empty()) return;
+    WritePrivateProfileStringW(L"profiles", nullptr, nullptr, p.c_str());
+    if (g_profiles.empty()) return;
+    wchar_t b[32];
+    swprintf_s(b, L"%u", static_cast<unsigned>(g_profiles.size()));
+    WritePrivateProfileStringW(L"profiles", L"Count", b, p.c_str());
+    for (size_t i = 0; i < g_profiles.size(); ++i) {
+        wchar_t key[32];
+        swprintf_s(key, L"%u", static_cast<unsigned>(i));
+        WritePrivateProfileStringW(L"profiles", key, g_profiles[i].exe.c_str(), p.c_str());
+    }
+}
+
+static void saveOneProfile(const std::wstring& p, const GameProfile& prof) {
+    if (p.empty() || prof.exe.empty()) return;
+    std::wstring sec = L"profile:" + prof.exe;
+    writeProfileSettings(p, sec.c_str(), prof.s);
+    wchar_t b[32];
+    swprintf_s(b, L"%d", prof.autoActivate ? 1 : 0);
+    WritePrivateProfileStringW(sec.c_str(), L"AutoActivate", b, p.c_str());
+}
+
+static void saveCurrentSelection() {
+    std::wstring p = configPath();
+    if (p.empty()) return;
+    saveGlobalConfig(p);
+    if (g_selectedProfileIdx > 0 && static_cast<size_t>(g_selectedProfileIdx - 1) < g_profiles.size()) {
+        saveOneProfile(p, g_profiles[static_cast<size_t>(g_selectedProfileIdx - 1)]);
+    }
+}
+
 static void loadConfig() {
     std::wstring p = configPath();
     if (p.empty()) return;
-    g_cfg.mult = std::clamp((int)GetPrivateProfileIntW(L"freegeneration", L"FG_MULTIPLIER", 2, p.c_str()), 1, 4);
-    g_cfg.adaptive = std::clamp((int)GetPrivateProfileIntW(L"freegeneration", L"FG_ADAPTIVE", 0, p.c_str()), 0, 2);
-    g_cfg.targetFps = std::clamp((int)GetPrivateProfileIntW(L"freegeneration", L"FG_TARGET_FPS", 0, p.c_str()), 0, 1000);
-    g_cfg.perf = GetPrivateProfileIntW(L"freegeneration", L"FG_PERFORMANCE", 0, p.c_str()) ? 1 : 0;
-    g_cfg.smooth = GetPrivateProfileIntW(L"freegeneration", L"FG_SMOOTH", 0, p.c_str()) ? 1 : 0;
-    g_cfg.scale = std::clamp((int)GetPrivateProfileIntW(L"freegeneration", L"FG_SCALE", 0, p.c_str()), 0, 2);
-    g_cfg.hideOnClose = GetPrivateProfileIntW(L"freegeneration", L"HideOnClose", 1, p.c_str()) ? 1 : 0;
 
-    wchar_t buf[64]{};
-    GetPrivateProfileStringW(L"freegeneration", L"FG_FLOW_SCALE", L"0.50", buf, 64, p.c_str());
-    float f = (float)_wtof(buf);
-    if (f >= 0.25f && f <= 1.0f) g_cfg.flow = f;
+    ProfileSettings def;
+    g_globalCfg = readProfileSettings(p, L"freegeneration", def);
+    g_autoEnable = GetPrivateProfileIntW(L"freegeneration", L"AutoEnable", 0, p.c_str()) ? 1 : 0;
+    g_hideOnClose = GetPrivateProfileIntW(L"freegeneration", L"HideOnClose", 1, p.c_str()) ? 1 : 0;
 
-    GetPrivateProfileStringW(L"freegeneration", L"FG_UI_THRESHOLD", L"0.50", buf, 64, p.c_str());
-    float u = (float)_wtof(buf);
-    if (u >= 0.0f && u <= 1.0f) g_cfg.ui = u;
+    g_profiles.clear();
+    auto addLoadedExe = [&](const std::wstring& raw) {
+        std::wstring exe = baseNameLower(raw);
+        if (isSelfOrHelperExe(exe) || findProfileIndex(exe) >= 0) return;
+        std::wstring sec = L"profile:" + exe;
+        GameProfile gp;
+        gp.exe = exe;
+        gp.s = readProfileSettings(p, sec.c_str(), g_globalCfg);
+        gp.autoActivate = GetPrivateProfileIntW(sec.c_str(), L"AutoActivate", 1, p.c_str()) ? 1 : 0;
+        g_profiles.push_back(std::move(gp));
+    };
+
+    // 1. Leer lista ordenada desde [profiles]
+    int count = std::clamp((int)GetPrivateProfileIntW(L"profiles", L"Count", 0, p.c_str()), 0, 512);
+    for (int i = 0; i < count; ++i) {
+        wchar_t key[32];
+        swprintf_s(key, L"%d", i);
+        wchar_t val[MAX_PATH]{};
+        DWORD n = GetPrivateProfileStringW(L"profiles", key, L"", val, MAX_PATH, p.c_str());
+        if (n > 0) addLoadedExe(std::wstring(val, n));
+    }
+
+    // 2. Descubrir también cualquier sección [profile:<exe>] escrita manualmente
+    size_t cap = 4096;
+    std::vector<wchar_t> names;
+    for (;;) {
+        names.assign(cap, L'\0');
+        DWORD n = GetPrivateProfileSectionNamesW(names.data(), static_cast<DWORD>(cap), p.c_str());
+        if (n < cap - 2 || cap >= 65536) break;
+        cap *= 2;
+    }
+    const std::wstring prefix = L"profile:";
+    for (const wchar_t* cur = names.data(); *cur; cur += std::wcslen(cur) + 1) {
+        std::wstring sec(cur);
+        std::wstring low = toLowerW(sec);
+        if (low.size() > prefix.size() && low.compare(0, prefix.size(), prefix) == 0) {
+            addLoadedExe(sec.substr(prefix.size()));
+        }
+    }
+
+    if (g_selectedProfileIdx > static_cast<int>(g_profiles.size())) {
+        g_selectedProfileIdx = 0;
+    }
 }
 
-static void saveConfig() {
-    std::wstring p = configPath();
-    if (p.empty()) return;
-    auto writeInt = [&](const wchar_t* k, int v) {
-        wchar_t b[32]; swprintf_s(b, L"%d", v);
-        WritePrivateProfileStringW(L"freegeneration", k, b, p.c_str());
-    };
-    auto writeFloat = [&](const wchar_t* k, float v) {
-        wchar_t b[32]; swprintf_s(b, L"%.2f", v);
-        WritePrivateProfileStringW(L"freegeneration", k, b, p.c_str());
-    };
-    writeInt(L"FG_MULTIPLIER", g_cfg.mult);
-    writeInt(L"FG_ADAPTIVE", g_cfg.adaptive);
-    writeInt(L"FG_TARGET_FPS", g_cfg.targetFps);
-    writeFloat(L"FG_FLOW_SCALE", g_cfg.flow);
-    writeFloat(L"FG_UI_THRESHOLD", g_cfg.ui);
-    writeInt(L"FG_PERFORMANCE", g_cfg.perf);
-    writeInt(L"FG_SMOOTH", g_cfg.smooth);
-    writeInt(L"FG_SCALE", g_cfg.scale);
-    writeInt(L"HideOnClose", g_cfg.hideOnClose);
+static ProfileSettings& currentSettingsRef() {
+    if (g_selectedProfileIdx > 0 && static_cast<size_t>(g_selectedProfileIdx - 1) < g_profiles.size()) {
+        return g_profiles[static_cast<size_t>(g_selectedProfileIdx - 1)].s;
+    }
+    return g_globalCfg;
 }
 
-static void applyConfigToDll() {
+static void applySettingsToDll(const ProfileSettings& s) {
     if (!g_dll.mod) return;
-    if (g_dll.SetMultiplier)  g_dll.SetMultiplier(g_cfg.mult);
-    if (g_dll.SetAdaptive)    g_dll.SetAdaptive(g_cfg.adaptive);
-    if (g_dll.SetTargetFps)   g_dll.SetTargetFps(g_cfg.targetFps);
-    if (g_dll.SetFlowScale)   g_dll.SetFlowScale(g_cfg.flow);
-    if (g_dll.SetUiThreshold) g_dll.SetUiThreshold(g_cfg.ui);
-    if (g_dll.SetPerformance) g_dll.SetPerformance(g_cfg.perf);
-    if (g_dll.SetSmooth)      g_dll.SetSmooth(g_cfg.smooth);
-    if (g_dll.SetScale)       g_dll.SetScale(g_cfg.scale);
+    if (g_dll.SetMultiplier)  g_dll.SetMultiplier(s.mult);
+    if (g_dll.SetAdaptive)    g_dll.SetAdaptive(s.adaptive);
+    if (g_dll.SetTargetFps)   g_dll.SetTargetFps(s.targetFps);
+    if (g_dll.SetFlowScale)   g_dll.SetFlowScale(s.flow);
+    if (g_dll.SetUiThreshold) g_dll.SetUiThreshold(s.ui);
+    if (g_dll.SetPerformance) g_dll.SetPerformance(s.perf);
+    if (g_dll.SetSmooth)      g_dll.SetSmooth(s.smooth);
+    if (g_dll.SetScale)       g_dll.SetScale(s.scale);
+}
+
+static std::wstring getWindowExeName(HWND hwnd) {
+    if (!hwnd || !IsWindow(hwnd)) return L"";
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    if (!pid || pid == GetCurrentProcessId()) return L"";
+    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!h) return L"";
+    wchar_t buf[1024]{};
+    DWORD sz = static_cast<DWORD>(sizeof(buf) / sizeof(buf[0]));
+    BOOL ok = QueryFullProcessImageNameW(h, 0, buf, &sz);
+    CloseHandle(h);
+    if (!ok || sz == 0) return L"";
+    return baseNameLower(std::wstring(buf, sz));
+}
+
+static std::wstring findTopNonSystemExe() {
+    for (HWND w = GetWindow(g_hwnd, GW_HWNDNEXT); w; w = GetWindow(w, GW_HWNDNEXT)) {
+        if (!IsWindowVisible(w) || IsIconic(w)) continue;
+        std::wstring exe = getWindowExeName(w);
+        if (!exe.empty() && !isIgnoredSystemExe(exe)) return exe;
+    }
+    return L"";
 }
 
 static void updateTrayTip(const wchar_t* text) {
@@ -231,23 +465,97 @@ static void updateTrayTip(const wchar_t* text) {
 
 static void refreshStatusUi() {
     if (!g_lblStatus || !g_btnToggle) return;
-    int active = 0, mult = g_cfg.mult;
+    int active = 0, mult = g_globalCfg.mult;
     float realFps = 0.0f, outFps = 0.0f;
     if (g_running && g_dll.GetStats) g_dll.GetStats(&active, &realFps, &outFps, &mult);
 
-    wchar_t status[160]{};
+    wchar_t status[200]{};
+    wchar_t tip[128]{};
     if (!g_dll.mod) {
-        swprintf_s(status, L"Error: no se encontró freegeneration.dll");
+        wcsncpy_s(status, L"Error: no se encontró freegeneration.dll", _TRUNCATE);
+        wcsncpy_s(tip, L"freegeneration — Error DLL", _TRUNCATE);
     } else if (!g_running) {
-        swprintf_s(status, L"En espera  ·  Pulse Ctrl+Alt+S sobre el juego");
+        if (g_autoEnable && g_focusTicks > 0 && !g_focusCandidateExe.empty()) {
+            std::wstring s = L"Auto-activando " + g_focusCandidateExe + L"…";
+            std::wstring t = L"freegeneration — Auto-activando " + g_focusCandidateExe;
+            wcsncpy_s(status, s.c_str(), _TRUNCATE);
+            wcsncpy_s(tip, t.c_str(), _TRUNCATE);
+        } else if (g_autoEnable && !g_profiles.empty()) {
+            wcsncpy_s(status, L"En espera (auto)  ·  Ctrl+Alt+S sobre el juego", _TRUNCATE);
+            wcsncpy_s(tip, L"freegeneration — En espera (auto)", _TRUNCATE);
+        } else {
+            wcsncpy_s(status, L"En espera  ·  Pulse Ctrl+Alt+S sobre el juego", _TRUNCATE);
+            wcsncpy_s(tip, L"freegeneration — En espera", _TRUNCATE);
+        }
     } else if (active && realFps > 0.5f) {
-        swprintf_s(status, L"Activo (%dx)  ·  %.0f real → %.0f FPS", mult, realFps, outFps);
+        if (g_activeIsProfile && !g_activeExe.empty()) {
+            wchar_t tail[64]{};
+            swprintf_s(tail, L" (%dx)  ·  %.0f → %.0f FPS", mult, realFps, outFps);
+            std::wstring s = (g_autoStarted ? L"Auto · " : L"") + g_activeExe + tail;
+            wchar_t tipTail[32]{};
+            swprintf_s(tipTail, L" (%dx)", mult);
+            std::wstring t = L"freegeneration — " + g_activeExe + tipTail;
+            wcsncpy_s(status, s.c_str(), _TRUNCATE);
+            wcsncpy_s(tip, t.c_str(), _TRUNCATE);
+        } else {
+            swprintf_s(status, L"Activo (%dx)  ·  %.0f real → %.0f FPS", mult, realFps, outFps);
+            wcsncpy_s(tip, L"freegeneration — Activo", _TRUNCATE);
+        }
     } else {
-        swprintf_s(status, L"Capturando  ·  Enfoque el juego");
+        if (!g_activeExe.empty()) {
+            std::wstring s = std::wstring(g_autoStarted ? L"Capturando (auto) · " : L"Capturando · ") + g_activeExe;
+            std::wstring t = L"freegeneration — Capturando " + g_activeExe;
+            wcsncpy_s(status, s.c_str(), _TRUNCATE);
+            wcsncpy_s(tip, t.c_str(), _TRUNCATE);
+        } else {
+            wcsncpy_s(status, L"Capturando  ·  Enfoque el juego", _TRUNCATE);
+            wcsncpy_s(tip, L"freegeneration — Capturando", _TRUNCATE);
+        }
     }
     SetWindowTextW(g_lblStatus, status);
     SetWindowTextW(g_btnToggle, g_running ? L"Detener  (Ctrl+Alt+S)" : L"Activar  (Ctrl+Alt+S)");
-    updateTrayTip(g_running ? L"freegeneration — Activo" : L"freegeneration — En espera");
+    updateTrayTip(tip);
+}
+
+static void stopEngine(bool markManualPause) {
+    if (markManualPause && !g_activeExe.empty()) {
+        g_manualPausedExe = g_activeExe;
+        g_manualPausedHwnd = g_activeHwnd;
+    }
+    if (g_dll.mod && g_dll.Shutdown) g_dll.Shutdown();
+    g_running = false;
+    g_autoStarted = false;
+    g_activeHwnd = nullptr;
+    g_activeExe.clear();
+    g_activeIsProfile = false;
+    g_focusCandidateHwnd = nullptr;
+    g_focusCandidateExe.clear();
+    g_focusTicks = 0;
+}
+
+static HRESULT startEngineForForeground(HWND expectedFg, const std::wstring& exeLower, bool fromAuto) {
+    if (!g_dll.load()) return E_FAIL;
+    int pIdx = findProfileIndex(exeLower);
+    bool useProfile = (pIdx >= 0);
+    const ProfileSettings& targetCfg = useProfile ? g_profiles[static_cast<size_t>(pIdx)].s : g_globalCfg;
+    applySettingsToDll(targetCfg);
+
+    if (expectedFg && GetForegroundWindow() != expectedFg) {
+        return S_FALSE;
+    }
+
+    HRESULT hr = g_dll.Init();
+    if (SUCCEEDED(hr)) {
+        g_running = true;
+        g_autoStarted = fromAuto;
+        g_activeHwnd = expectedFg;
+        g_activeExe = exeLower;
+        g_activeIsProfile = useProfile;
+        g_focusCandidateHwnd = nullptr;
+        g_focusCandidateExe.clear();
+        g_focusTicks = 0;
+    }
+    return hr;
 }
 
 static void toggleEngine(bool fromHotkey) {
@@ -258,23 +566,23 @@ static void toggleEngine(bool fromHotkey) {
         }
         return;
     }
-    applyConfigToDll();
     if (g_running) {
-        g_dll.Shutdown();
-        g_running = false;
+        stopEngine(true);
     } else {
-        // Si se pulsa el botón desde nuestra propia ventana, dar un breve margen o avisar si no hay otra ventana delante.
-        if (!fromHotkey && GetForegroundWindow() == g_hwnd) {
+        HWND fg = GetForegroundWindow();
+        if (!fromHotkey && fg == g_hwnd) {
             ShowWindow(g_hwnd, SW_HIDE);
             MessageBoxW(nullptr, L"Enfoque la ventana del juego y pulse Ctrl+Alt+S para activar freegeneration sobre ella.", L"freegeneration", MB_ICONINFORMATION);
             ShowWindow(g_hwnd, SW_SHOW);
             refreshStatusUi();
             return;
         }
-        HRESULT hr = g_dll.Init();
-        if (SUCCEEDED(hr)) {
-            g_running = true;
-        } else {
+        // Inicio manual: limpia cualquier pausa previa y aplica el perfil si coincide el .exe.
+        g_manualPausedHwnd = nullptr;
+        g_manualPausedExe.clear();
+        std::wstring fgExe = getWindowExeName(fg);
+        HRESULT hr = startEngineForForeground(fg, fgExe, false);
+        if (FAILED(hr)) {
             g_running = false;
             if (!fromHotkey) {
                 wchar_t msg[128];
@@ -286,72 +594,346 @@ static void toggleEngine(bool fromHotkey) {
     refreshStatusUi();
 }
 
-static void readControlsToConfig() {
-    if (g_updatingUi) return;
-    int mIdx = (int)SendMessageW(g_cbMult, CB_GETCURSEL, 0, 0);
-    if (mIdx >= 0 && mIdx <= 3) g_cfg.mult = mIdx + 1;
-
-    int aIdx = (int)SendMessageW(g_cbAdapt, CB_GETCURSEL, 0, 0);
-    if (aIdx >= 0 && aIdx <= 2) g_cfg.adaptive = aIdx;
-
-    wchar_t tbuf[32]{};
-    GetWindowTextW(g_edTarget, tbuf, 32);
-    if (_wcsicmp(tbuf, L"auto") == 0 || tbuf[0] == 0) {
-        g_cfg.targetFps = 0;
-    } else {
-        int val = _wtoi(tbuf);
-        g_cfg.targetFps = std::clamp(val, 0, 1000);
+static void onAutoTimerTick() {
+    // 1. Si el motor estaba corriendo y la ventana del juego se cerró, detener limpiamente.
+    if (g_running) {
+        if (g_activeHwnd && !IsWindow(g_activeHwnd)) {
+            stopEngine(false);
+        }
+        refreshStatusUi();
+        return;
     }
 
-    int flowPos = (int)SendMessageW(g_slFlow, TBM_GETPOS, 0, 0); // 25..100
-    g_cfg.flow = std::clamp(flowPos / 100.0f, 0.25f, 1.0f);
+    HWND fg = GetForegroundWindow();
 
-    int uiPos = (int)SendMessageW(g_slUi, TBM_GETPOS, 0, 0); // 0..100
-    g_cfg.ui = std::clamp(uiPos / 100.0f, 0.0f, 1.0f);
+    // 2. Si el usuario pausó manualmente un juego, mantener pausa hasta que cierre o cambie a otra app/juego.
+    if (!g_manualPausedExe.empty()) {
+        if (g_manualPausedHwnd && !IsWindow(g_manualPausedHwnd)) {
+            g_manualPausedHwnd = nullptr;
+            g_manualPausedExe.clear();
+        } else if (fg && fg != g_hwnd && fg != g_manualPausedHwnd) {
+            std::wstring fgExe = getWindowExeName(fg);
+            if (!fgExe.empty() && !isIgnoredSystemExe(fgExe) && fgExe != g_manualPausedExe) {
+                g_manualPausedHwnd = nullptr;
+                g_manualPausedExe.clear();
+            }
+        }
+    }
 
-    g_cfg.perf = (SendMessageW(g_chkPerf, BM_GETCHECK, 0, 0) == BST_CHECKED) ? 1 : 0;
-    g_cfg.smooth = (SendMessageW(g_chkSmooth, BM_GETCHECK, 0, 0) == BST_CHECKED) ? 1 : 0;
-    g_cfg.scale = std::clamp((int)SendMessageW(g_cbScale, CB_GETCURSEL, 0, 0), 0, 2);
-    g_cfg.hideOnClose = (SendMessageW(g_chkHide, BM_GETCHECK, 0, 0) == BST_CHECKED) ? 1 : 0;
+    // 3. Auto-activación si está habilitada globalmente.
+    if (!g_autoEnable || g_profiles.empty()) {
+        g_focusCandidateHwnd = nullptr;
+        g_focusCandidateExe.clear();
+        g_focusTicks = 0;
+        refreshStatusUi();
+        return;
+    }
 
-    wchar_t vb[16];
-    swprintf_s(vb, L"%.2f", g_cfg.flow);
-    SetWindowTextW(g_lblFlow, vb);
-    swprintf_s(vb, L"%.2f", g_cfg.ui);
-    SetWindowTextW(g_lblUi, vb);
+    // Transición transitoria de foco (NULL): esperar sin reiniciar.
+    if (!fg) {
+        refreshStatusUi();
+        return;
+    }
+    // Si el usuario enfoca nuestra propia ventana, reiniciar el contador consecutivo.
+    if (fg == g_hwnd) {
+        g_focusCandidateHwnd = nullptr;
+        g_focusCandidateExe.clear();
+        g_focusTicks = 0;
+        refreshStatusUi();
+        return;
+    }
 
-    // El multiplicador solo aplica en modo Fijo; objetivo FPS en modos Adaptativo / Rellenar.
-    EnableWindow(g_cbMult, g_cfg.adaptive == 0);
-    EnableWindow(g_edTarget, g_cfg.adaptive != 0);
+    if (!IsWindowVisible(fg) || IsIconic(fg)) {
+        g_focusCandidateHwnd = nullptr;
+        g_focusCandidateExe.clear();
+        g_focusTicks = 0;
+        refreshStatusUi();
+        return;
+    }
 
-    applyConfigToDll();
-    saveConfig();
+    std::wstring exe = getWindowExeName(fg);
+    if (exe.empty() || isIgnoredSystemExe(exe)) {
+        g_focusCandidateHwnd = nullptr;
+        g_focusCandidateExe.clear();
+        g_focusTicks = 0;
+        refreshStatusUi();
+        return;
+    }
+
+    if (!g_manualPausedExe.empty() && exe == g_manualPausedExe) {
+        g_focusCandidateHwnd = nullptr;
+        g_focusCandidateExe.clear();
+        g_focusTicks = 0;
+        refreshStatusUi();
+        return;
+    }
+
+    int pIdx = findProfileIndex(exe);
+    if (pIdx < 0 || !g_profiles[static_cast<size_t>(pIdx)].autoActivate) {
+        g_focusCandidateHwnd = nullptr;
+        g_focusCandidateExe.clear();
+        g_focusTicks = 0;
+        refreshStatusUi();
+        return;
+    }
+
+    if (fg == g_focusCandidateHwnd && exe == g_focusCandidateExe) {
+        g_focusTicks++;
+    } else {
+        g_focusCandidateHwnd = fg;
+        g_focusCandidateExe = exe;
+        g_focusTicks = 1;
+    }
+
+    if (g_focusTicks >= AUTO_ACTIVATE_TICKS) {
+        HRESULT hr = startEngineForForeground(fg, exe, true);
+        if (FAILED(hr)) {
+            // Evita reintentar en bucle sobre una ventana que falló al capturar hasta que cambie el foco.
+            g_manualPausedHwnd = fg;
+            g_manualPausedExe = exe;
+            g_focusCandidateHwnd = nullptr;
+            g_focusCandidateExe.clear();
+            g_focusTicks = 0;
+        }
+    }
+
+    refreshStatusUi();
+}
+
+static void rebuildProfileCombo() {
+    if (!g_cbProfile) return;
+    g_updatingUi = true;
+    SendMessageW(g_cbProfile, CB_RESETCONTENT, 0, 0);
+    SendMessageW(g_cbProfile, CB_ADDSTRING, 0, (LPARAM)L"Global (por defecto)");
+    for (const auto& prof : g_profiles) {
+        SendMessageW(g_cbProfile, CB_ADDSTRING, 0, (LPARAM)prof.exe.c_str());
+    }
+    if (g_selectedProfileIdx < 0 || g_selectedProfileIdx > static_cast<int>(g_profiles.size())) {
+        g_selectedProfileIdx = 0;
+    }
+    SendMessageW(g_cbProfile, CB_SETCURSEL, g_selectedProfileIdx, 0);
+    g_updatingUi = false;
 }
 
 static void syncControlsFromConfig() {
     g_updatingUi = true;
-    SendMessageW(g_cbMult, CB_SETCURSEL, g_cfg.mult - 1, 0);
-    SendMessageW(g_cbAdapt, CB_SETCURSEL, g_cfg.adaptive, 0);
-    if (g_cfg.targetFps > 0) {
-        wchar_t b[16]; swprintf_s(b, L"%d", g_cfg.targetFps);
+    const bool isProfile = (g_selectedProfileIdx > 0 && static_cast<size_t>(g_selectedProfileIdx - 1) < g_profiles.size());
+    const ProfileSettings& s = currentSettingsRef();
+
+    SendMessageW(g_cbProfile, CB_SETCURSEL, g_selectedProfileIdx, 0);
+    EnableWindow(g_btnDelProf, isProfile ? TRUE : FALSE);
+
+    SendMessageW(g_cbMult, CB_SETCURSEL, s.mult - 1, 0);
+    SendMessageW(g_cbAdapt, CB_SETCURSEL, s.adaptive, 0);
+    if (s.targetFps > 0) {
+        wchar_t b[16];
+        swprintf_s(b, L"%d", s.targetFps);
         SetWindowTextW(g_edTarget, b);
     } else {
         SetWindowTextW(g_edTarget, L"auto");
     }
-    int fPos = (int)std::lround(g_cfg.flow * 100.0f);
-    int uPos = (int)std::lround(g_cfg.ui * 100.0f);
+    int fPos = (int)std::lround(s.flow * 100.0f);
+    int uPos = (int)std::lround(s.ui * 100.0f);
     SendMessageW(g_slFlow, TBM_SETPOS, TRUE, std::clamp(fPos, 25, 100));
     SendMessageW(g_slUi, TBM_SETPOS, TRUE, std::clamp(uPos, 0, 100));
     wchar_t vb[16];
-    swprintf_s(vb, L"%.2f", g_cfg.flow); SetWindowTextW(g_lblFlow, vb);
-    swprintf_s(vb, L"%.2f", g_cfg.ui);   SetWindowTextW(g_lblUi, vb);
-    SendMessageW(g_chkPerf, BM_SETCHECK, g_cfg.perf ? BST_CHECKED : BST_UNCHECKED, 0);
-    SendMessageW(g_chkSmooth, BM_SETCHECK, g_cfg.smooth ? BST_CHECKED : BST_UNCHECKED, 0);
-    SendMessageW(g_cbScale, CB_SETCURSEL, std::clamp(g_cfg.scale, 0, 2), 0);
-    SendMessageW(g_chkHide, BM_SETCHECK, g_cfg.hideOnClose ? BST_CHECKED : BST_UNCHECKED, 0);
-    EnableWindow(g_cbMult, g_cfg.adaptive == 0);
-    EnableWindow(g_edTarget, g_cfg.adaptive != 0);
+    swprintf_s(vb, L"%.2f", s.flow); SetWindowTextW(g_lblFlow, vb);
+    swprintf_s(vb, L"%.2f", s.ui);   SetWindowTextW(g_lblUi, vb);
+    SendMessageW(g_chkPerf, BM_SETCHECK, s.perf ? BST_CHECKED : BST_UNCHECKED, 0);
+    SendMessageW(g_chkSmooth, BM_SETCHECK, s.smooth ? BST_CHECKED : BST_UNCHECKED, 0);
+    SendMessageW(g_cbScale, CB_SETCURSEL, std::clamp(s.scale, 0, 2), 0);
+
+    if (isProfile) {
+        const auto& prof = g_profiles[static_cast<size_t>(g_selectedProfileIdx - 1)];
+        SendMessageW(g_chkAutoProf, BM_SETCHECK, prof.autoActivate ? BST_CHECKED : BST_UNCHECKED, 0);
+        EnableWindow(g_chkAutoProf, TRUE);
+    } else {
+        SendMessageW(g_chkAutoProf, BM_SETCHECK, BST_UNCHECKED, 0);
+        EnableWindow(g_chkAutoProf, FALSE);
+    }
+    SendMessageW(g_chkAutoGlob, BM_SETCHECK, g_autoEnable ? BST_CHECKED : BST_UNCHECKED, 0);
+    SendMessageW(g_chkHide, BM_SETCHECK, g_hideOnClose ? BST_CHECKED : BST_UNCHECKED, 0);
+
+    // El multiplicador solo aplica en modo Fijo; objetivo FPS en modos Adaptativo / Rellenar.
+    EnableWindow(g_cbMult, s.adaptive == 0);
+    EnableWindow(g_edTarget, s.adaptive != 0);
     g_updatingUi = false;
+}
+
+static void readControlsToConfig() {
+    if (g_updatingUi) return;
+    const bool isProfile = (g_selectedProfileIdx > 0 && static_cast<size_t>(g_selectedProfileIdx - 1) < g_profiles.size());
+    ProfileSettings& s = currentSettingsRef();
+
+    int mIdx = (int)SendMessageW(g_cbMult, CB_GETCURSEL, 0, 0);
+    if (mIdx >= 0 && mIdx <= 3) s.mult = mIdx + 1;
+
+    int aIdx = (int)SendMessageW(g_cbAdapt, CB_GETCURSEL, 0, 0);
+    if (aIdx >= 0 && aIdx <= 2) s.adaptive = aIdx;
+
+    wchar_t tbuf[32]{};
+    GetWindowTextW(g_edTarget, tbuf, 32);
+    if (_wcsicmp(tbuf, L"auto") == 0 || tbuf[0] == 0) {
+        s.targetFps = 0;
+    } else {
+        int val = _wtoi(tbuf);
+        s.targetFps = std::clamp(val, 0, 1000);
+    }
+
+    int flowPos = (int)SendMessageW(g_slFlow, TBM_GETPOS, 0, 0); // 25..100
+    s.flow = std::clamp(flowPos / 100.0f, 0.25f, 1.0f);
+
+    int uiPos = (int)SendMessageW(g_slUi, TBM_GETPOS, 0, 0); // 0..100
+    s.ui = std::clamp(uiPos / 100.0f, 0.0f, 1.0f);
+
+    s.perf = (SendMessageW(g_chkPerf, BM_GETCHECK, 0, 0) == BST_CHECKED) ? 1 : 0;
+    s.smooth = (SendMessageW(g_chkSmooth, BM_GETCHECK, 0, 0) == BST_CHECKED) ? 1 : 0;
+    s.scale = std::clamp((int)SendMessageW(g_cbScale, CB_GETCURSEL, 0, 0), 0, 2);
+
+    if (isProfile) {
+        g_profiles[static_cast<size_t>(g_selectedProfileIdx - 1)].autoActivate =
+            (SendMessageW(g_chkAutoProf, BM_GETCHECK, 0, 0) == BST_CHECKED) ? 1 : 0;
+    }
+    g_autoEnable = (SendMessageW(g_chkAutoGlob, BM_GETCHECK, 0, 0) == BST_CHECKED) ? 1 : 0;
+    g_hideOnClose = (SendMessageW(g_chkHide, BM_GETCHECK, 0, 0) == BST_CHECKED) ? 1 : 0;
+
+    if (!g_autoEnable) {
+        g_focusCandidateHwnd = nullptr;
+        g_focusCandidateExe.clear();
+        g_focusTicks = 0;
+    }
+
+    wchar_t vb[16];
+    swprintf_s(vb, L"%.2f", s.flow);
+    SetWindowTextW(g_lblFlow, vb);
+    swprintf_s(vb, L"%.2f", s.ui);
+    SetWindowTextW(g_lblUi, vb);
+
+    EnableWindow(g_cbMult, s.adaptive == 0);
+    EnableWindow(g_edTarget, s.adaptive != 0);
+
+    // Aplicar en vivo solo si no está corriendo o si el perfil editado es el que está activo.
+    bool affectsLive = !g_running;
+    if (g_running) {
+        if (isProfile) {
+            affectsLive = (g_activeIsProfile && g_activeExe == g_profiles[static_cast<size_t>(g_selectedProfileIdx - 1)].exe);
+        } else {
+            affectsLive = !g_activeIsProfile;
+        }
+    }
+    if (affectsLive) applySettingsToDll(s);
+
+    saveCurrentSelection();
+    refreshStatusUi();
+}
+
+static bool pickExeWithDialog(std::wstring& outExe, bool& outDialogAvailable) {
+    outExe.clear();
+    outDialogAvailable = false;
+
+    HMODULE comdlg = LoadLibraryW(L"comdlg32.dll");
+    if (!comdlg) return false;
+
+    FnGetOpenFileNameW pGetOpenFileNameW = nullptr;
+    FARPROC sym = GetProcAddress(comdlg, "GetOpenFileNameW");
+    if (!sym) {
+        FreeLibrary(comdlg);
+        return false;
+    }
+    static_assert(sizeof(sym) == sizeof(pGetOpenFileNameW));
+    std::memcpy(&pGetOpenFileNameW, &sym, sizeof(pGetOpenFileNameW));
+    outDialogAvailable = true;
+
+    wchar_t fileBuf[MAX_PATH * 4]{};
+    OPENFILENAMEW ofn{};
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = g_hwnd;
+    ofn.lpstrFilter = L"Ejecutables (*.exe)\0*.exe\0Todos los archivos (*.*)\0*.*\0";
+    ofn.lpstrFile = fileBuf;
+    ofn.nMaxFile = static_cast<DWORD>(sizeof(fileBuf) / sizeof(fileBuf[0]));
+    ofn.lpstrTitle = L"Seleccionar ejecutable del juego";
+    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_HIDEREADONLY;
+
+    BOOL ok = pGetOpenFileNameW(&ofn);
+    FreeLibrary(comdlg);
+    if (!ok) return false;
+    outExe = baseNameLower(fileBuf);
+    return !outExe.empty();
+}
+
+static void onAddProfile() {
+    std::wstring exe;
+    bool dialogAvailable = false;
+    bool picked = pickExeWithDialog(exe, dialogAvailable);
+    if (!picked) {
+        if (dialogAvailable) return; // el usuario canceló
+        exe = findTopNonSystemExe();
+        if (exe.empty()) {
+            MessageBoxW(g_hwnd, L"No se pudo abrir el selector de archivos.", L"freegeneration", MB_ICONERROR);
+            return;
+        }
+    }
+
+    if (isSelfOrHelperExe(exe)) {
+        MessageBoxW(g_hwnd, L"No se puede crear un perfil para freegeneration-gui.exe ni host.exe.", L"freegeneration", MB_ICONWARNING);
+        return;
+    }
+
+    int existing = findProfileIndex(exe);
+    if (existing >= 0) {
+        g_selectedProfileIdx = existing + 1;
+        syncControlsFromConfig();
+        refreshStatusUi();
+        return;
+    }
+
+    GameProfile gp;
+    gp.exe = exe;
+    gp.s = currentSettingsRef(); // copia los ajustes actuales mostrados
+    gp.autoActivate = 1;
+    g_profiles.push_back(gp);
+
+    std::wstring p = configPath();
+    saveProfileList(p);
+    saveOneProfile(p, gp);
+
+    g_selectedProfileIdx = static_cast<int>(g_profiles.size());
+    rebuildProfileCombo();
+    syncControlsFromConfig();
+    refreshStatusUi();
+}
+
+static void onRemoveProfile() {
+    if (g_selectedProfileIdx <= 0 || static_cast<size_t>(g_selectedProfileIdx - 1) >= g_profiles.size()) return;
+    const size_t idx = static_cast<size_t>(g_selectedProfileIdx - 1);
+    const std::wstring exe = g_profiles[idx].exe;
+
+    std::wstring p = configPath();
+    if (!p.empty()) {
+        std::wstring sec = L"profile:" + exe;
+        WritePrivateProfileStringW(sec.c_str(), nullptr, nullptr, p.c_str());
+    }
+
+    g_profiles.erase(g_profiles.begin() + static_cast<std::ptrdiff_t>(idx));
+    saveProfileList(p);
+
+    if (g_focusCandidateExe == exe) {
+        g_focusCandidateHwnd = nullptr;
+        g_focusCandidateExe.clear();
+        g_focusTicks = 0;
+    }
+    if (g_manualPausedExe == exe) {
+        g_manualPausedHwnd = nullptr;
+        g_manualPausedExe.clear();
+    }
+    if (g_activeIsProfile && g_activeExe == exe) {
+        g_activeIsProfile = false;
+    }
+
+    g_selectedProfileIdx = 0;
+    rebuildProfileCombo();
+    syncControlsFromConfig();
+    refreshStatusUi();
 }
 
 static void createFonts() {
@@ -412,62 +994,78 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         createFonts();
 
         addCtrl(L"STATIC", L"freegeneration", SS_LEFT, 0, 16, 12, 240, 20, 0, true);
-        g_lblStatus = addCtrl(L"STATIC", L"En espera  ·  Pulse Ctrl+Alt+S sobre el juego", SS_LEFT, 0, 16, 32, 330, 18, IDC_STATUS_BADGE);
+        g_lblStatus = addCtrl(L"STATIC", L"En espera  ·  Pulse Ctrl+Alt+S sobre el juego", SS_LEFT, 0, 16, 32, 368, 18, IDC_STATUS_BADGE);
 
-        g_btnToggle = addCtrl(L"BUTTON", L"Activar  (Ctrl+Alt+S)", BS_PUSHBUTTON, 0, 16, 56, 328, 30, IDC_BTN_TOGGLE, true);
+        g_btnToggle = addCtrl(L"BUTTON", L"Activar  (Ctrl+Alt+S)", BS_PUSHBUTTON, 0, 16, 56, 368, 30, IDC_BTN_TOGGLE, true);
 
         // Separador visual
-        addCtrl(L"STATIC", L"", SS_ETCHEDHORZ, 0, 16, 96, 328, 2, 0);
+        addCtrl(L"STATIC", L"", SS_ETCHEDHORZ, 0, 16, 96, 368, 2, 0);
 
-        int y = 108;
-        addCtrl(L"STATIC", L"Modo:", SS_LEFT, 0, 16, y + 3, 120, 18, 0);
-        g_cbAdapt = addCtrl(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP, 0, 146, y, 198, 120, IDC_ADAPT_COMBO);
+        // Fila de perfiles por juego (.exe)
+        addCtrl(L"STATIC", L"Perfil:", SS_LEFT, 0, 16, 111, 42, 18, 0);
+        g_cbProfile = addCtrl(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, 0, 62, 108, 182, 180, IDC_PROFILE_COMBO);
+        g_btnAddProf = addCtrl(L"BUTTON", L"+ Añadir…", BS_PUSHBUTTON | WS_TABSTOP, 0, 250, 107, 74, 24, IDC_BTN_ADD_PROF);
+        g_btnDelProf = addCtrl(L"BUTTON", L"Quitar", BS_PUSHBUTTON | WS_TABSTOP, 0, 330, 107, 54, 24, IDC_BTN_DEL_PROF);
+
+        addCtrl(L"STATIC", L"", SS_ETCHEDHORZ, 0, 16, 139, 368, 2, 0);
+
+        int y = 151;
+        addCtrl(L"STATIC", L"Modo:", SS_LEFT, 0, 16, y + 3, 130, 18, 0);
+        g_cbAdapt = addCtrl(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP, 0, 156, y, 228, 120, IDC_ADAPT_COMBO);
         SendMessageW(g_cbAdapt, CB_ADDSTRING, 0, (LPARAM)L"Fijo (multiplicador)");
         SendMessageW(g_cbAdapt, CB_ADDSTRING, 0, (LPARAM)L"Adaptativo (entero)");
         SendMessageW(g_cbAdapt, CB_ADDSTRING, 0, (LPARAM)L"Rellenar hasta Hz objetivo");
 
         y += 30;
-        addCtrl(L"STATIC", L"Multiplicador:", SS_LEFT, 0, 16, y + 3, 120, 18, 0);
-        g_cbMult = addCtrl(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP, 0, 146, y, 198, 120, IDC_MULT_COMBO);
+        addCtrl(L"STATIC", L"Multiplicador:", SS_LEFT, 0, 16, y + 3, 130, 18, 0);
+        g_cbMult = addCtrl(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP, 0, 156, y, 228, 120, IDC_MULT_COMBO);
         SendMessageW(g_cbMult, CB_ADDSTRING, 0, (LPARAM)L"1x (solo pasar)");
         SendMessageW(g_cbMult, CB_ADDSTRING, 0, (LPARAM)L"2x");
         SendMessageW(g_cbMult, CB_ADDSTRING, 0, (LPARAM)L"3x");
         SendMessageW(g_cbMult, CB_ADDSTRING, 0, (LPARAM)L"4x");
 
         y += 30;
-        addCtrl(L"STATIC", L"Objetivo FPS (auto):", SS_LEFT, 0, 16, y + 3, 124, 18, 0);
-        g_edTarget = addCtrl(L"EDIT", L"auto", ES_LEFT | ES_AUTOHSCROLL | WS_TABSTOP, WS_EX_CLIENTEDGE, 146, y, 198, 22, IDC_TARGET_EDIT);
+        addCtrl(L"STATIC", L"Objetivo FPS (auto):", SS_LEFT, 0, 16, y + 3, 134, 18, 0);
+        g_edTarget = addCtrl(L"EDIT", L"auto", ES_LEFT | ES_AUTOHSCROLL | WS_TABSTOP, WS_EX_CLIENTEDGE, 156, y, 228, 22, IDC_TARGET_EDIT);
 
         y += 32;
-        addCtrl(L"STATIC", L"Flow Scale:", SS_LEFT, 0, 16, y + 2, 120, 18, 0);
-        g_slFlow = addCtrl(TRACKBAR_CLASSW, L"", TBS_HORZ | TBS_NOTICKS | WS_TABSTOP, 0, 142, y, 162, 22, IDC_FLOW_SLIDER);
+        addCtrl(L"STATIC", L"Flow Scale:", SS_LEFT, 0, 16, y + 2, 130, 18, 0);
+        g_slFlow = addCtrl(TRACKBAR_CLASSW, L"", TBS_HORZ | TBS_NOTICKS | WS_TABSTOP, 0, 152, y, 188, 22, IDC_FLOW_SLIDER);
         SendMessageW(g_slFlow, TBM_SETRANGE, TRUE, MAKELPARAM(25, 100));
-        g_lblFlow = addCtrl(L"STATIC", L"0.50", SS_RIGHT, 0, 306, y + 2, 38, 18, IDC_FLOW_VAL);
+        g_lblFlow = addCtrl(L"STATIC", L"0.50", SS_RIGHT, 0, 344, y + 2, 40, 18, IDC_FLOW_VAL);
 
         y += 28;
-        addCtrl(L"STATIC", L"Protección HUD:", SS_LEFT, 0, 16, y + 2, 120, 18, 0);
-        g_slUi = addCtrl(TRACKBAR_CLASSW, L"", TBS_HORZ | TBS_NOTICKS | WS_TABSTOP, 0, 142, y, 162, 22, IDC_UI_SLIDER);
+        addCtrl(L"STATIC", L"Protección HUD:", SS_LEFT, 0, 16, y + 2, 130, 18, 0);
+        g_slUi = addCtrl(TRACKBAR_CLASSW, L"", TBS_HORZ | TBS_NOTICKS | WS_TABSTOP, 0, 152, y, 188, 22, IDC_UI_SLIDER);
         SendMessageW(g_slUi, TBM_SETRANGE, TRUE, MAKELPARAM(0, 100));
-        g_lblUi = addCtrl(L"STATIC", L"0.50", SS_RIGHT, 0, 306, y + 2, 38, 18, IDC_UI_VAL);
+        g_lblUi = addCtrl(L"STATIC", L"0.50", SS_RIGHT, 0, 344, y + 2, 40, 18, IDC_UI_VAL);
 
         y += 30;
-        addCtrl(L"STATIC", L"Escalado:", SS_LEFT, 0, 16, y + 3, 120, 18, 0);
-        g_cbScale = addCtrl(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP, 0, 146, y, 198, 100, IDC_SCALE_COMBO);
+        addCtrl(L"STATIC", L"Escalado:", SS_LEFT, 0, 16, y + 3, 130, 18, 0);
+        g_cbScale = addCtrl(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP, 0, 156, y, 228, 100, IDC_SCALE_COMBO);
         SendMessageW(g_cbScale, CB_ADDSTRING, 0, (LPARAM)L"No (tamaño nativo)");
         SendMessageW(g_cbScale, CB_ADDSTRING, 0, (LPARAM)L"Rápido (Lanczos3 + RCAS)");
         SendMessageW(g_cbScale, CB_ADDSTRING, 0, (LPARAM)L"Calidad (CuNNy 3x12 DS)");
 
         y += 32;
-        g_chkPerf = addCtrl(L"BUTTON", L"Modo rendimiento (más rápido, algo menos preciso)", BS_AUTOCHECKBOX | WS_TABSTOP, 0, 16, y, 328, 20, IDC_PERF_CHK);
+        g_chkPerf = addCtrl(L"BUTTON", L"Modo rendimiento (más rápido, algo menos preciso)", BS_AUTOCHECKBOX | WS_TABSTOP, 0, 16, y, 368, 20, IDC_PERF_CHK);
         y += 24;
-        g_chkSmooth = addCtrl(L"BUTTON", L"Suavizar ritmo de salida (FG_Smooth)", BS_AUTOCHECKBOX | WS_TABSTOP, 0, 16, y, 328, 20, IDC_SMOOTH_CHK);
+        g_chkSmooth = addCtrl(L"BUTTON", L"Suavizar ritmo de salida (FG_Smooth)", BS_AUTOCHECKBOX | WS_TABSTOP, 0, 16, y, 368, 20, IDC_SMOOTH_CHK);
         y += 24;
-        g_chkHide = addCtrl(L"BUTTON", L"Ocultar a la bandeja al cerrar/minimizar", BS_AUTOCHECKBOX | WS_TABSTOP, 0, 16, y, 328, 20, IDC_HIDE_CHK);
+        g_chkAutoProf = addCtrl(L"BUTTON", L"Auto-activar este perfil al enfocar el juego", BS_AUTOCHECKBOX | WS_TABSTOP, 0, 16, y, 368, 20, IDC_AUTO_PROF_CHK);
+
+        y += 24;
+        addCtrl(L"STATIC", L"", SS_ETCHEDHORZ, 0, 16, y, 368, 2, 0);
+        y += 10;
+        g_chkAutoGlob = addCtrl(L"BUTTON", L"Activar automáticamente en juegos con perfil", BS_AUTOCHECKBOX | WS_TABSTOP, 0, 16, y, 368, 20, IDC_AUTO_GLOB_CHK);
+        y += 24;
+        g_chkHide = addCtrl(L"BUTTON", L"Ocultar a la bandeja al cerrar/minimizar", BS_AUTOCHECKBOX | WS_TABSTOP, 0, 16, y, 368, 20, IDC_HIDE_CHK);
 
         loadConfig();
+        rebuildProfileCombo();
         syncControlsFromConfig();
         g_dll.load();
-        applyConfigToDll();
+        applySettingsToDll(g_globalCfg);
         refreshStatusUi();
         addTrayIcon();
         RegisterHotKey(hwnd, ID_HOTKEY_TOGGLE, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 'S');
@@ -480,7 +1078,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
 
     case WM_TIMER:
-        if (wp == ID_TIMER_STATS) refreshStatusUi();
+        if (wp == ID_TIMER_STATS) onAutoTimerTick();
         return 0;
 
     case WM_HSCROLL:
@@ -494,6 +1092,21 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case IDC_BTN_TOGGLE:
         case IDM_TOGGLE:
             toggleEngine(id == IDM_TOGGLE);
+            return 0;
+        case IDC_PROFILE_COMBO:
+            if (code == CBN_SELCHANGE) {
+                int sel = (int)SendMessageW(g_cbProfile, CB_GETCURSEL, 0, 0);
+                if (sel >= 0 && sel <= static_cast<int>(g_profiles.size())) {
+                    g_selectedProfileIdx = sel;
+                    syncControlsFromConfig();
+                }
+            }
+            return 0;
+        case IDC_BTN_ADD_PROF:
+            if (code == BN_CLICKED) onAddProfile();
+            return 0;
+        case IDC_BTN_DEL_PROF:
+            if (code == BN_CLICKED) onRemoveProfile();
             return 0;
         case IDM_SHOW:
             if (IsWindowVisible(hwnd)) ShowWindow(hwnd, SW_HIDE);
@@ -513,6 +1126,8 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         case IDC_PERF_CHK:
         case IDC_SMOOTH_CHK:
+        case IDC_AUTO_PROF_CHK:
+        case IDC_AUTO_GLOB_CHK:
         case IDC_HIDE_CHK:
             if (code == BN_CLICKED) readControlsToConfig();
             return 0;
@@ -530,14 +1145,14 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
 
     case WM_SIZE:
-        if (wp == SIZE_MINIMIZED && g_cfg.hideOnClose && g_trayAdded) {
+        if (wp == SIZE_MINIMIZED && g_hideOnClose && g_trayAdded) {
             ShowWindow(hwnd, SW_HIDE);
             return 0;
         }
         break;
 
     case WM_CLOSE:
-        if (!g_quitting && g_cfg.hideOnClose && g_trayAdded) {
+        if (!g_quitting && g_hideOnClose && g_trayAdded) {
             ShowWindow(hwnd, SW_HIDE);
             return 0;
         }
@@ -548,7 +1163,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         KillTimer(hwnd, ID_TIMER_STATS);
         UnregisterHotKey(hwnd, ID_HOTKEY_TOGGLE);
         removeTrayIcon();
-        saveConfig();
+        saveCurrentSelection();
         g_dll.unload();
         if (g_font) { DeleteObject(g_font); g_font = nullptr; }
         if (g_fontBold) { DeleteObject(g_fontBold); g_fontBold = nullptr; }
@@ -562,6 +1177,10 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nShow) {
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     HRESULT co = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     g_inst = hInst;
+
+    wchar_t selfPath[MAX_PATH * 2]{};
+    DWORD sn = GetModuleFileNameW(nullptr, selfPath, (DWORD)(sizeof(selfPath) / sizeof(selfPath[0]) - 1));
+    if (sn > 0) g_selfExe = baseNameLower(std::wstring(selfPath, sn));
 
     // Instancia única para no registrar Ctrl+Alt+S dos veces
     HANDLE mutex = CreateMutexW(nullptr, TRUE, L"Local\\FreegenerationGuiSingleton");
@@ -591,7 +1210,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nShow) {
     if (hdc) ReleaseDC(nullptr, hdc);
 
     DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
-    RECT rc{ 0, 0, S(360), S(380) };
+    RECT rc{ 0, 0, S(400), S(474) };
     AdjustWindowRectEx(&rc, style, FALSE, 0);
 
     HWND hwnd = CreateWindowExW(0, wc.lpszClassName, L"freegeneration", style,
