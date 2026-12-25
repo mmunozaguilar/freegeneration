@@ -252,30 +252,45 @@ float self(float2 c, float2 v) {
 // Si hay corte, marca el primer vector del flujo con CUT y Render enseña el cuadro real más cercano.
 static const float CUT = 6e4;
 groupshared int  gHist[256], gBefore[256]; // 4x4 zonas de 16 niveles: suma un cuadro y resta el siguiente
-groupshared uint gLuma, gMoved, gMovedBefore;
+groupshared uint gLuma, gMoved, gMovedBefore, gStill, gZoneDiff[16];
 
 [numthreads(64, 1, 1)] void Cut(uint x : SV_GroupIndex) {
-    uint i, d = 0; uint2 m = 0;
+    uint i, d = 0, still = 0; uint2 m = 0; uint zc[4] = { 0, 0, 0, 0 };
     [unroll] for (i = 0; i < 4; i++) { gHist[x * 4 + i] = 0; gBefore[x * 4 + i] = 0; }
-    if (x == 0) { gLuma = 0; gMoved = 0; gMovedBefore = 0; }
+    if (x == 0) { gLuma = 0; gMoved = 0; gMovedBefore = 0; gStill = 0; }
+    if (x < 16) gZoneDiff[x] = 0;
     GroupMemoryBarrierWithGroupSync();
+    uint zx = x / 16;
     [loop] for (uint y = 0; y < 36; y++) {
         float2 uv = (float2(x, y) + 0.5) / float2(64, 36);
         float3 l = 255 * saturate((HDR ? 0.75 : 1) * float3(T0.SampleLevel(S, uv, 0).r, T1.SampleLevel(S, uv, 0).r, F0.SampleLevel(S, uv, 0).x));
-        uint zone = (y / 9 * 4 + x / 16) * 16;
+        uint zy = y / 9, zone = (zy * 4 + zx) * 16;
         InterlockedAdd(gHist[zone + uint(l.x) / 16], 1);
         InterlockedAdd(gHist[zone + uint(l.y) / 16], -1);
         InterlockedAdd(gBefore[zone + uint(l.z) / 16], 1);
         InterlockedAdd(gBefore[zone + uint(l.x) / 16], -1);
-        d += uint(abs(l.x - l.y) * 16);
+        float dif = abs(l.x - l.y);
+        d += uint(dif * 16);
+        float thr = min(0.35, 0.05 + 0.006 * max(l.x, l.y));
+        if (dif < thr) still++;
+        else zc[zy]++;
     }
-    InterlockedAdd(gLuma, d);
+    InterlockedAdd(gLuma, d); InterlockedAdd(gStill, still);
+    [unroll] for (i = 0; i < 4; i++) if (zc[i]) InterlockedAdd(gZoneDiff[i * 4 + zx], zc[i]);
     GroupMemoryBarrierWithGroupSync();
     [unroll] for (i = 0; i < 4; i++) m += uint2(abs(int2(gHist[x * 4 + i], gBefore[x * 4 + i])));
     InterlockedAdd(gMoved, m.x); InterlockedAdd(gMovedBefore, m.y);
     GroupMemoryBarrierWithGroupSync();
-    // Más de 10/255 de brillo, más del 35 % del reparto y más del doble que en el cuadro de antes.
-    if (x == 0 && gLuma > 10 * 16 * 2304 && gMoved > 0.35 * 2 * 2304 && gMoved > 2 * gMovedBefore) OutF[uint2(0, 0)] = CUT;
+    // Corte: >10/255 de brillo, >35 % del reparto y >2x que el cuadro de antes.
+    // Auto-pausa en menús/escenas estáticas con cursor: >=96 % quieto, cambio localizado en <=4 zonas, brillo e histograma bajos.
+    if (x == 0) {
+        if (gLuma > 10 * 16 * 2304 && gMoved > 0.35 * 2 * 2304 && gMoved > 2 * gMovedBefore) OutF[uint2(0, 0)] = float2(CUT, 0);
+        else {
+            uint az = 0;
+            [unroll] for (i = 0; i < 16; i++) az += gZoneDiff[i] >= 2 ? 1u : 0u;
+            if (gStill >= 2212 && az <= 4 && gLuma < 4 * 16 * 2304 && gMoved < 0.08 * 2 * 2304) OutF[uint2(0, 0)] = float2(CUT, 1);
+        }
+    }
 }
 
 // ---- generación: T0/T1 = color anterior/nuevo, F0/F1 = flujo adelante/atrás (celdas del nivel 0) ----
@@ -400,6 +415,34 @@ float far(float3 a, float3 b) { float3 d = abs(a - b); return max(d.r, max(d.g, 
         float neighDiff = 0;
         [unroll] for (j = 0; j < 4; j++) neighDiff = max(neighDiff, length(-flowNear(F1, p + 3 * D[j]) - vIter));
         bool uniformFlow = !hasLay && neighDiff < 1.0;
+        // Estela recién destapada en extrapolación: el objeto (baseV) ocupaba zTrail en T0 (F0(zTrail)≈baseV) y ya salió de allí en T1 (-F1(zTrail)≈vBehind≠baseV).
+        if (!uniformFlow) {
+            float baseLen = length(baseV);
+            if (baseLen > 5.0 || hasLay) {
+                float2 zTrail = p - e * baseV;
+                if (inside(zTrail)) {
+                    float2 vBehind = -flowNear(F1, zTrail);
+                    float gap = length(vBehind - baseV);
+                    if (gap > 5.0) {
+                        float2 f0Trail = flowLin(F0, zTrail);
+                        bool wasFgInT0 = length(f0Trail - baseV) < min(0.45 * gap, length(f0Trail - vBehind));
+                        bool layOk = !hasLay || (distance(baseV, lay.zw) < distance(baseV, lay.xy) && distance(vBehind, lay.xy) < 0.45 * length(lay.zw - lay.xy));
+                        if (wasFgInT0 && layOk) {
+                            float2 vBg = hasLay ? lay.xy : vBehind;
+                            float2 aBg = p - (1.0 + e) * vBg;
+                            float2 zBg = p - e * vBg;
+                            bool hasT0Bg = inside(aBg) && length(flowLin(F0, aBg) - vBg) < 3.0 && M.SampleLevel(S, aBg / size, 0) < 0.5;
+                            bool hasT1Bg = !hasT0Bg && inside(zBg) && length(flowLin(F1, zBg) + vBg) < 3.0 && M.SampleLevel(S, zBg / size, 0) < 0.5;
+                            if (hasT0Bg || hasT1Bg || (length(vBg) < 4.0 && M.SampleLevel(S, zTrail / size, 0) < 0.5)) {
+                                float3 bgCol = hasT0Bg ? sharp(T0, aBg) : hasT1Bg ? sharp(T1, zBg) : sharp(T1, zTrail);
+                                OutC[id.xy] = float4(dec(hud > 0 ? lerp(bgCol, curC, hud) : bgCol), 1);
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+        }
         bool good = false;
         [loop] for (i = 0; i < 11; i++) {
             if (good) break;
@@ -423,20 +466,28 @@ float far(float3 a, float3 b) { float3 d = abs(a - b); return max(d.r, max(d.g, 
             float2 z = p - e * v, a = z - v;
             bool inZ = inside(z), inA = inside(a);
             float2 zc = clamp(z, 0.5, size - 0.5), ac = clamp(a, 0.5, size - 0.5);
-            float tol = 8 + 0.05 * length(v);
-            float2 c = saturate(2 - float2(length(flowLin(F0, ac) - v), length(flowLin(F1, zc) + v)) / tol) * float2(inA, inZ);
+            float2 df = float2(length(flowLin(F0, ac) - v), length(flowLin(F1, zc) + v));
+            float vLen = length(v);
+            float tol = 8 + 0.05 * vLen;
+            float2 inB = float2(inA, inZ);
+            float2 c = saturate(2 - df / tol) * inB;
             float2 seen = i < 10 ? 1 - float2(M.SampleLevel(S, ac / size, 0), M.SampleLevel(S, zc / size, 0)) : 1;
             c *= seen;
             float err = 0;
             if (c.x * c.y > 0) [unroll] for (j = 0; j < 5; j++)
                 err += dot(abs(enc(T0.SampleLevel(S, clamp(a + D[j], 0.5, size - 0.5) / size, 0).rgb) - enc(T1.SampleLevel(S, clamp(z + D[j], 0.5, size - 0.5) / size, 0).rgb)), 1.0 / 15);
+            float2 cGood = saturate(1.5 - df / (2.2 + 0.03 * vLen)) * inB * seen;
+            float2 cBad  = saturate(1.5 - df / (6.5 + 0.08 * vLen)) * inB * seen;
+            float onlyT0 = cGood.x * (1 - cBad.y);
             float bias = (i == 10) ? 0.012 : (dot(v, v) > 0.25 && c.x * c.y > 0.85 ? 0.0 : 0.004);
-            float k = 0.01 / (lerp(0.3 + 0.5 * (1 - c.y), err, c.x * c.y) + bias + 0.01);
+            float bestC = max(c.y, onlyT0 * 0.95);
+            float k = 0.01 / (lerp(0.3 + 0.5 * (1 - bestC), err, c.x * c.y * (1 - onlyT0)) + bias + 0.01);
             k *= k;
             j = min(i, 2); done[j] = v; sum[j] = 0;
             if (k < 0.02 * acc.a) continue;
             if (i == 0 && uniformFlow) good = err < 0.012 && c.x * c.y > 0.99;
-            float3 col = (c.y >= 0.25 || c.x <= c.y + 0.3) ? sharp(T1, zc) : sharp(T0, ac);
+            bool useT0 = ((onlyT0 > 0.35 && (c.x * c.y <= 0 || err > 0.06)) || (c.y < 0.25 && c.x > c.y + 0.3)) && inA;
+            float3 col = useT0 ? sharp(T0, ac) : sharp(T1, zc);
             acc += sum[j] = float4(col, 1) * k;
         }
         float3 res = acc.a > 1e-6 ? acc.rgb / acc.a : curC;
@@ -444,7 +495,8 @@ float far(float3 a, float3 b) { float3 d = abs(a - b); return max(d.r, max(d.g, 
         return;
     }
     if (t >= 1) { OutC[id.xy] = float4(T1[id.xy].rgb, 1); return; }
-    if (F0[uint2(0, 0)].x >= CUT * 0.99) { OutC[id.xy] = float4(t < 0.5 ? T0[id.xy].rgb : T1[id.xy].rgb, 1); return; }
+    float2 cutSig = F0[uint2(0, 0)];
+    if (cutSig.x >= CUT * 0.99) { OutC[id.xy] = float4((cutSig.y > 0.5 || t >= 0.5) ? T1[id.xy].rgb : T0[id.xy].rgb, 1); return; }
 
     static const float2 D[5] = { {-1.5,-1.5}, {1.5,-1.5}, {-1.5,1.5}, {1.5,1.5}, {0,0} };
     float hud = M[id.xy]; float3 fijo = hud > 0 ? lerp(enc(T0[id.xy].rgb), enc(T1[id.xy].rgb), t) : 0;
@@ -468,7 +520,14 @@ float far(float3 a, float3 b) { float3 d = abs(a - b); return max(d.r, max(d.g, 
                 d += float2(dot(abs(A - enc(T0.SampleLevel(S, (a + o) / size, 0).rgb)), 1.0 / 18), dot(abs(Z - enc(T1.SampleLevel(S, (z + o) / size, 0).rgb)), 1.0 / 18));
             }
             float m = dot(abs(A - Z), 1.0 / 3);
-            if (m > 0.06 && abs(d.x - d.y) > 0.5 * m) { OutC[id.xy] = float4(dec(lerp(d.x < d.y ? sharp(T0, a) : sharp(T1, z), fijo, hud)), 1); return; }
+            if (m > 0.06) {
+                float2 dfBg = float2(length(flowLin(F0, a) - bg), length(flowLin(F1, z) + bg));
+                bool flowClear = min(dfBg.x, dfBg.y) < 2.0 && max(dfBg.x, dfBg.y) > max(8.0, 0.5 * length(r));
+                if (flowClear && (dfBg.x < dfBg.y ? d.y - d.x : d.x - d.y) > 0.15 * m) {
+                    OutC[id.xy] = float4(dec(lerp(dfBg.x < dfBg.y ? sharp(T0, a) : sharp(T1, z), fijo, hud)), 1); return;
+                }
+                if (abs(d.x - d.y) > 0.5 * m) { OutC[id.xy] = float4(dec(lerp(d.x < d.y ? sharp(T0, a) : sharp(T1, z), fijo, hud)), 1); return; }
+            }
         }
     }
     // Cada píxel prueba 11 movimientos y los promedia según su coste; elegir solo uno mete ruido. Con FG_Performance, solo 3.
@@ -486,8 +545,11 @@ float far(float3 a, float3 b) { float3 d = abs(a - b); return max(d.r, max(d.g, 
         if (dup) continue;
         float2 a = p - t * v, z = p + (1 - t) * v;
         // ¿el flujo de cada cuadro confirma este vector? Si solo uno lo hace, el punto está tapado en el otro
-        float tol = 8 + 0.05 * length(v); // holgada: ser estricto aquí estropea destellos y cosas pequeñas
-        float2 c = saturate(2 - float2(length(flowLin(F0, a) - v), length(flowLin(F1, z) + v)) / tol) * float2(inside(a), inside(z));
+        float2 df = float2(length(flowLin(F0, a) - v), length(flowLin(F1, z) + v));
+        float vLen = length(v);
+        float tol = 8 + 0.05 * vLen; // holgada: ser estricto aquí estropea destellos y cosas pequeñas
+        float2 inB = float2(inside(a), inside(z));
+        float2 c = saturate(2 - df / tol) * inB;
         float2 seen = i < 10 ? 1 - float2(M.SampleLevel(S, a / size, 0), M.SampleLevel(S, z / size, 0)) : 1;
         c *= seen; // el HUD tapa el fondo y no viaja con él
         float e = 0;
@@ -498,7 +560,15 @@ float far(float3 a, float3 b) { float3 d = abs(a - b); return max(d.r, max(d.g, 
         k *= k;
         j = min(i, 2); done[j] = v; sum[j] = 0;
         if (k < 0.02 * acc.a) continue; // no se notaría
-        float2 w = float2(1 - t, t) * (c + 0.1) * (seen + 1e-3); // tapado en un cuadro: el color sale del otro
+        float2 wBase = c + 0.1;
+        // En desoclusiones claras (un cuadro confirma v con precisión y el otro está tapado con salto de flujo y color fuerte), evita mezclar el lado ocluido.
+        if (e > 0.14 && inB.x * inB.y > 0) {
+            float2 cGood = saturate(1.5 - df / (1.8 + 0.03 * vLen)) * seen;
+            float2 cBad  = saturate(1.5 - df / (7.5 + 0.08 * vLen)) * seen;
+            float disocc = max(cGood.x * (1 - cBad.y), cGood.y * (1 - cBad.x));
+            wBase = lerp(wBase, cGood + 0.005, disocc * saturate((e - 0.14) / 0.12));
+        }
+        float2 w = float2(1 - t, t) * wBase * (seen + 1e-3); // tapado en un cuadro: el color sale del otro
         if (i < 2) good = e < 0.012 && c.x * c.y > 0.99;
         acc += sum[j] = float4((w.x * sharp(T0, a) + w.y * sharp(T1, z)) / (w.x + w.y), 1) * k;
     }
