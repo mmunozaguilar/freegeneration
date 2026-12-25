@@ -1,0 +1,106 @@
+# Maintainer: Mario <https://github.com/mmunozaguilar/freegeneration>
+pkgname=freegeneration-git
+pkgver=0.3.0.r0.g0000000
+pkgrel=1
+pkgdesc="Generación de cuadros por flujo óptico en GPU para juegos en Linux (Wayland y capa Vulkan)"
+arch=('x86_64')
+url='https://github.com/mmunozaguilar/freegeneration'
+# freegeneration y AMD FidelityFX FSR 1 (linux/escala/) usan MIT.
+# CuNNy 3x12 DS (linux/escala/) se distribuye bajo LGPL-3.0-only.
+license=('MIT' 'LGPL-3.0-only')
+depends=(
+  'dbus'
+  'hicolor-icon-theme'
+  'libdrm'
+  'libpipewire'
+  'vulkan-icd-loader'
+  'wayland'
+)
+makedepends=(
+  'cmake'
+  'gcc'
+  'git'
+  'glslang'
+  'pkgconf'
+  'vulkan-headers'
+  'wayland-protocols'
+)
+optdepends=(
+  'gamescope: micro-compositor compatible con la capa Vulkan y HDR'
+  'kscreen: ajuste automático de FreeSync en KDE Plasma'
+  'libnotify: avisos de escritorio desde el lanzador'
+  'mangohud: límite automático de FPS y contador en pantalla'
+  'python-pyqt6: ventana de ajustes gráfica'
+  'qt6-declarative: interfaz QtQuick de la ventana de ajustes'
+)
+provides=('freegeneration')
+conflicts=('freegeneration')
+source=("${pkgname}::git+${url}.git")
+sha256sums=('SKIP')
+
+pkgver() {
+  cd "${srcdir}/${pkgname}"
+  git describe --long --tags --abbrev=7 2>/dev/null | sed 's/^v//;s/\([^-]*-g\)/r\1/;s/-/./g' ||
+    printf "r%s.%s" "$(git rev-list --count HEAD)" "$(git rev-parse --short=7 HEAD)"
+}
+
+build() {
+  cmake -S "${srcdir}/${pkgname}/linux" -B "${srcdir}/build" \
+    -DCMAKE_BUILD_TYPE=Release
+  cmake --build "${srcdir}/build" --target fuera freegeneration_capa
+}
+
+package() {
+  local src="${srcdir}/${pkgname}"
+  local build="${srcdir}/build"
+  local libdir="${pkgdir}/usr/lib/freegeneration"
+
+  # Binarios y recursos internos
+  install -Dm755 "${build}/fuera" "${libdir}/fuera"
+  install -Dm755 "${build}/libfreegeneration_capa.so" "${libdir}/libfreegeneration_capa.so"
+  install -Dm644 "${src}/linux/ventana.py" "${libdir}/ventana.py"
+  install -Dm644 "${src}/linux/ventana.qml" "${libdir}/ventana.qml"
+
+  # Ajustar rutas de usuario (~/.local) a instalación de sistema (/usr) sin parchear el código fuente
+  sed -i \
+    -e 's|COMMAND = HOME / "\.local/bin/freegeneration"|COMMAND = Path("/usr/bin/freegeneration")|' \
+    -e 's|LINE = "~/\.local/bin/freegeneration %command%"|LINE = "freegeneration %command%"|' \
+    -e 's|~/\.local/bin/freegeneration|freegeneration|g' \
+    "${libdir}/ventana.py"
+
+  install -Dm755 "${src}/linux/freegeneration" "${pkgdir}/usr/bin/freegeneration"
+  sed -i \
+    -e 's|\$HOME/\.local/lib/freegeneration|/usr/lib/freegeneration|g' \
+    -e 's|\$HOME/\.local/share/vulkan/implicit_layer\.d/freegeneration\.json|/usr/share/vulkan/implicit_layer.d/freegeneration.json|g' \
+    "${pkgdir}/usr/bin/freegeneration"
+
+  # Capa Vulkan implícita (inactiva salvo que FREEGENERATION=1)
+  install -dm755 "${pkgdir}/usr/share/vulkan/implicit_layer.d"
+  sed 's|@LIB@|/usr/lib/freegeneration/libfreegeneration_capa.so|g' \
+    "${src}/linux/freegeneration.json.in" \
+    > "${pkgdir}/usr/share/vulkan/implicit_layer.d/freegeneration.json"
+  chmod 644 "${pkgdir}/usr/share/vulkan/implicit_layer.d/freegeneration.json"
+
+  # Entradas de escritorio e icono escalable
+  install -dm755 "${pkgdir}/usr/share/applications"
+  sed -e 's|@LIB@|/usr/lib/freegeneration|g' \
+      -e 's|^Icon=.*|Icon=freegeneration|' \
+      "${src}/linux/freegeneration.desktop.in" \
+      > "${pkgdir}/usr/share/applications/freegeneration.desktop"
+  sed -e 's|@BIN@|/usr/bin/freegeneration|g' \
+      -e 's|^Icon=.*|Icon=freegeneration|' \
+      "${src}/linux/freegeneration-ajustes.desktop.in" \
+      > "${pkgdir}/usr/share/applications/freegeneration-ajustes.desktop"
+  chmod 644 \
+    "${pkgdir}/usr/share/applications/freegeneration.desktop" \
+    "${pkgdir}/usr/share/applications/freegeneration-ajustes.desktop"
+
+  install -Dm644 "${src}/linux/freegeneration.svg" \
+    "${pkgdir}/usr/share/icons/hicolor/scalable/apps/freegeneration.svg"
+
+  # Licencias (proyecto principal + escaladores de terceros en linux/escala/)
+  install -Dm644 "${src}/LICENSE" "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
+  install -Dm644 "${src}/linux/escala/LICENCIA-FSR1.txt" "${pkgdir}/usr/share/licenses/${pkgname}/LICENCIA-FSR1.txt"
+  install -Dm644 "${src}/linux/escala/LICENCIA-CuNNy.txt" "${pkgdir}/usr/share/licenses/${pkgname}/LICENCIA-CuNNy.txt"
+  install -Dm644 "${src}/linux/escala/LICENCIA-GPL3.txt" "${pkgdir}/usr/share/licenses/${pkgname}/LICENCIA-GPL3.txt"
+}

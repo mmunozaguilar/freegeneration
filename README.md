@@ -36,6 +36,8 @@ Si no hay `fps_limit` en `MANGOHUD_CONFIG` ni en `MangoHud.conf`, pone Hz de la 
 o si cambia el multiplicador en marcha, ponga usted el límite: `MANGOHUD_CONFIG=read_cfg,fps_limit=72`.
 
 ### Ventana de ajustes y perfiles
+![Ventana de ajustes en Linux](docs/linux-ui.png)
+
 «freegeneration» en el menú de aplicaciones, o `freegeneration ventana` (necesita PyQt6 con QtQuick: en Arch, `python-pyqt6` y
 `qt6-declarative`). Las franjas de arriba enseñan los cuadros del juego y los generados; los colores salen del arte de cada juego, y F11 la
 pone a pantalla completa. Un perfil por juego: se guarda
@@ -68,6 +70,14 @@ Para quitarlo todo: `fish linux/instalar.fish quitar`.
     bash linux/build-appimage.sh
 
 Al abrir la AppImage se sincroniza en `~/.local` (necesario para la captura de KWin y la capa Vulkan) y abre la ventana de ajustes; admite `--instalar`, `--quitar` y `--solo-ventana`.
+
+#### Arch Linux / CachyOS (PKGBUILD)
+Para instalarlo como paquete del sistema (`/usr/bin`, `/usr/lib/freegeneration` y `/usr/share/vulkan/implicit_layer.d/`) use [`packaging/aur/PKGBUILD`](packaging/aur/PKGBUILD):
+
+    mkdir -p /tmp/freegeneration-aur && cp packaging/aur/PKGBUILD /tmp/freegeneration-aur/
+    cd /tmp/freegeneration-aur && makepkg -si
+
+Instala el ejecutable `freegeneration`, la capa Vulkan implícita, los accesos de escritorio, el icono y las licencias (`MIT` y `LGPL-3.0`). Las dependencias opcionales cubren la ventana de ajustes (`python-pyqt6`, `qt6-declarative`), MangoHud, Gamescope y el control de FreeSync en KDE (`kscreen`).
 
 Para comparar calidad con un vídeo: `fish probar.fish video.mp4 2` (mitad izquierda original, derecha interpolada).
 
