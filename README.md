@@ -401,3 +401,7 @@ A cambio, cada cuadro real puede salir hasta medio turno antes o después de su 
 - No hay pantalla completa exclusiva ni elección de GPU en portátiles con dos.
 - El HUD se detecta píxel a píxel por estar quieto y resaltar de lo que tiene a 2 o 12 px. Si se mueve, es translúcido o apenas contrasta con el fondo, puede temblar.
 - Si la ventana lleva marco, el marco también se captura y se interpola.
+
+## Licencia
+El código de **freegeneration** se distribuye bajo licencia **MIT** (ver [`LICENSE`](LICENSE)): puedes usarlo, modificarlo y redistribuirlo libremente.
+Los escaladores de terceros en `linux/escala/` mantienen sus licencias originales: AMD FidelityFX FSR 1 (**MIT**, `LICENCIA-FSR1.txt`) y CuNNy 3x12 DS (**LGPL-3.0**, `LICENCIA-CuNNy.txt` y `LICENCIA-GPL3.txt`).
