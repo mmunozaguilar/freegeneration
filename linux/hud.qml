@@ -80,8 +80,9 @@ Window {
         property string key
         property string note: ""
         property string tip: ""
-        checked: (win.p[key] ?? 0) === 1
-        onToggled: backend.set(key, checked ? 1 : 0)
+        property bool inverted
+        checked: ((win.p[key] ?? 0) === 1) !== inverted
+        onToggled: backend.set(key, checked !== inverted ? 1 : 0)
         hoverEnabled: true
         ToolTip.visible: sw.hovered && sw.tip !== ""
         ToolTip.text: sw.tip
@@ -196,6 +197,67 @@ Window {
         }
     }
 
+    component HudAmount: Item { // fps, o «empty» si es 0
+        id: amount
+        property string key
+        property string label
+        property string empty: "Auto"
+        property int first: 60 // el primer «+»
+        readonly property int value: win.p[key] ?? 0
+        width: parent ? parent.width : 300
+        height: 30
+        Text {
+            text: amount.label
+            color: win.ink
+            font.pixelSize: 12
+            anchors.verticalCenter: parent.verticalCenter
+        }
+        Row {
+            anchors.right: parent.right
+            anchors.verticalCenter: parent.verticalCenter
+            spacing: 4
+            Chip {
+                width: 28; height: 26; text: "−"
+                enabled: amount.value > 0
+                opacity: enabled ? 1 : 0.4
+                onClicked: backend.set(amount.key, Math.max(0, amount.value - 5))
+            }
+            TextField {
+                id: targetField
+                width: 76; height: 26
+                leftPadding: 4; rightPadding: 4; topPadding: 0; bottomPadding: 0
+                horizontalAlignment: TextInput.AlignHCenter
+                verticalAlignment: TextInput.AlignVCenter
+                color: win.ink
+                font.pixelSize: 12
+                font.weight: Font.DemiBold
+                selectByMouse: true
+                inputMethodHints: Qt.ImhDigitsOnly
+                validator: RegularExpressionValidator { regularExpression: /\d{0,4}|\D*/ }
+                text: {
+                    const v = amount.value
+                    if (activeFocus) return v ? String(v) : ""
+                    return v ? v + " fps" : amount.empty
+                }
+                background: Rectangle {
+                    radius: 5
+                    color: win.raised
+                    border.width: targetField.activeFocus ? 2 : 1
+                    border.color: targetField.activeFocus ? win.accent : Qt.rgba(win.line.r, win.line.g, win.line.b, 0.5)
+                }
+                onEditingFinished: {
+                    const parsed = parseInt(text) || 0
+                    backend.set(amount.key, Math.max(0, Math.min(1000, parsed)))
+                    focus = false
+                }
+            }
+            Chip {
+                width: 28; height: 26; text: "+"
+                onClicked: backend.set(amount.key, Math.min(1000, amount.value ? amount.value + 5 : amount.first))
+            }
+        }
+    }
+
     // ------------------------------------------------------------ panel
 
     Rectangle {
@@ -204,7 +266,7 @@ Window {
         x: win.capa ? 24 : 0
         y: win.capa ? 24 : 0
         width: win.capa ? 360 : win.width
-        height: Math.min(680, Math.max(520, content.implicitHeight + 28))
+        height: Math.min(win.screen.height - 48, Math.max(520, content.implicitHeight + 28))
         radius: 12
         color: Qt.rgba(win.base.r, win.base.g, win.base.b, 0.90)
         border.width: 1
@@ -218,6 +280,7 @@ Window {
             contentHeight: content.implicitHeight
             clip: true
             boundsBehavior: Flickable.StopAtBounds
+            ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded; parent: panel; anchors { top: parent.top; right: parent.right; bottom: parent.bottom; margins: 3 } }
 
             Column {
                 id: content
@@ -386,64 +449,7 @@ Window {
                             }
                         }
                     }
-                    Item {
-                        width: parent.width
-                        height: 30
-                        visible: (win.p.FG_ADAPTIVE ?? 0) > 0
-                        Text {
-                            text: "Objetivo FPS"
-                            color: win.ink
-                            font.pixelSize: 12
-                            anchors.verticalCenter: parent.verticalCenter
-                        }
-                        Row {
-                            anchors.right: parent.right
-                            anchors.verticalCenter: parent.verticalCenter
-                            spacing: 4
-                            Chip {
-                                width: 28; height: 26; text: "−"
-                                enabled: (win.p.FG_TARGET_FPS ?? 0) > 0
-                                opacity: enabled ? 1 : 0.4
-                                onClicked: backend.set("FG_TARGET_FPS", Math.max(0, (win.p.FG_TARGET_FPS ?? 0) - 5))
-                            }
-                            TextField {
-                                id: targetField
-                                width: 68; height: 26
-                                leftPadding: 4; rightPadding: 4; topPadding: 0; bottomPadding: 0
-                                horizontalAlignment: TextInput.AlignHCenter
-                                verticalAlignment: TextInput.AlignVCenter
-                                color: win.ink
-                                font.pixelSize: 12
-                                font.weight: Font.DemiBold
-                                selectByMouse: true
-                                inputMethodHints: Qt.ImhDigitsOnly
-                                validator: RegularExpressionValidator { regularExpression: /\d{0,4}|\D*/ }
-                                text: {
-                                    const v = win.p.FG_TARGET_FPS ?? 0
-                                    if (activeFocus) return v ? String(v) : ""
-                                    return v ? v + " fps" : "Auto"
-                                }
-                                background: Rectangle {
-                                    radius: 5
-                                    color: win.raised
-                                    border.width: targetField.activeFocus ? 1 : 1
-                                    border.color: targetField.activeFocus ? win.accent : Qt.rgba(win.line.r, win.line.g, win.line.b, 0.5)
-                                }
-                                onEditingFinished: {
-                                    const parsed = parseInt(text) || 0
-                                    backend.set("FG_TARGET_FPS", Math.max(0, Math.min(1000, parsed)))
-                                    focus = false
-                                }
-                            }
-                            Chip {
-                                width: 28; height: 26; text: "+"
-                                onClicked: {
-                                    const cur = win.p.FG_TARGET_FPS ?? 0
-                                    backend.set("FG_TARGET_FPS", Math.min(1000, cur ? cur + 5 : 120))
-                                }
-                            }
-                        }
-                    }
+                    HudAmount { visible: (win.p.FG_ADAPTIVE ?? 0) > 0; key: "FG_TARGET_FPS"; label: "Objetivo FPS"; first: 120 }
                 }
 
                 // Toggles rápidos
@@ -504,8 +510,18 @@ Window {
                     }
                 }
 
-                // Log
+                HudSwitch { key: "FG_FREESYNC"; inverted: true; enabled: (win.p.FG_INSIDE ?? 0) === 0; opacity: enabled ? 1 : 0.5; text: "Apagar FreeSync al interpolar"; note: "Solo por fuera" }
                 HudSwitch { key: "FG_LOG"; text: "Log" }
+
+                // Lo que el juego abierto no puede cambiar
+                Column {
+                    width: parent.width
+                    spacing: 4
+                    Text { text: "Al volver a abrir el juego"; color: win.soft; font.pixelSize: 11; font.weight: Font.DemiBold }
+                    HudAmount { key: "FG_FPS_LIMIT"; label: "Límite de fps del juego" }
+                    HudSwitch { key: "FG_MANGOHUD"; text: "Abrir con MangoHud" }
+                    HudSwitch { key: "FG_INSIDE"; text: "Dentro del juego"; note: backend.why }
+                }
 
                 // Mensaje breve si existe
                 Text {

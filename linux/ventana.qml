@@ -445,6 +445,7 @@ ApplicationWindow {
             anchors { right: parent.right; verticalCenter: parent.verticalCenter }
             spacing: 10 * win.u
             PlainButton { visible: !backend.steam.ok; strong: true; text: "Copiar línea para Steam"; onClicked: backend.copy() }
+            PlainButton { visible: win.any && backend.live.key === win.game.key; text: backend.paused ? "Reanudar" : "Pausar"; onClicked: backend.togglePause() }
             PlainButton { text: "Más ajustes"; onClicked: more.open() }
         }
     }
@@ -546,6 +547,7 @@ ApplicationWindow {
                 }
                 Toggle { width: parent.width; key: "FG_MANGOHUD"; text: "Abrir con MangoHud" }
                 Toggle { width: parent.width; key: "FG_FREESYNC"; inverted: true; enabled: !win.p.FG_INSIDE; text: "Apagar FreeSync al interpolar"; note: "Solo por fuera." }
+                Toggle { width: parent.width; key: "FG_LOG"; text: "Guardar registro"; note: "Para buscar fallos. Déjelo apagado para jugar." }
                 Row {
                     spacing: 10 * win.u
                     PlainButton { text: "Copiar línea para Steam"; onClicked: backend.copy() }

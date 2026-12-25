@@ -189,7 +189,19 @@ if [ "$MANGOHUD" = 1 ] && [ ! "$solo" ]; then  # la línea sale en la letra secu
     case $hz in ''|auto|0) hz=$(hercios) ;; esac
     [ "$hz" ] && c="$c,fps_limit=$((hz / n))"
   fi
-  export MANGOHUD_CONFIG="font_size_secondary=18,$c,custom_text=En pantalla,exec=cat $d/fps 2>/dev/null || echo apagado"
+  linea="exec=cat $d/fps 2>/dev/null || echo apagado"; mh_dir="${XDG_CONFIG_HOME:-$HOME/.config}/MangoHud"; mh=${MANGOHUD_CONFIGFILE:-$mh_dir/MangoHud.conf}; junto=
+  # Lo de MANGOHUD_CONFIG sale debajo de todo; para ponerla bajo «fps» se le da a MangoHud una copia de su archivo con la línea dentro.
+  # shortcut: con un .conf por juego en esa carpeta no se copia (no se sabe cuál elegirá MangoHud) y la línea va al final; copiar el del juego si alguien lo usa.
+  case $c in read_cfg*)
+    if [ "$MANGOHUD_CONFIGFILE" ] || [ "$(ls "$mh_dir"/*.conf 2>/dev/null)" = "$mh" ]; then
+      LINEA=$linea awk '{ print } /^[ \t]*legacy_layout[ \t]*=[ \t]*(false|0)[ \t\r]*$/ { orden = 1 }
+        !ya && /^[ \t]*fps[ \t]*(=[ \t]*1[ \t]*)?\r?$/ { print "custom_text=En pantalla"; print ENVIRON["LINEA"]; ya = 1 }
+        END { exit !(orden && ya) }' "$mh" > "$d/MangoHud.conf.$$" 2>/dev/null && mv -f "$d/MangoHud.conf.$$" "$d/MangoHud.conf" && junto=1
+      rm -f "$d/MangoHud.conf.$$"
+    fi ;;
+  esac
+  export MANGOHUD_CONFIG="font_size_secondary=18,$c"
+  if [ "$junto" ]; then export MANGOHUD_CONFIGFILE="$d/MangoHud.conf"; else MANGOHUD_CONFIG="$MANGOHUD_CONFIG,custom_text=En pantalla,$linea"; fi
 fi
 export FREEGENERATION_JUEGO=$$
 if [ "$dentro" ]; then export FREEGENERATION=1 FREEGENERATION_HZ="${FREEGENERATION_HZ:-$(hercios)}" # la capa solo despierta con esta variable

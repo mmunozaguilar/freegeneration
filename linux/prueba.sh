@@ -53,6 +53,15 @@ l FG_Inside=1 MANGOHUD=1 ./freegeneration $P > "$t/o"; es "vsync=3 dentro pasa a
 l FG_Inside=1 MANGOHUD=1 MANGOHUD_CONFIG=read_cfg,vsync=2 ./freegeneration $P > "$t/o"; es "vsync explícito se respeta" "$(grep -o 'vsync=[0-9]*' "$t/o")" vsync=2
 rm -f "$t/.config/MangoHud/MangoHud.conf"
 l FG_Inside=1 MANGOHUD=1 ./freegeneration $P > "$t/o"; es "sin vsync=3 no añade vsync" "$(grep -c 'vsync=' "$t/o")" 0
+M='echo "${MANGOHUD_CONFIGFILE#$HOME/} $(printf %s "$MANGOHUD_CONFIG" | grep -c "En pantalla")"'; mh=$t/.config/MangoHud/MangoHud.conf
+printf 'legacy_layout=false\ngpu_stats\nfps\nfps_metrics=avg\nframe_timing\n' > "$mh"; antes=$(cat "$mh")
+l MANGOHUD=1 ./freegeneration sh -c "$M" > "$t/o"; es "la línea va en la copia" "$(cat "$t/o")" ".cache/freegeneration/MangoHud.conf 0"
+es "justo bajo fps" "$(sed -n '3,6s/=.*//;3,6p' "$t/.cache/freegeneration/MangoHud.conf" | paste -sd ' ')" "fps custom_text exec fps_metrics"; es "el original no se toca" "$(cat "$mh")" "$antes"
+: > "$t/.config/MangoHud/juego.conf"; l MANGOHUD=1 ./freegeneration sh -c "$M" > "$t/o"; es "con .conf por juego, al final" "$(cat "$t/o")" " 1"; rm "$t/.config/MangoHud/juego.conf"
+l MANGOHUD=1 MANGOHUD_CONFIG=gpu_stats ./freegeneration sh -c "$M" > "$t/o"; es "sin read_cfg, al final" "$(cat "$t/o")" " 1"
+printf 'fps\n' > "$mh"; l MANGOHUD=1 ./freegeneration sh -c "$M" > "$t/o"; es "sin orden propio, al final" "$(cat "$t/o")" " 1"
+cp "$mh" "$t/otro.conf"; printf 'legacy_layout=false\n' >> "$t/otro.conf"; l MANGOHUD=1 MANGOHUD_CONFIGFILE="$t/otro.conf" ./freegeneration sh -c "$M" > "$t/o"; es "parte del archivo que diga MANGOHUD_CONFIGFILE" "$(cat "$t/o")" ".cache/freegeneration/MangoHud.conf 0"; rm "$mh"
+es "sin restos" "$(ls "$t/.cache/freegeneration" | grep -c 'conf\.')" 0
 l FREEGENERATION=1 ./freegeneration sh -c "$Q" > "$t/o"; es "por fuera la capa duerme" "$(cat "$t/o")" "[] [] "
 l FG_Inside=0 MANGOHUD=1 ./freegeneration sh -c "$Q" > "$t/o"; es "FG_Inside=0" "$(cut -c1-5 "$t/o") $(grep -o 'fps_limit=[0-9]*' "$t/o") $(ahora)" "[] [] fps_limit=90 "
 
