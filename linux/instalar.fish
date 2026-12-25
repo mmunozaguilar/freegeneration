@@ -44,6 +44,7 @@ rm -rf $lib
 mkdir -p $lib (path dirname $bin $app $key); or exit 1
 install -m755 $build/fuera $build/libfreegeneration_capa.so $lib/; or exit 1
 install -m644 $src/ventana.py $src/ventana.qml $src/hud.qml $src/escala/LICENCIA-*.txt $lib/; or exit 1
+git -C $src describe --tags --match 'v*' >$lib/version 2>/dev/null; or rm -f $lib/version # con él, la ventana avisa de versiones nuevas
 install -m755 $src/freegeneration $bin; or exit 1
 string replace @BIN@ $bin <$src/freegeneration-ajustes.desktop.in >$menu; or exit 1
 string replace @BIN@ $bin <$src/freegeneration-hud.desktop.in >$hudmenu; or exit 1

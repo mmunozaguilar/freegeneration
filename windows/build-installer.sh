@@ -16,6 +16,8 @@ command -v "$RC"  >/dev/null || { echo "Falta $RC (instale mingw-w64-binutils)."
 rm -rf "$BUILD"
 mkdir -p "$BUILD" "$DIST"
 
+VERSION="${FG_VERSION:-$(git -C "$ROOT" describe --tags --always 2>/dev/null || echo 0)}"
+
 FLAGS=(-std=c++17 -O2 -s -Wall -Wextra -DUNICODE -D_UNICODE -DNOMINMAX -DWINVER=0x0A00 -D_WIN32_WINNT=0x0A00)
 
 # 1. Recurso de fg.hlsl + DLL + host.exe + freegeneration-gui.exe
@@ -30,9 +32,9 @@ FLAGS=(-std=c++17 -O2 -s -Wall -Wextra -DUNICODE -D_UNICODE -DNOMINMAX -DWINVER=
   "$ROOT/host.cpp" "$BUILD/libfreegeneration.a" \
   -o "$BUILD/host.exe"
 
-"$CXX" "${FLAGS[@]}" -mwindows -municode -static \
+"$CXX" "${FLAGS[@]}" -mwindows -municode -static -DFG_VERSION="L\"${VERSION#v}\"" \
   "$ROOT/windows/gui.cpp" \
-  -lcomctl32 -lshell32 -lole32 -luuid \
+  -lcomctl32 -lshell32 -lole32 -luuid -lwininet -lbcrypt \
   -o "$BUILD/freegeneration-gui.exe"
 
 # 2. Instalador nativo Win32 con los binarios incrustados como recursos RT_RCDATA
@@ -46,7 +48,6 @@ cat > "$BUILD/setup.rc" <<EOF
 EOF
 "$RC" "$BUILD/setup.rc" -O coff -o "$BUILD/setup.res"
 
-VERSION="$(git -C "$ROOT" describe --tags --always 2>/dev/null || echo 0)"
 "$CXX" -std=c++17 -O2 -s -Wall -Wextra -mwindows -municode -static -DFG_VERSION="L\"${VERSION#v}\"" \
   "$ROOT/windows/setup.cpp" "$BUILD/setup.res" \
   -lole32 -lshell32 -luuid -ladvapi32 \

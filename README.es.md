@@ -39,7 +39,7 @@ Los dos sistemas comparten el mismo algoritmo (`fg.hlsl`).
 
 #### Opción A: AppImage (portable)
 
-Genera un paquete único (`dist/freegeneration-x86_64.AppImage`, necesita `appimagetool`):
+Descarga `freegeneration-x86_64.AppImage` de la [última versión](https://github.com/mmunozaguilar/freegeneration/releases/latest), dale permiso de ejecución y ábrela. O genérala tú (`dist/freegeneration-x86_64.AppImage`, necesita `appimagetool`):
 
 ```bash
 bash linux/build-appimage.sh
@@ -96,7 +96,7 @@ No requiere permisos de administrador (sin UAC). Se instala en `%LOCALAPPDATA%\f
 
 **Primeros pasos:**
 
-1. Descarga el instalador y ábrelo. Como el programa no está firmado, Windows SmartScreen avisará: *Más información* → *Ejecutar de todas formas*, solo si lo bajaste de la página oficial de este repositorio.
+1. Descarga el instalador de la [última versión](https://github.com/mmunozaguilar/freegeneration/releases/latest) y ábrelo. Como el programa no está firmado, Windows SmartScreen avisará: *Más información* → *Ejecutar de todas formas*, solo si lo bajaste de la página oficial de este repositorio.
 2. Pon el juego en **ventana sin bordes** (la pantalla completa exclusiva no se puede capturar).
 3. Con el juego delante, pulsa **`Ctrl+Alt+S`**. `Insert` abre el menú dentro del juego.
 4. Cambia lo que quieras en ese menú: se crea el perfil de ese juego y la próxima vez se enciende solo.
@@ -117,6 +117,12 @@ Extrae `dist/freegeneration-windows-x64.zip` donde prefieras y abre `freegenerat
   ```bash
   bash windows/build-installer.sh
   ```
+
+### Actualizar
+
+Al abrir la ventana de ajustes (en Windows, la aplicación) se pregunta a GitHub cuál es la última versión, sin enviar nada más. Si hay una más nueva aparece el botón **Actualizar**: la descarga, comprueba su SHA-256 con el `SHA256SUMS.txt` de esa versión, la instala y vuelve a abrir la ventana. Tus perfiles se conservan. No se descarga nada hasta que lo pulsas, y en Linux hay que cerrar antes el juego.
+
+La suma detecta una descarga dañada; no es una firma. El ZIP portable abre la página de versiones, y los paquetes de la distribución (`PKGBUILD`) y las copias compiladas sin etiquetas de git no comprueban nada. Hasta la v0.6.0 no existe este botón: la siguiente hay que instalarla a mano.
 
 ---
 

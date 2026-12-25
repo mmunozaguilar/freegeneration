@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # Ventana de ajustes (el aspecto está en ventana.qml): un perfil por juego en ~/.config/freegeneration/perfiles, que lee el lanzador «freegeneration».
-import fcntl, json, os, re, shutil, signal, socket, sqlite3, struct, subprocess, sys, tempfile, time, zlib
+import fcntl, hashlib, json, os, re, shutil, signal, socket, sqlite3, struct, subprocess, sys, tempfile, threading, time, urllib.request, zlib
 from pathlib import Path
 from PyQt6.QtCore import QObject, QSocketNotifier, QTimer, QUrl, pyqtProperty, pyqtSignal, pyqtSlot
 from PyQt6.QtGui import QColor, QGuiApplication, QIcon, QImage, QRegion, QSurfaceFormat
@@ -11,6 +11,10 @@ PROFILES = Path(os.environ.get("XDG_CONFIG_HOME") or HOME / ".config") / "freege
 CACHE = HOME / ".cache/freegeneration"
 COMMAND = HOME / ".local/bin/freegeneration"
 LINE = "~/.local/bin/freegeneration %command%"
+VERSION = Path(__file__).resolve().with_name("version")  # lo escribe el instalador; sin él (paquete de la distribución, repositorio) no se buscan versiones
+LATEST = "https://api.github.com/repos/mmunozaguilar/freegeneration/releases/latest"
+FILES = "https://github.com/mmunozaguilar/freegeneration/releases/download/"
+APPIMAGE = "freegeneration-x86_64.AppImage"
 ONLY_AT_START = ("FG_INSIDE", "FG_MANGOHUD")
 # Lo que explica cada opción al pasar el ratón, en las dos ventanas. «clave:valor» si cada botón hace algo distinto.
 TIPS = {
@@ -45,6 +49,7 @@ TIPS = {
     "mas": "Calidad, retraso, escalado y lo demás de este juego.",
     "pantalla": "En qué pantalla juega: sus Hz se usan para calcular los fps que se ven y el límite aconsejado.",
     "steam": "Copia lo que hay que pegar en Steam: Propiedades del juego, Opciones de lanzamiento.",
+    "actualizar": "Descarga la versión nueva de GitHub, comprueba que llegó entera, la instala y vuelve a abrir esta ventana. Los perfiles no se tocan.",
     "serie": "Borra los ajustes guardados de este juego y vuelve a los de serie.",
 }
 
@@ -293,6 +298,53 @@ def running(force=False):
     return None
 
 
+# ---------------------------------------------------------------- versión nueva
+
+def numbers(version):
+    """(0, 6, 1) de «v0.6.1» o «v0.6.1-3-gabc»; None si no es una versión."""
+    m = re.match(r"v?(\d+)\.(\d+)\.(\d+)", version, re.ASCII)
+    return tuple(map(int, m.groups())) if m else None
+
+
+def fetch(url, out):
+    with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "freegeneration"}), timeout=20) as r: shutil.copyfileobj(r, out)
+
+
+def fetch_text(url):
+    with tempfile.TemporaryFile() as f:
+        fetch(url, f); f.seek(0); return f.read().decode()
+
+
+def newer():
+    """Etiqueta de la última versión publicada si es posterior a la instalada; si no, o sin conexión, «»."""
+    try:
+        mine = numbers(VERSION.read_text())
+        tag = json.loads(fetch_text(LATEST))["tag_name"] if mine else ""
+        return tag if re.fullmatch(r"v\d+\.\d+\.\d+", tag, re.ASCII) and numbers(tag) > mine else ""  # acaba en una dirección: nada más que números
+    except (OSError, ValueError, KeyError, TypeError): return ""
+
+
+def install(tag):
+    """Baja la AppImage de esa versión, la comprueba y la instala en ~/.local."""
+    inside = os.environ.get("APPDIR") and VERSION.is_relative_to(Path(os.environ["APPDIR"]).resolve())  # si no, APPIMAGE puede ser la de otro programa que la abrió
+    try: kept = Path(os.environ["APPIMAGE"] if inside else VERSION.with_name(".appimage-path").read_text().rstrip("\n"))
+    except (OSError, KeyError): kept = None
+    if kept and not kept.is_file(): kept = None
+    target = kept or CACHE / APPIMAGE  # la suya se sustituye: la vieja, al abrirla, volvería a instalar lo viejo
+    part = target.with_name(target.name + ".part")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        want = next((line.split()[0] for line in fetch_text(f"{FILES}{tag}/SHA256SUMS.txt").splitlines() if line.split()[1:] == [APPIMAGE]), None)
+        with open(part, "w+b") as f:
+            fetch(f"{FILES}{tag}/{APPIMAGE}", f); f.seek(0)
+            if hashlib.sha256(f.read()).hexdigest() != want: raise ValueError("la descarga llegó dañada; pruebe otra vez")
+        part.chmod(0o755)
+        done = subprocess.run([part, "--instalar"], env=os.environ | {"APPIMAGE_EXTRACT_AND_RUN": "1", "FG_APPIMAGE": str(kept or "")}, capture_output=True, text=True, stdin=subprocess.DEVNULL)
+        if done.returncode: raise ValueError(done.stderr.strip().splitlines()[-1] if done.stderr.strip() else "falló la instalación")
+        if kept: part.replace(kept)
+    finally: part.unlink(missing_ok=True)
+
+
 # ---------------------------------------------------------------- lo que ve ventana.qml
 
 def why_not(fps):
@@ -309,11 +361,16 @@ class Backend(QObject):
     changed = pyqtSignal()  # perfil o juego elegido
     listed = pyqtSignal()
     told = pyqtSignal()     # mensaje y estado del juego abierto
+    found = pyqtSignal(str) # versión nueva; llega de otro hilo
+    updated = pyqtSignal(str)  # por qué no se pudo actualizar, o «»; llega de otro hilo
 
     def __init__(self, steam=HOME / ".local/share/Steam", extra=True, screens=None, hud=False):
         super().__init__()
         self.key, self.p, self._message, self._live, self._hz, self._window_hz, self._selected_screen, self.index = "", {}, "", {}, 0, 0, 0, -1
         self._paused, self._log_touched = False, False
+        self._new, self._updating = "", False
+        self.found.connect(self.offer); self.updated.connect(self.finish)
+        if not hud and VERSION.exists(): threading.Thread(target=lambda: self.found.emit(newer()), daemon=True).start()
         games = steam_games(steam)
         self.lines = {k: line for k, (_, line, _) in games.items()}
         self.dirs = {k: where for k, (_, _, where) in games.items()}
@@ -351,6 +408,25 @@ class Backend(QObject):
     def say(self, text):
         self._message = text; self.told.emit()
         if text: self.quiet.start()
+
+    def offer(self, tag): self._new = tag; self.told.emit()
+
+    @pyqtSlot()
+    def update(self):
+        if self._updating: return
+        if running(force=True): self.say("Cierre el juego antes de actualizar."); return
+        self.flush(); self._updating = True; self.told.emit()
+        def work():
+            try: install(self._new); why = ""
+            except Exception as e: why = str(e) or type(e).__name__
+            self.updated.emit(why)
+        threading.Thread(target=work, daemon=True).start()
+
+    def finish(self, why):
+        self._updating = False
+        if why: self.say(f"No se pudo actualizar: {why}."); return
+        self._new = ""; self.told.emit()
+        subprocess.Popen([COMMAND, "ventana"], start_new_session=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)  # la nueva cierra esta
 
     def look(self):
         key = running(); fps = ""
@@ -540,6 +616,12 @@ class Backend(QObject):
 
     @pyqtProperty(str, notify=told)
     def message(self): return self._message
+
+    @pyqtProperty(str, notify=told)
+    def newVersion(self): return self._new
+
+    @pyqtProperty(bool, notify=told)
+    def updating(self): return self._updating
 
     @pyqtProperty("QVariantList", notify=changed)
     def screens(self): return self._screens

@@ -260,7 +260,7 @@ for inside in (0, 1):  # Nitidez: gris y bloqueada por fuera, libre por dentro; 
     lost, more_seen = explained(win, s[0]); more.close(); QTest.qWait(400); assert not lost and "FG_SHARPEN" in more_seen, (lost, more_seen); seen |= more_seen
 lost, more_seen = explained(win); assert not lost, lost; seen |= more_seen
 more.open(); QTest.qWait(400); lost, more_seen = explained(win, more.property("contentItem")); more.close(); QTest.qWait(400)
-seen |= more_seen; assert not lost, lost; assert set(v.TIPS) - seen <= {"limitar", "pantalla"}, set(v.TIPS) - seen  # solo salen a veces: con un límite que no cuadra y con varias pantallas
+seen |= more_seen; assert not lost, lost; assert set(v.TIPS) - seen <= {"limitar", "pantalla", "actualizar"}, set(v.TIPS) - seen  # solo salen a veces: con un límite que no cuadra, con varias pantallas y con versión nueva
 del hud_engine, hud, found
 b.forget()
 (v.HOME / ".local/share/Steam/steamapps/common/Cuarenta y dos/EasyAntiCheat").mkdir(); b2 = v.Backend(); assert b2.p["FG_INSIDE"] == 0 and "apagado" in b2.why; b2.set("FG_INSIDE", 1); assert "Cuidado" in b2.why; b2.timer.stop()
@@ -346,6 +346,49 @@ b.setScreenHz(120); assert b._hz == 120 and b._window_hz == 120, b.rate
 b.timer.stop(); del b
 PY
   env -i HOME="$t" PATH="$t/bin:$PATH" QT_QPA_PLATFORM=offscreen QT_QUICK_BACKEND=software python3 "$t/n.py" || { mal=1; echo "MAL punto 4"; }
+  # actualizar desde la ventana, contra un GitHub de mentira cuya primera suma está mal; la AppImage es un guion que deja lo que le piden
+  cat > "$t/u.py" <<'PY'
+import sys; sys.path.insert(0, "."); sys.dont_write_bytecode = True
+import hashlib, http.server, os, threading
+import ventana as v; from PyQt6.QtTest import QTest
+h = v.HOME; app = v.QGuiApplication([]); sums = ["0" * 64]
+exe = b'#!/bin/sh\n[ "$FALLA" ] && { echo "esta en marcha" >&2; exit 1; }\necho "$1 [$FG_APPIMAGE]" > "$HOME/instalado"\n'
+class H(http.server.BaseHTTPRequestHandler):
+    tag = "v9.10.0"
+    def do_GET(self):
+        r = {"/latest": b'{"tag_name": "%s"}' % self.tag.encode(), "/v9.10.0/SHA256SUMS.txt": f"{'1' * 64}  otro.zip\n{sums.pop() if sums and 'SUMS' in self.path else hashlib.sha256(exe).hexdigest()}  {v.APPIMAGE}\n".encode(), f"/v9.10.0/{v.APPIMAGE}": exe}.get(self.path)
+        self.send_response(200 if r else 404); self.end_headers(); self.wfile.write(r or b"")
+    def log_message(self, *_): pass
+web = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H); threading.Thread(target=web.serve_forever, daemon=True).start()
+u = f"http://127.0.0.1:{web.server_port}/"; v.LATEST, v.FILES = u + "latest", u
+assert not v.VERSION.exists() and v.newer() == ""  # el repositorio no lleva versión: no busca
+v.VERSION = h / "ap/version"; v.VERSION.parent.mkdir()
+for mine, want in (("v9.9.9-3-gabc", "v9.10.0"), ("v9.10.0", ""), ("v9.10.0-1-gabc", ""), ("10.0.0", ""), ("abc1234", ""), ("", "")): v.VERSION.write_text(mine + "\n"); assert v.newer() == want, mine
+v.VERSION.write_text("v9.9.9\n")
+for H.tag in ("v9.10.0/../x", "9.99.0", "v٩.٩٩.٩", "v9.10"): assert v.newer() == "", H.tag
+H.tag = "v9.10.0"
+def wait(ok):
+    for _ in range(200):
+        if ok(): return
+        QTest.qWait(50)
+    raise AssertionError(b.message)
+opened = []; popen = v.subprocess.Popen; v.subprocess.Popen = lambda a, **k: opened.append(a) if a == [v.COMMAND, "ventana"] else popen(a, **k)
+b = v.Backend(steam=h / "nsteam", screens=[]); engine = v.show(b); wait(lambda: b.newVersion == "v9.10.0")
+v.running = lambda force=False: "42"; b.update(); assert not b.updating and "Cierre el juego" in b.message
+v.running = lambda force=False: None
+def go(): b.say(""); b.update(); assert b.updating; wait(lambda: not b.updating)
+go(); assert "dañada" in b.message and b.newVersion and not (h / "instalado").exists() and not opened, b.message
+os.environ["FALLA"] = "1"; go(); assert "esta en marcha" in b.message and not opened, b.message; del os.environ["FALLA"]
+mine = h / "mis programas/fg.AppImage"; mine.parent.mkdir(); mine.write_text("vieja"); os.environ.update(APPIMAGE=str(h / "otro"), APPDIR=str(h / "otrodir")); (h / "otro").write_text("ajeno")
+(v.VERSION.parent / ".appimage-path").write_text(f"{mine}\n")
+go(); assert b.message == "" and b.newVersion == "" and opened == [[v.COMMAND, "ventana"]], b.message
+assert mine.read_bytes() == exe and os.access(mine, os.X_OK) and (h / "instalado").read_text() == f"--instalar [{mine}]\n" and (h / "otro").read_text() == "ajeno"
+mine.unlink(); b.offer("v9.10.0"); go(); assert (h / "instalado").read_text() == "--instalar []\n" and not mine.exists() and not list(h.rglob("*.part")) and not (v.CACHE / v.APPIMAGE).exists()  # sin AppImage guardada no deja ninguna
+web.shutdown(); web.server_close(); v.LATEST = u + "latest"; assert v.newer() == ""  # sin conexión, callada
+b.offer("v9.10.0"); go(); assert "No se pudo actualizar" in b.message, b.message
+b.timer.stop(); del engine, b
+PY
+  env -i HOME="$t" PATH="$t/bin:$PATH" QT_QPA_PLATFORM=offscreen QT_QUICK_BACKEND=software python3 "$t/u.py" || { mal=1; echo "MAL actualizar"; }
 else echo "Punto 4 sin probar: falta PyQt6 con QtQuick"; fi
 
 cat > "$t/p.cpp" <<'C'

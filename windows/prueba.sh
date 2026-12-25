@@ -7,7 +7,7 @@ setup="$PWD/dist/freegeneration-setup-x64.exe"; zip="$PWD/dist/freegeneration-wi
 [ -f "$setup" ] && [ -f "$zip" ] || { echo "Falta dist/: ejecute windows/build-installer.sh" >&2; exit 1; }
 t=$(mktemp -d); export WINEPREFIX="$t/wine" WINEDEBUG=-all WINEDLLOVERRIDES="mscoree,mshtml=;winemenubuilder.exe=d" LC_ALL=C.UTF-8
 unset WAYLAND_DISPLAY
-trap 'wineserver -k 2>/dev/null; WINEPREFIX="$t/wine2" wineserver -k 2>/dev/null; kill $xv 2>/dev/null; rm -rf "$t"' EXIT
+trap 'wineserver -k 2>/dev/null; WINEPREFIX="$t/wine2" wineserver -k 2>/dev/null; kill $xv $web 2>/dev/null; rm -rf "$t"' EXIT
 Xvfb -displayfd 3 -screen 0 1024x768x24 3>"$t/pantalla" 2>/dev/null & xv=$!
 for _ in $(seq 50); do [ -s "$t/pantalla" ] && break; sleep 0.1; done
 export DISPLAY=":$(cat "$t/pantalla")"
@@ -18,6 +18,24 @@ CXX="${MINGW_CXX:-x86_64-w64-mingw32-g++}"; F=(-std=c++17 -O1 -s -Wall -static -
 "$CXX" "${F[@]}" windows/prueba.cpp -o "$a/prueba.exe" || exit 1
 python3 -I -c 'import sys,zipfile; open(sys.argv[2],"wb").write(zipfile.ZipFile(sys.argv[1]).read("freegeneration/freegeneration-gui.exe"))' "$zip" "$a/freegeneration-gui.exe"
 mal=0
+
+# «GitHub» de mentira para probar la actualización: la primera suma que da está mal.
+python3 -I - "$setup" > "$t/puerto" 2>/dev/null <<'PY' & web=$!
+import hashlib, http.server, sys
+exe = open(sys.argv[1], "rb").read(); sumas = ["0" * 64]
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.path == "/latest": b = b'{"url": "x", "tag_name": "v9.9.9", "name": "x"}'
+        elif self.path == "/v9.9.9/SHA256SUMS.txt": b = (f"{'1' * 64}  otro.zip\n{sumas.pop() if sumas else hashlib.sha256(exe).hexdigest()}  freegeneration-setup-x64.exe\n").encode()
+        elif self.path == "/v9.9.9/freegeneration-setup-x64.exe": b = exe
+        else: return self.send_error(404)
+        self.send_response(200); self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b)
+s = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H); print(s.server_port, flush=True); s.serve_forever()
+PY
+for _ in $(seq 50); do [ -s "$t/puerto" ] && break; sleep 0.1; done
+u="http://127.0.0.1:$(cat "$t/puerto")/"
+"$CXX" "${F[@]}" -mwindows -municode -DWINVER=0x0A00 -D_WIN32_WINNT=0x0A00 -DNOMINMAX -DFG_VERSION='L"0.0.1"' -DFG_UPDATE_API="L\"${u}latest\"" -DFG_UPDATE_FILES="L\"$u\"" \
+  windows/gui.cpp -lcomctl32 -lshell32 -lole32 -luuid -lwininet -lbcrypt -o "$t/vieja.exe" || exit 1
 
 # Instalador, en otro prefijo y a la vez: instalar, actualizar y desinstalar con el programa abierto.
 instalador() (
@@ -31,6 +49,8 @@ instalador() (
   abre; es "se abre" "$(abierta)" si
   echo viejo > "$d/README.md"; wine "$setup" /S; r=$?; sleep 1
   es "actualiza con el programa abierto y lo cierra" "$r $(abierta) $(grep -qx viejo "$d/README.md" || echo nuevo)" "0 no nuevo"
+  cp "$t/vieja.exe" "$d/freegeneration-gui.exe"; abre; wine "$a/prueba.exe" actualiza || m=1
+  es "actualizar desde la ventana deja la versión publicada y borra lo descargado" "$(cmp -s "$a/freegeneration-gui.exe" "$d/freegeneration-gui.exe" && echo nueva) $(ls "$d" | grep -c actualizacion)" "nueva 0"
   abre; wine "$d/desinstalar.exe" /S; r=$?; sleep 1
   es "desinstala con el programa abierto" "$r $(abierta) $(ls "$d" 2>/dev/null | grep -c '^freegeneration')" "0 no 0"
   exit $m

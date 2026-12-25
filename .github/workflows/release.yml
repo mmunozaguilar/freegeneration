@@ -14,6 +14,9 @@ on:
 permissions:
   contents: write
 
+env:
+  FG_VERSION: ${{ inputs.tag }} # vacío al empujar una etiqueta: entonces la da «git describe»
+
 jobs:
   build-linux:
     name: Build Linux AppImage

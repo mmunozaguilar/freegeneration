@@ -463,6 +463,7 @@ ApplicationWindow {
             id: buttons
             anchors { right: parent.right; verticalCenter: parent.verticalCenter }
             spacing: 10 * win.u
+            PlainButton { visible: backend.newVersion !== ""; enabled: !backend.updating; of: "actualizar"; text: backend.updating ? "Actualizando…" : "Actualizar a " + backend.newVersion; onClicked: backend.update() }
             PlainButton { visible: !backend.steam.ok; strong: true; of: "steam"; text: "Copiar línea para Steam"; onClicked: backend.copy() }
             PlainButton { visible: win.any && backend.live.key === win.game.key; of: "pausa"; text: backend.paused ? "Reanudar" : "Pausar"; onClicked: backend.togglePause() }
             PlainButton { of: "mas"; text: "Más ajustes"; onClicked: more.open() }

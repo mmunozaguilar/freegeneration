@@ -22,6 +22,8 @@ mkdir -p \
 
 install -m755 "$BUILD/cmake/fuera" "$BUILD/cmake/libfreegeneration_capa.so" "$APPDIR/usr/lib/freegeneration/"
 install -m644 "$SRC/ventana.py" "$SRC/ventana.qml" "$SRC/hud.qml" "$SRC"/escala/LICENCIA-*.txt "$APPDIR/usr/lib/freegeneration/"
+# La versión publicada, para que la ventana avise de las nuevas. No confundir con la huella de más abajo.
+printf '%s\n' "${FG_VERSION:-$(git -C "$ROOT" describe --tags --match 'v*' 2>/dev/null || true)}" > "$APPDIR/usr/lib/freegeneration/version"
 install -m755 "$SRC/freegeneration" "$APPDIR/usr/bin/freegeneration"
 install -m644 "$SRC/freegeneration.desktop.in" "$SRC/freegeneration-ajustes.desktop.in" "$SRC/freegeneration-hud.desktop.in" "$SRC/freegeneration.json.in" "$APPDIR/usr/share/freegeneration/"
 install -m644 "$SRC/freegeneration.svg" "$APPDIR/freegeneration.svg"
@@ -47,6 +49,7 @@ sha256sum \
   "$APPDIR/usr/lib/freegeneration/ventana.py" \
   "$APPDIR/usr/lib/freegeneration/ventana.qml" \
   "$APPDIR/usr/lib/freegeneration/hud.qml" \
+  "$APPDIR/usr/lib/freegeneration/version" \
   "$APPDIR/usr/bin/freegeneration" | awk '{print $1}' | sha256sum | awk '{print $1}' > "$APPDIR/usr/share/freegeneration/version"
 
 cat > "$APPDIR/freegeneration.desktop" <<'EOF'
@@ -88,7 +91,7 @@ instalar() {
   fi
   mkdir -p "$LIB" "$(dirname "$BIN")" "$(dirname "$APP")" "$(dirname "$KEY")" "$(dirname "$CAPA")" "$(dirname "$ICON")"
   install -m755 "$HERE/usr/lib/freegeneration/fuera" "$HERE/usr/lib/freegeneration/libfreegeneration_capa.so" "$LIB/"
-  install -m644 "$HERE/usr/lib/freegeneration/ventana.py" "$HERE/usr/lib/freegeneration/ventana.qml" "$HERE/usr/lib/freegeneration/hud.qml" "$HERE/usr/lib/freegeneration"/LICENCIA-*.txt "$LIB/"
+  install -m644 "$HERE/usr/lib/freegeneration/ventana.py" "$HERE/usr/lib/freegeneration/ventana.qml" "$HERE/usr/lib/freegeneration/hud.qml" "$HERE/usr/lib/freegeneration/version" "$HERE/usr/lib/freegeneration"/LICENCIA-*.txt "$LIB/"
   install -m755 "$HERE/usr/bin/freegeneration" "$BIN"
   install -m644 "$HERE/freegeneration.svg" "$ICON"
   sed "s|@BIN@|$BIN|g" "$HERE/usr/share/freegeneration/freegeneration-ajustes.desktop.in" > "$MENU"
@@ -98,6 +101,7 @@ instalar() {
   cp "$HUDMENU" "$HUDKEY"
   sed "s|@LIB@|$LIB/libfreegeneration_capa.so|g" "$HERE/usr/share/freegeneration/freegeneration.json.in" > "$CAPA"
   printf '%s\n' "$VER" > "$LIB/.appimage-version"
+  printf '%s\n' "${FG_APPIMAGE-${APPIMAGE:-}}" > "$LIB/.appimage-path" # la que sustituye «Actualizar»; al actualizar, la dice la ventana
   kbuildsycoca6 --noincremental >/dev/null 2>&1 || true
 }
 

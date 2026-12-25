@@ -3,6 +3,7 @@
 // Uso:
 //   freegeneration-setup-x64.exe          Instala con diálogo interactivo
 //   freegeneration-setup-x64.exe /S       Instala en modo silencioso
+//   freegeneration-setup-x64.exe /S /R    Lo mismo y abre el programa al terminar (así se actualiza desde su ventana)
 //   freegeneration-setup-x64.exe /U [/S]  Desinstala (también automático si el ejecutable se llama desinstalar.exe)
 #ifndef UNICODE
 #define UNICODE
@@ -98,7 +99,7 @@ static void closeRunningGui() {
     if (p) { WaitForSingleObject(p, 5000); CloseHandle(p); }
 }
 
-static int doInstall(const std::wstring& dir, const std::wstring& menuDir, bool silent) {
+static int doInstall(const std::wstring& dir, const std::wstring& menuDir, bool silent, bool reopen) {
     if (!silent) {
         std::wstring msg = L"¿Instalar freegeneration (x64) en:\n\n" + dir +
                            L"\n\nNo requiere permisos de administrador y puede desinstalarse desde Aplicaciones de Windows.";
@@ -116,7 +117,8 @@ static int doInstall(const std::wstring& dir, const std::wstring& menuDir, bool 
 
     if (!extractResource(RES_DLL, dll) || !extractResource(RES_HOST, host) || !extractResource(RES_GUI, gui) ||
         !extractResource(RES_README, readme) || !extractResource(RES_LIC_CUNNY, licCunny) || !extractResource(RES_LIC_GPL3, licGpl3)) {
-        if (!silent) MessageBoxW(nullptr, L"No se pudieron escribir los archivos.\nCierre freegeneration si está en marcha y vuelva a intentarlo.", L"Error de instalación", MB_ICONERROR);
+        if (!silent || reopen) MessageBoxW(nullptr, L"No se pudieron escribir los archivos.\nCierre freegeneration si está en marcha y vuelva a intentarlo.", L"Error de instalación", MB_ICONERROR);
+        if (reopen) ShellExecuteW(nullptr, L"open", gui.c_str(), nullptr, dir.c_str(), SW_SHOWNORMAL);
         return 1;
     }
     const std::wstring me = selfPath();
@@ -144,6 +146,7 @@ static int doInstall(const std::wstring& dir, const std::wstring& menuDir, bool 
         RegCloseKey(k);
     }
 
+    if (reopen) ShellExecuteW(nullptr, L"open", gui.c_str(), nullptr, dir.c_str(), SW_SHOWNORMAL);
     if (!silent) {
         std::wstring done = L"freegeneration quedó instalado en:\n" + dir +
                             L"\n\nUso rápido:\n1. Ponga el juego en ventana sin bordes.\n2. Con el juego delante, pulse Ctrl+Alt+S para activar o desactivar.\n3. Insert abre el menú dentro del juego; lo que cambie se guarda para ese juego."
@@ -173,6 +176,7 @@ static int doUninstall(const std::wstring& dir, const std::wstring& menuDir, boo
     DeleteFileW((dir + L"\\host.exe").c_str());
     DeleteFileW((dir + L"\\freegeneration-gui.exe").c_str());
     DeleteFileW((dir + L"\\README.md").c_str());
+    DeleteFileW((dir + L"\\actualizacion.exe").c_str());
     DeleteFileW((dir + L"\\LICENCIA-CuNNy.txt").c_str());
     DeleteFileW((dir + L"\\LICENCIA-GPL3.txt").c_str());
 
@@ -200,6 +204,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     int argc = 0;
     wchar_t** argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     const bool silent = hasArg(argc, argv, L'S');
+    const bool reopen = hasArg(argc, argv, L'R');
     const std::wstring me = selfPath();
     const size_t slash = me.find_last_of(L"\\/");
     const std::wstring base = slash == std::wstring::npos ? me : me.substr(slash + 1);
@@ -215,7 +220,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     }
     const std::wstring dir = local + L"\\freegeneration";
     const std::wstring menuDir = programs.empty() ? L"" : programs + L"\\freegeneration";
-    int code = uninstall ? doUninstall(dir, menuDir, silent) : doInstall(dir, menuDir, silent);
+    int code = uninstall ? doUninstall(dir, menuDir, silent) : doInstall(dir, menuDir, silent, reopen);
     if (SUCCEEDED(co)) CoUninitialize();
     return code;
 }

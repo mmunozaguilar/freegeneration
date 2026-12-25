@@ -39,7 +39,7 @@ Both platforms share the same optical-flow shader (`fg.hlsl`).
 
 #### Option A: AppImage (portable)
 
-Build a single self-contained package (`dist/freegeneration-x86_64.AppImage`, requires `appimagetool`):
+Download `freegeneration-x86_64.AppImage` from the [latest release](https://github.com/mmunozaguilar/freegeneration/releases/latest), make it executable and open it. Or build it yourself (`dist/freegeneration-x86_64.AppImage`, requires `appimagetool`):
 
 ```bash
 bash linux/build-appimage.sh
@@ -96,7 +96,7 @@ No administrator privileges (no UAC) are required. It installs to `%LOCALAPPDATA
 
 **Getting started:**
 
-1. Download and open the installer. The program is not signed, so Windows SmartScreen will warn: *More info* → *Run anyway*, only if you got it from this repository's official page.
+1. Download the installer from the [latest release](https://github.com/mmunozaguilar/freegeneration/releases/latest) and open it. The program is not signed, so Windows SmartScreen will warn: *More info* → *Run anyway*, only if you got it from this repository's official page.
 2. Set the game to **borderless window** (exclusive fullscreen cannot be captured).
 3. With the game in front, press **`Ctrl+Alt+S`**. `Insert` opens the in-game menu.
 4. Change anything in that menu: a profile is created for that game, and next time it turns on by itself.
@@ -117,6 +117,12 @@ Extract `dist/freegeneration-windows-x64.zip` anywhere and launch `freegeneratio
   ```bash
   bash windows/build-installer.sh
   ```
+
+### Updating
+
+When the settings window opens (on Windows, the app), it asks GitHub for the latest release, and nothing else is sent. If there is a newer one, an **Update** button appears: it downloads it, checks its SHA-256 against the release's `SHA256SUMS.txt`, installs it and reopens the window. Your profiles are kept. Nothing is downloaded until you press it, and on Linux you must close the game first.
+
+The checksum catches a damaged download; it is not a signature. The portable ZIP opens the releases page instead, and distribution packages (`PKGBUILD`) and copies built without git tags never check. Versions up to v0.6.0 do not have this button: install the next one by hand.
 
 ---
 

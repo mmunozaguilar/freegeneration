@@ -80,8 +80,27 @@ static int ini(const wchar_t* sec, const wchar_t* k) {
 }
 enum { ESTADO = 2001, COMBO = 2003, ANADIR = 2004, QUITAR = 2005 };
 
-int main() {
+// La GUI abierta dice ser la 0.0.1 y su «GitHub» es el servidor de prueba.sh, que da mal la primera suma.
+static int actualiza() {
+    const int BOTON = 1005;
+    g_gui = ventana(L"FreegenerationGuiWindow");
+    es("ofrece la versión nueva", espera([] { return IsWindowVisible(GetDlgItem(g_gui, 1005)) != 0; }, 15000) && tiene(texto(BOTON), L"Actualizar a v9.9.9"));
+    PostMessageW(g_gui, WM_COMMAND, BOTON, 0);
+    HWND aviso = nullptr;
+    es("descarga dañada: avisa", espera([&] { return (aviso = FindWindowW(L"#32770", L"No se pudo actualizar")) != nullptr; }, 15000));
+    PostMessageW(aviso, WM_COMMAND, IDOK, 0); espera([&] { return !IsWindow(aviso); });
+    es("y no la instala", IsWindow(g_gui) && IsWindowEnabled(GetDlgItem(g_gui, BOTON)));
+    HWND vieja = g_gui; PostMessageW(g_gui, WM_COMMAND, BOTON, 0);
+    es("actualiza y se vuelve a abrir", espera([&] { g_gui = FindWindowW(L"FreegenerationGuiWindow", nullptr); return g_gui && g_gui != vieja; }, 30000));
+    Sleep(3000);
+    es("ya no ofrece actualizar", !IsWindowVisible(GetDlgItem(g_gui, BOTON)));
+    PostMessageW(g_gui, WM_COMMAND, 1003, 0); espera([] { return !IsWindow(g_gui); });
+    return g_mal;
+}
+
+int main(int argc, char**) {
     SetConsoleOutputCP(CP_UTF8);
+    if (argc > 1) return actualiza();
     auto e = estado(); e->teclaOk = 1;
     const wchar_t* PERFIL = L"profile:juegoя.exe";
 

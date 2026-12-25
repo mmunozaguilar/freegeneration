@@ -16,7 +16,7 @@ target_link_libraries(freegeneration PRIVATE d3d11 dxgi d3dcompiler runtimeobjec
 add_executable(host host.cpp)
 target_link_libraries(host PRIVATE freegeneration)
 add_executable(freegeneration-gui WIN32 windows/gui.cpp)
-target_link_libraries(freegeneration-gui PRIVATE comctl32 shell32 ole32 uuid)
+target_link_libraries(freegeneration-gui PRIVATE comctl32 shell32 ole32 uuid wininet bcrypt)
 if(NOT MSVC)
   target_link_options(freegeneration-gui PRIVATE -municode)
 endif()

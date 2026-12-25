@@ -9,6 +9,8 @@
 #endif
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <wininet.h>
+#include <bcrypt.h>
 #include <commdlg.h>
 #include <shellapi.h>
 #include <commctrl.h>
@@ -26,6 +28,7 @@
 #include <vector>
 
 static constexpr UINT WM_TRAY = WM_APP + 1;
+static constexpr UINT WM_UPDATE = WM_APP + 2; // lo manda updateThread: wp = UPD_*, lp = std::wstring* que borra quien lo recibe
 static constexpr UINT ID_TRAY_ICON = 1;
 static constexpr UINT ID_TIMER_STATS = 1;
 static constexpr int  ID_HOTKEY_TOGGLE = 1;
@@ -36,6 +39,16 @@ static constexpr UINT IDM_SHOW   = 1001;
 static constexpr UINT IDM_TOGGLE = 1002;
 static constexpr UINT IDM_EXIT   = 1003; // setup.cpp lo usa para cerrar el programa al actualizar
 static constexpr UINT IDM_HUD    = 1004;
+static constexpr UINT IDM_UPDATE = 1005;
+
+#ifndef FG_VERSION // la pone build-installer.sh con la etiqueta de git; sin ella no se buscan versiones nuevas
+#define FG_VERSION L""
+#endif
+#ifndef FG_UPDATE_API // prueba.sh las cambia por un servidor local
+#define FG_UPDATE_API L"https://api.github.com/repos/mmunozaguilar/freegeneration/releases/latest"
+#define FG_UPDATE_FILES L"https://github.com/mmunozaguilar/freegeneration/releases/download/"
+#endif
+#define FG_UPDATE_PAGE L"https://github.com/mmunozaguilar/freegeneration/releases/latest"
 
 // IDs de controles
 enum CtrlId {
@@ -214,6 +227,9 @@ static std::wstring g_manualPausedExe;
 // Handles de controles
 static HWND g_lblStatus = nullptr;
 static HWND g_btnToggle = nullptr;
+static HWND g_btnUpdate = nullptr;
+static std::wstring g_newTag;             // «v1.2.3» si hay una versión más nueva publicada
+static bool g_updating = false;
 static HWND g_cbProfile = nullptr;
 static HWND g_btnAddProf = nullptr;
 static HWND g_btnDelProf = nullptr;
@@ -1198,6 +1214,142 @@ static void onRemoveProfile() {
     refreshStatusUi();
 }
 
+// --- Versiones nuevas: se consulta GitHub al abrir y solo se descarga si el usuario pulsa el botón ---
+enum { UPD_FOUND, UPD_FAILED, UPD_LAUNCHED };
+
+static bool parseVersion(const wchar_t* s, int (&v)[3]) {
+    return swscanf(*s == L'v' ? s + 1 : s, L"%d.%d.%d", &v[0], &v[1], &v[2]) == 3;
+}
+
+static bool httpGet(const std::wstring& url, std::string& out) {
+    out.clear();
+    bool ok = false;
+    HINTERNET net = InternetOpenW(L"freegeneration", INTERNET_OPEN_TYPE_PRECONFIG, nullptr, nullptr, 0);
+    HINTERNET h = net ? InternetOpenUrlW(net, url.c_str(), nullptr, 0,
+        INTERNET_FLAG_RELOAD | INTERNET_FLAG_NO_CACHE_WRITE | INTERNET_FLAG_NO_COOKIES | INTERNET_FLAG_NO_UI, 0) : nullptr;
+    DWORD status = 0, size = sizeof(status);
+    if (h && HttpQueryInfoW(h, HTTP_QUERY_STATUS_CODE | HTTP_QUERY_FLAG_NUMBER, &status, &size, nullptr) && status == 200) {
+        char buf[16384];
+        DWORD n = 0;
+        while ((ok = InternetReadFile(h, buf, sizeof(buf), &n) != FALSE) && n) {
+            out.append(buf, n);
+            if (out.size() > (64u << 20)) { ok = false; break; }
+        }
+    }
+    if (h) InternetCloseHandle(h);
+    if (net) InternetCloseHandle(net);
+    return ok;
+}
+
+static std::string sha256Hex(std::string& data) {
+    BCRYPT_ALG_HANDLE alg = nullptr;
+    UCHAR d[32]{};
+    std::string hex;
+    if (BCryptOpenAlgorithmProvider(&alg, BCRYPT_SHA256_ALGORITHM, nullptr, 0) != 0) return hex;
+    if (BCryptHash(alg, nullptr, 0, (PUCHAR)&data[0], (ULONG)data.size(), d, sizeof(d)) == 0)
+        for (UCHAR b : d) { char t[3]; snprintf(t, sizeof(t), "%02x", b); hex += t; }
+    BCryptCloseAlgorithmProvider(alg, 0);
+    return hex;
+}
+
+static std::wstring updateExePath() {
+    std::wstring p = configPath();
+    return p.empty() ? p : p.substr(0, p.find_last_of(L'\\')) + L"\\actualizacion.exe";
+}
+
+static void postUpdate(WPARAM what, const std::wstring& text) {
+    auto* s = new std::wstring(text);
+    if (!PostMessageW(g_hwnd, WM_UPDATE, what, (LPARAM)s)) delete s;
+}
+
+static DWORD WINAPI checkThread(void*) {
+    // El instalador de la actualización anterior puede seguir cerrándose: es él quien abre esta ventana.
+    const std::wstring old = updateExePath();
+    for (int i = 0; i < 20 && !DeleteFileW(old.c_str()) && GetLastError() != ERROR_FILE_NOT_FOUND; i++) Sleep(250);
+    int mine[3], theirs[3];
+    std::string json;
+    if (!parseVersion(FG_VERSION, mine) || !httpGet(FG_UPDATE_API, json)) return 0;
+    size_t p = json.find("\"tag_name\"");
+    if (p == std::string::npos || (p = json.find('"', p + 10)) == std::string::npos) return 0;
+    const std::string tag = json.substr(p + 1, json.find('"', p + 1) - p - 1);
+    // La etiqueta acaba en una dirección: solo se acepta «v» y números con puntos.
+    if (tag.size() > 20 || tag[0] != 'v' || tag.find_first_not_of("0123456789.", 1) != std::string::npos) return 0;
+    const std::wstring wtag(tag.begin(), tag.end());
+    if (parseVersion(wtag.c_str(), theirs) && std::lexicographical_compare(mine, mine + 3, theirs, theirs + 3)) postUpdate(UPD_FOUND, wtag);
+    return 0;
+}
+
+static DWORD WINAPI updateThread(void* arg) {
+    std::wstring* tag = (std::wstring*)arg;
+    const std::wstring base = FG_UPDATE_FILES + *tag + L"/";
+    delete tag;
+    const char* name = "freegeneration-setup-x64.exe";
+    std::string sums, exe;
+    if (!httpGet(base + L"SHA256SUMS.txt", sums) || !httpGet(base + L"freegeneration-setup-x64.exe", exe) || exe.empty()) {
+        postUpdate(UPD_FAILED, L"No se pudo descargar. Compruebe la conexión y pruebe otra vez.");
+        return 0;
+    }
+    const size_t at = sums.find(name);
+    const size_t line = at == std::string::npos ? at : sums.rfind('\n', at);
+    const std::string want = at == std::string::npos ? "" : sums.substr(line == std::string::npos ? 0 : line + 1, 64);
+    if (want.size() != 64 || want != sha256Hex(exe)) {
+        postUpdate(UPD_FAILED, L"La descarga llegó dañada y no se instaló. Pruebe otra vez.");
+        return 0;
+    }
+    const std::wstring path = updateExePath();
+    HANDLE f = path.empty() ? INVALID_HANDLE_VALUE : CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    DWORD n = 0;
+    bool ok = f != INVALID_HANDLE_VALUE && WriteFile(f, exe.data(), (DWORD)exe.size(), &n, nullptr) && n == exe.size();
+    if (f != INVALID_HANDLE_VALUE) CloseHandle(f);
+    std::wstring cmd = L"\"" + path + L"\" /S /R"; // callado y reabre este programa al terminar
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi{};
+    ok = ok && CreateProcessW(path.c_str(), &cmd[0], nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi);
+    if (ok) { CloseHandle(pi.hProcess); CloseHandle(pi.hThread); }
+    postUpdate(ok ? UPD_LAUNCHED : UPD_FAILED, ok ? L"" : L"No se pudo abrir el instalador. Descárguelo desde la página de freegeneration en GitHub.");
+    return 0;
+}
+
+static void startThread(LPTHREAD_START_ROUTINE fn, void* arg) {
+    if (HANDLE t = CreateThread(nullptr, 0, fn, arg, 0, nullptr)) CloseHandle(t);
+}
+
+static void onUpdateClicked() {
+    if (g_newTag.empty() || g_updating) return;
+    wchar_t me[MAX_PATH * 2]{};
+    GetModuleFileNameW(nullptr, me, MAX_PATH * 2 - 1);
+    std::wstring dir(me);
+    dir.resize(dir.find_last_of(L"\\/") + 1);
+    if (GetFileAttributesW((dir + L"desinstalar.exe").c_str()) == INVALID_FILE_ATTRIBUTES) { // copia portátil: no hay nada instalado que actualizar
+        ShellExecuteW(g_hwnd, L"open", FG_UPDATE_PAGE, nullptr, nullptr, SW_SHOWNORMAL);
+        return;
+    }
+    if (g_running && MessageBoxW(g_hwnd, L"La generación de cuadros se detendrá mientras se actualiza. ¿Actualizar ahora?",
+                                 L"Actualizar freegeneration", MB_ICONQUESTION | MB_YESNO) != IDYES) return;
+    g_updating = true;
+    EnableWindow(g_btnUpdate, FALSE);
+    SetWindowTextW(g_btnUpdate, L"Descargando…");
+    startThread(updateThread, new std::wstring(g_newTag));
+}
+
+static void onUpdateMessage(WPARAM what, const std::wstring& text) {
+    if (what == UPD_LAUNCHED) { SetWindowTextW(g_btnUpdate, L"Instalando…"); return; }
+    if (what == UPD_FOUND) {
+        g_newTag = text;
+        const std::wstring before = g_notice; // el botón ya lo dice: no tapar un aviso anterior
+        notify(L"Hay una versión nueva: " + text, L"Pulse «Actualizar» en la ventana de freegeneration.");
+        g_notice = before;
+    } else {
+        g_updating = false;
+        notify(L"No se pudo actualizar", text);
+        MessageBoxW(g_hwnd, text.c_str(), L"No se pudo actualizar", MB_ICONWARNING);
+    }
+    SetWindowTextW(g_btnUpdate, (L"Actualizar a " + g_newTag).c_str());
+    EnableWindow(g_btnUpdate, TRUE);
+    ShowWindow(g_btnUpdate, SW_SHOWNA);
+}
+
 static void createFonts() {
     if (g_font) DeleteObject(g_font);
     if (g_fontBold) DeleteObject(g_fontBold);
@@ -1220,6 +1372,7 @@ static void showTrayMenu() {
     AppendMenuW(m, MF_STRING, IDM_SHOW, IsWindowVisible(g_hwnd) ? L"Ocultar ventana" : L"Mostrar ventana");
     AppendMenuW(m, MF_STRING, IDM_TOGGLE, ((g_running ? L"Desactivar" : L"Activar") + hotkeyHint()).c_str());
     if (g_running) AppendMenuW(m, MF_STRING, IDM_HUD, L"Menú dentro del juego (Insert)");
+    if (!g_newTag.empty() && !g_updating) AppendMenuW(m, MF_STRING, IDM_UPDATE, (L"Actualizar a " + g_newTag).c_str());
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(m, MF_STRING, IDM_EXIT, L"Salir");
     POINT pt{};
@@ -1256,7 +1409,9 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         g_dpi = dpi ? dpi : 96;
         createFonts();
 
-        addCtrl(L"STATIC", L"freegeneration", SS_LEFT, 0, 16, 12, 240, 20, 0, true);
+        addCtrl(L"STATIC", *FG_VERSION ? L"freegeneration " FG_VERSION : L"freegeneration", SS_LEFT | SS_ENDELLIPSIS, 0, 16, 12, 220, 20, 0, true);
+        g_btnUpdate = addCtrl(L"BUTTON", L"", BS_PUSHBUTTON | WS_TABSTOP, 0, 244, 6, 140, 24, IDM_UPDATE);
+        ShowWindow(g_btnUpdate, SW_HIDE);
         g_lblStatus = addCtrl(L"STATIC", L"", SS_LEFT | SS_ENDELLIPSIS, 0, 16, 32, 368, 18, IDC_STATUS_BADGE);
 
         g_btnToggle = addCtrl(L"BUTTON", L"Activar", BS_PUSHBUTTON, 0, 16, 56, 368, 30, IDC_BTN_TOGGLE, true);
@@ -1396,6 +1551,9 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case IDM_HUD:
             if (g_dll.ToggleHud) g_dll.ToggleHud();
             return 0;
+        case IDM_UPDATE:
+            onUpdateClicked();
+            return 0;
         case IDM_EXIT:
             g_quitting = true;
             DestroyWindow(hwnd);
@@ -1419,6 +1577,13 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         break;
+    }
+
+    case WM_UPDATE: {
+        std::wstring* text = (std::wstring*)lp;
+        onUpdateMessage(wp, *text);
+        delete text;
+        return 0;
     }
 
     case WM_TRAY:
@@ -1510,6 +1675,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nShow) {
 
     ShowWindow(hwnd, nShow);
     UpdateWindow(hwnd);
+    startThread(checkThread, nullptr);
 
     MSG msg{};
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
