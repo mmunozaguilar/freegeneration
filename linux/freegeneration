@@ -12,6 +12,8 @@ perfiles="${XDG_CONFIG_HOME:-$HOME/.config}/freegeneration/perfiles"
 uso='FG_Multiplier=1|2|3|4   cuadros en pantalla por cada cuadro del juego (2)
 FG_Performance=0|1      más barato para la GPU, algo peor (0)
 FG_Smooth=0|1           ritmo parejo y tirones más cortos, con algo más de retraso (0)
+FG_Low_Latency=0|1      baja latencia: suelta antes el cuadro real / tearing por fuera; ideal con VRR (0)
+FG_Extrapolate=0|1      extrapolación experimental (t > 1): latencia mínima, más artefactos en bordes (0)
 FG_Scale=no|rapido|calidad  agranda el juego, en una ventana más pequeña que la pantalla, hasta llenarla. Solo por fuera (no)
 FG_Flow_Scale=0.25…1    resolución a la que busca el movimiento (0.5)
 FG_UI_Threshold=0…1     protección del HUD: 0 ninguna, 1 máxima (0.5)
@@ -35,7 +37,7 @@ ajuste() {
   case $k in
     FG_MULTIPLIER) case $v in [1-4]) ;; *) fallo "$1=$2 no vale: 1, 2, 3 o 4"; return ;; esac ;;
     FG_ADAPTIVE) case $v in 0|1|2) ;; true) v=1 ;; false) v=0 ;; *) fallo "$1=$2 no vale: 0, 1 o 2"; return ;; esac ;;
-    FG_PERFORMANCE|FG_SMOOTH|FG_FREESYNC|FG_MANGOHUD|FG_LOG) case $v in 0|1) ;; true) v=1 ;; false) v=0 ;; *) fallo "$1=$2 no vale: 0 o 1"; return ;; esac ;;
+    FG_PERFORMANCE|FG_SMOOTH|FG_LOW_LATENCY|FG_EXTRAPOLATE|FG_FREESYNC|FG_MANGOHUD|FG_LOG) case $v in 0|1) ;; true) v=1 ;; false) v=0 ;; *) fallo "$1=$2 no vale: 0 o 1"; return ;; esac ;;
     FG_INSIDE) case $v in 0|1|solo) ;; true) v=1 ;; false) v=0 ;; *) fallo "$1=$2 no vale: 0, 1 o solo"; return ;; esac ;;
     FG_SCALE) case $v in 0|no) v=0 ;; 1|rapido|rápido) v=1 ;; 2|calidad) v=2 ;; *) fallo "$1=$2 no vale: no, rapido o calidad"; return ;; esac ;;
     FG_FLOW_SCALE) entre 0.25 "$v" 1 || { fallo "$1=$2 no vale: de 0.25 a 1"; return; } ;;

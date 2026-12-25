@@ -141,15 +141,38 @@ inline void persistPaused(bool paused) {
     }
 }
 
-inline Settings readSettingsFresh() {
-    Settings s{};
-    s.off = access(cache("parado").c_str(), F_OK) == 0;
+struct HudSettings {
+    Settings base{};
+    bool lowLatency = false;
+    bool extrapolate = false;
+};
+
+inline bool parseBoolVal(const char* v, bool& out) {
+    if (!v) return false;
+    if (std::strcmp(v, "1") == 0 || std::strcmp(v, "true") == 0 || std::strcmp(v, "TRUE") == 0) {
+        out = true;
+        return true;
+    }
+    if (std::strcmp(v, "0") == 0 || std::strcmp(v, "false") == 0 || std::strcmp(v, "FALSE") == 0) {
+        out = false;
+        return true;
+    }
+    return false;
+}
+
+inline HudSettings readSettingsFresh() {
+    HudSettings hs{};
+    hs.base.off = access(cache("parado").c_str(), F_OK) == 0;
     if (FILE* f = fopen(cache("ajustes").c_str(), "r")) {
         char n[32], v[32];
-        while (fscanf(f, " %31[^=\n]=%31[^\n]", n, v) == 2) s.set(n, v);
+        while (fscanf(f, " %31[^=\n]=%31[^\n]", n, v) == 2) {
+            hs.base.set(n, v);
+            if (std::strcmp(n, "FG_LOW_LATENCY") == 0) parseBoolVal(v, hs.lowLatency);
+            else if (std::strcmp(n, "FG_EXTRAPOLATE") == 0) parseBoolVal(v, hs.extrapolate);
+        }
         fclose(f);
     }
-    return s;
+    return hs;
 }
 
 // ---------------------------------------------------------------- entrada de teclado (X11 dlopen + evdev + archivo)
@@ -375,7 +398,9 @@ public:
 class HudOverlay {
     static constexpr uint32_t MAX_ROWS = 16;
     static constexpr uint32_t MAX_COLS = 48;
-    static constexpr int NUM_ITEMS = 9;
+    static constexpr int NUM_ITEMS = 11;
+    static constexpr uint32_t ROW_COUNT = 3u + static_cast<uint32_t>(NUM_ITEMS); // 14 filas (<= MAX_ROWS)
+    static_assert(ROW_COUNT <= MAX_ROWS, "HudOverlay::ROW_COUNT exceeds MAX_ROWS");
     static constexpr uint32_t MAX_SETS = Interpolator::SLOTS * Interpolator::MAXM + 4;
 
     struct alignas(16) Ubo {
@@ -420,7 +445,7 @@ class HudOverlay {
     std::map<VkImage, SrcEntry> sets;
 
     HudInput input;
-    Settings cfg{};
+    HudSettings cfg{};
     Clock::time_point nextRefresh{};
 
     static void clearRow(Ubo& u, uint32_t row) {
@@ -458,17 +483,17 @@ class HudOverlay {
         char buf[32];
         switch (item) {
             case 0: // Estado: Activo / Pausado
-                cfg.off = !cfg.off;
-                persistPaused(cfg.off);
+                cfg.base.off = !cfg.base.off;
+                persistPaused(cfg.base.off);
                 break;
             case 1: // Multiplicador: 1x .. 4x
-                cfg.mult = ((cfg.mult - 1 + dir + 4) % 4) + 1;
-                std::snprintf(buf, sizeof buf, "%d", cfg.mult);
+                cfg.base.mult = ((cfg.base.mult - 1 + dir + 4) % 4) + 1;
+                std::snprintf(buf, sizeof buf, "%d", cfg.base.mult);
                 persistSetting("FG_MULTIPLIER", buf);
                 break;
             case 2: // Modo: Fijo / Adaptativo / Rellenar
-                cfg.adaptive = (cfg.adaptive + dir + 3) % 3;
-                std::snprintf(buf, sizeof buf, "%d", cfg.adaptive);
+                cfg.base.adaptive = (cfg.base.adaptive + dir + 3) % 3;
+                std::snprintf(buf, sizeof buf, "%d", cfg.base.adaptive);
                 persistSetting("FG_ADAPTIVE", buf);
                 break;
             case 3: { // Objetivo FPS: auto, 60, 90, 120, 144, 165, 180, 240
@@ -478,31 +503,39 @@ class HudOverlay {
                 if (dir > 0) {
                     nextVal = PRESETS[0];
                     for (int i = 0; i < N; i++) {
-                        if (PRESETS[i] > cfg.target) { nextVal = PRESETS[i]; break; }
+                        if (PRESETS[i] > cfg.base.target) { nextVal = PRESETS[i]; break; }
                     }
                 } else {
                     nextVal = PRESETS[N - 1];
-                    if (cfg.target > 0) {
+                    if (cfg.base.target > 0) {
                         for (int i = N - 1; i >= 0; i--) {
-                            if (PRESETS[i] < cfg.target) { nextVal = PRESETS[i]; break; }
+                            if (PRESETS[i] < cfg.base.target) { nextVal = PRESETS[i]; break; }
                         }
                     }
                 }
-                cfg.target = nextVal;
-                if (cfg.target == 0) persistSetting("FG_TARGET_FPS", "auto");
-                else { std::snprintf(buf, sizeof buf, "%d", cfg.target); persistSetting("FG_TARGET_FPS", buf); }
+                cfg.base.target = nextVal;
+                if (cfg.base.target == 0) persistSetting("FG_TARGET_FPS", "auto");
+                else { std::snprintf(buf, sizeof buf, "%d", cfg.base.target); persistSetting("FG_TARGET_FPS", buf); }
                 break;
             }
             case 4: // Rendimiento: No / Si
-                cfg.perf = !cfg.perf;
-                persistSetting("FG_PERFORMANCE", cfg.perf ? "1" : "0");
+                cfg.base.perf = !cfg.base.perf;
+                persistSetting("FG_PERFORMANCE", cfg.base.perf ? "1" : "0");
                 break;
             case 5: // Suavizar: No / Si
-                cfg.smooth = !cfg.smooth;
-                persistSetting("FG_SMOOTH", cfg.smooth ? "1" : "0");
+                cfg.base.smooth = !cfg.base.smooth;
+                persistSetting("FG_SMOOTH", cfg.base.smooth ? "1" : "0");
                 break;
-            case 6: { // Flujo (Flow Scale): 0.25 .. 1.00 paso 0.05
-                int step = std::clamp(static_cast<int>(std::lround(cfg.flow * 20.0f)), 5, 20);
+            case 6: // Baja latencia: OFF / ON
+                cfg.lowLatency = !cfg.lowLatency;
+                persistSetting("FG_LOW_LATENCY", cfg.lowLatency ? "1" : "0");
+                break;
+            case 7: // Extrapolar (exp): OFF / ON
+                cfg.extrapolate = !cfg.extrapolate;
+                persistSetting("FG_EXTRAPOLATE", cfg.extrapolate ? "1" : "0");
+                break;
+            case 8: { // Flujo (Flow Scale): 0.25 .. 1.00 paso 0.05
+                int step = std::clamp(static_cast<int>(std::lround(cfg.base.flow * 20.0f)), 5, 20);
                 if (wrapRange) {
                     step += dir;
                     if (step > 20) step = 5;
@@ -511,13 +544,13 @@ class HudOverlay {
                     step = std::clamp(step + dir, 5, 20);
                 }
                 const int pct = step * 5;
-                cfg.flow = pct / 100.0f;
+                cfg.base.flow = pct / 100.0f;
                 formatFixed2(buf, sizeof buf, pct);
                 persistSetting("FG_FLOW_SCALE", buf);
                 break;
             }
-            case 7: { // Proteccion HUD: 0.0 .. 1.0 paso 0.1
-                int tenths = std::clamp(static_cast<int>(std::lround(cfg.ui * 10.0f)), 0, 10);
+            case 9: { // Proteccion HUD: 0.0 .. 1.0 paso 0.1
+                int tenths = std::clamp(static_cast<int>(std::lround(cfg.base.ui * 10.0f)), 0, 10);
                 if (wrapRange) {
                     tenths += dir;
                     if (tenths > 10) tenths = 0;
@@ -525,14 +558,14 @@ class HudOverlay {
                 } else {
                     tenths = std::clamp(tenths + dir, 0, 10);
                 }
-                cfg.ui = tenths / 10.0f;
+                cfg.base.ui = tenths / 10.0f;
                 formatFixed1(buf, sizeof buf, tenths);
                 persistSetting("FG_UI_THRESHOLD", buf);
                 break;
             }
-            case 8: // Log: No / Si
-                cfg.log = !cfg.log;
-                persistSetting("FG_LOG", cfg.log ? "1" : "0");
+            case 10: // Log: No / Si
+                cfg.base.log = !cfg.base.log;
+                persistSetting("FG_LOG", cfg.base.log ? "1" : "0");
                 break;
             default:
                 break;
@@ -542,9 +575,9 @@ class HudOverlay {
 
     void buildUbo(Ubo& u, double realFps, double outFps, double hz) {
         std::memset(&u, 0, sizeof(u));
-        const uint32_t numRows = 3u + static_cast<uint32_t>(NUM_ITEMS); // 12 filas
+        const uint32_t numRows = ROW_COUNT; // 14 filas (cabecera + telemetria + 11 controles + ayuda)
         const uint32_t lw = 412u;
-        const uint32_t lh = 60u + static_cast<uint32_t>(NUM_ITEMS) * 24u + 6u + 24u + 6u; // 312 px lógicos
+        const uint32_t lh = 60u + static_cast<uint32_t>(NUM_ITEMS) * 24u + 6u + 24u + 6u; // 360 px lógicos
 
         uint32_t sc = 1u;
         if (h >= 3400u && w >= 3400u) sc = 3u;
@@ -557,6 +590,11 @@ class HudOverlay {
         const uint32_t py = (h > ph + 32u) ? (16u * sc) : 4u;
         const int sel = std::clamp(selectedItem().load(std::memory_order_relaxed), 0, NUM_ITEMS - 1);
 
+        uint32_t dimMask = 0u;
+        if (cfg.base.adaptive == 0) dimMask |= (1u << 5); // Objetivo FPS
+        if (cfg.extrapolate) dimMask |= (1u << 7);        // Suavizar (prioridad: Extrapolar)
+        if (cfg.extrapolate || cfg.base.smooth || cfg.base.adaptive == 2) dimMask |= (1u << 8); // Baja latencia
+
         u.meta[0] = w;
         u.meta[1] = h;
         u.meta[2] = sc;
@@ -566,15 +604,15 @@ class HudOverlay {
         u.box[2] = pw;
         u.box[3] = ph;
         u.state[0] = static_cast<uint32_t>(2 + sel);
-        u.state[1] = cfg.off ? 0u : 1u;
+        u.state[1] = cfg.base.off ? 0u : 1u;
         u.state[2] = 24u; // columna de inicio de valores
-        u.state[3] = (cfg.adaptive == 0) ? (1u << 5) : 0u; // atenuar Objetivo FPS cuando Modo == Fijo
+        u.state[3] = dimMask;
 
         for (uint32_t r = 0; r < MAX_ROWS; r++) clearRow(u, r);
 
         // Fila 0: cabecera
         putText(u, 0, 0, "freegeneration HUD");
-        putRight(u, 0, MAX_COLS, cfg.off ? "[PAUSADO]" : "[ACTIVO]");
+        putRight(u, 0, MAX_COLS, cfg.base.off ? "[PAUSADO]" : "[ACTIVO]");
 
         // Fila 1: telemetría en vivo
         char info[64];
@@ -592,7 +630,7 @@ class HudOverlay {
         std::snprintf(info, sizeof info, "%s | %s | %s", fpsPart, hzPart, hdrStr);
         putText(u, 1, 0, info);
 
-        // Filas 2..10: controles interactivos
+        // Filas 2..12: controles interactivos
         static const char* const LABELS[NUM_ITEMS] = {
             "Estado",
             "Multiplicador",
@@ -600,6 +638,8 @@ class HudOverlay {
             "Objetivo FPS",
             "Rendimiento",
             "Suavizar",
+            "Baja latencia",
+            "Extrapolar (exp)",
             "Flujo (Flow Scale)",
             "Proteccion HUD",
             "Log"
@@ -611,18 +651,20 @@ class HudOverlay {
             putText(u, row, 0, (i == sel) ? "> " : "  ");
             putText(u, row, 2, LABELS[i]);
             switch (i) {
-                case 0: std::snprintf(val, sizeof val, "%s", cfg.off ? "Pausado" : "Activo"); break;
-                case 1: std::snprintf(val, sizeof val, "%dx", cfg.mult); break;
-                case 2: std::snprintf(val, sizeof val, "%s", cfg.adaptive == 2 ? "Rellenar" : cfg.adaptive == 1 ? "Adaptativo" : "Fijo"); break;
+                case 0: std::snprintf(val, sizeof val, "%s", cfg.base.off ? "Pausado" : "Activo"); break;
+                case 1: std::snprintf(val, sizeof val, "%dx", cfg.base.mult); break;
+                case 2: std::snprintf(val, sizeof val, "%s", cfg.base.adaptive == 2 ? "Rellenar" : cfg.base.adaptive == 1 ? "Adaptativo" : "Fijo"); break;
                 case 3:
-                    if (cfg.target <= 0) std::snprintf(val, sizeof val, "auto");
-                    else std::snprintf(val, sizeof val, "%d", cfg.target);
+                    if (cfg.base.target <= 0) std::snprintf(val, sizeof val, "auto");
+                    else std::snprintf(val, sizeof val, "%d", cfg.base.target);
                     break;
-                case 4: std::snprintf(val, sizeof val, "%s", cfg.perf ? "Si" : "No"); break;
-                case 5: std::snprintf(val, sizeof val, "%s", cfg.smooth ? "Si" : "No"); break;
-                case 6: formatFixed2(val, sizeof val, std::clamp(static_cast<int>(std::lround(cfg.flow * 100.0f)), 25, 100)); break;
-                case 7: formatFixed1(val, sizeof val, std::clamp(static_cast<int>(std::lround(cfg.ui * 10.0f)), 0, 10)); break;
-                case 8: std::snprintf(val, sizeof val, "%s", cfg.log ? "Si" : "No"); break;
+                case 4: std::snprintf(val, sizeof val, "%s", cfg.base.perf ? "Si" : "No"); break;
+                case 5: std::snprintf(val, sizeof val, "%s", cfg.base.smooth ? "Si" : "No"); break;
+                case 6: std::snprintf(val, sizeof val, "%s", cfg.lowLatency ? "ON" : "OFF"); break;
+                case 7: std::snprintf(val, sizeof val, "%s", cfg.extrapolate ? "ON" : "OFF"); break;
+                case 8: formatFixed2(val, sizeof val, std::clamp(static_cast<int>(std::lround(cfg.base.flow * 100.0f)), 25, 100)); break;
+                case 9: formatFixed1(val, sizeof val, std::clamp(static_cast<int>(std::lround(cfg.base.ui * 10.0f)), 0, 10)); break;
+                case 10: std::snprintf(val, sizeof val, "%s", cfg.base.log ? "Si" : "No"); break;
                 default: val[0] = '\0'; break;
             }
             if (i == sel) std::snprintf(decorated, sizeof decorated, "< %s >", val);
@@ -630,7 +672,7 @@ class HudOverlay {
             putRight(u, row, MAX_COLS, decorated);
         }
 
-        // Fila 11: ayuda
+        // Fila 13: ayuda
         putText(u, numRows - 1u, 0, "Up/Dn:Mover  Lt/Rt:Cambiar  Ins/Esc:Cerrar");
     }
 
