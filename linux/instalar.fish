@@ -45,7 +45,9 @@ if test -d ~/.local/lib/interpolador
 end
 rm -f ~/.cache/freegeneration/mult # lo sustituye «ajustes»
 soltar interpolador
-sleep 1
-busctl --user call org.kde.kglobalaccel /component/freegeneration_desktop org.kde.kglobalaccel.Component allShortcutInfos >/dev/null 2>&1
-or echo "KDE aún no reconoce Ctrl+Alt+S: cierre la sesión y vuelva a entrar." >&2
-echo "Listo. Con «freegeneration %command%» en Steam se enciende solo; Ctrl+Alt+S apaga y enciende. Ajustes: freegeneration --help"
+if string match -qir '*kde*' "$XDG_CURRENT_DESKTOP"
+    sleep 1
+    busctl --user call org.kde.kglobalaccel /component/freegeneration_desktop org.kde.kglobalaccel.Component allShortcutInfos >/dev/null 2>&1
+    or echo "KDE aún no reconoce Ctrl+Alt+S: cierre la sesión y vuelva a entrar." >&2
+end
+echo "Listo. Con «freegeneration %command%» en Steam se enciende solo; Ctrl+Alt+S apaga y enciende (en KDE). Ajustes: freegeneration --help"

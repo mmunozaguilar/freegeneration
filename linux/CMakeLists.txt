@@ -35,7 +35,7 @@ add_dependencies(video freegeneration_capa) # con make -j, los dos generarían l
 
 # Versión externa: captura la ventana y dibuja encima
 find_package(PkgConfig REQUIRED)
-pkg_check_modules(PW REQUIRED IMPORTED_TARGET libpipewire-0.3 wayland-client libdrm)
+pkg_check_modules(PW REQUIRED IMPORTED_TARGET libpipewire-0.3 wayland-client libdrm dbus-1)
 pkg_get_variable(WP wayland-protocols pkgdatadir)
 set(P ${CMAKE_CURRENT_SOURCE_DIR}/protocolos)
 foreach(x zkde-screencast=${P}/zkde-screencast-unstable-v1.xml plasma-window=${P}/plasma-window-management.xml layer-shell=${P}/wlr-layer-shell-unstable-v1.xml

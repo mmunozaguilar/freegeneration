@@ -1,5 +1,6 @@
 // Interpola desde fuera, como Lossless Scaling: captura la ventana activa por PipeWire y dibuja en una capa encima de ella.
-// No entra en el proceso del juego ni toca sus archivos. Solo KDE Plasma (Wayland).
+// No entra en el proceso del juego ni toca sus archivos. En KDE Plasma usa el protocolo nativo de KWin; en otros escritorios
+// Wayland (GNOME, Hyprland, Sway, Cosmic) usa XDG Desktop Portal (ScreenCast) con wlr-layer-shell o xdg-shell.
 #include "escala_vk.h"
 #include "../ajustes.h"
 #include "zkde-screencast.h"
@@ -7,6 +8,7 @@
 #define namespace namespace_ // el protocolo usa una palabra reservada de C++
 #include "layer-shell.h"
 #undef namespace
+#include "xdg-shell.h"
 #include "xdg-output.h"
 #include "viewporter.h"
 #include "presentation-time.h"
@@ -15,6 +17,7 @@
 #include <spa/debug/types.h>
 #include <spa/param/video/format-utils.h>
 #include <spa/param/video/type-info.h>
+#include <dbus/dbus.h>
 #include <drm_fourcc.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -47,9 +50,22 @@ static wl_compositor* comp;
 static zkde_screencast_unstable_v1* caster;
 static org_kde_plasma_window_management* wm;
 static zwlr_layer_shell_v1* shell;
+static xdg_wm_base* xdgBase;
 static zxdg_output_manager_v1* outMgr;
 static wp_viewporter* porter;
 static wp_presentation* presentation;
+static bool portalMode;
+static constexpr int STOPPED = 75; // este proceso solo vino a parar al otro o salió limpio en modo portal
+static volatile sig_atomic_t stopReq;
+static int gamePid;
+static void freesyncRestore();
+static void portalCloseSession();
+[[noreturn]] static void portalQuit(int code = STOPPED) {
+    unlink(cache("fps").c_str());
+    portalCloseSession();
+    freesyncRestore();
+    exit(code);
+}
 
 struct Output { wl_output* h; int x = 0, y = 0, w = 0, hh = 0, physW = 0, physH = 0, rot = 0; std::string name; };
 static std::deque<Output> outputs;
@@ -92,8 +108,13 @@ static const org_kde_plasma_window_management_listener wmL = [] {
 
 static const wl_output_listener wlOutL = {
     [](void* d, wl_output*, int32_t, int32_t, int32_t, int32_t, int32_t, const char*, const char*, int32_t tr) { ((Output*)d)->rot = tr; },
-    [](void* d, wl_output*, uint32_t flags, int32_t w, int32_t h, int32_t) { if (flags & WL_OUTPUT_MODE_CURRENT) { ((Output*)d)->physW = w; ((Output*)d)->physH = h; } },
+    [](void* d, wl_output*, uint32_t flags, int32_t w, int32_t h, int32_t) {
+        if (flags & WL_OUTPUT_MODE_CURRENT) { auto* o = (Output*)d; o->physW = w; o->physH = h; if (!o->w) { o->w = w; o->hh = h; } }
+    },
     [](auto...) {}, [](auto...) {} };
+
+static const xdg_wm_base_listener xdgBaseL = {
+    [](void*, xdg_wm_base* b, uint32_t serial) { xdg_wm_base_pong(b, serial); } };
 
 static const zxdg_output_v1_listener outL = {
     [](void* d, zxdg_output_v1*, int32_t x, int32_t y) { ((Output*)d)->x = x; ((Output*)d)->y = y; },
@@ -108,6 +129,7 @@ static const wl_registry_listener regL = {
         else if (is(zkde_screencast_unstable_v1_interface)) bind(caster, zkde_screencast_unstable_v1_interface, 4);
         else if (is(org_kde_plasma_window_management_interface) && v >= 18) bind(wm, org_kde_plasma_window_management_interface, 18);
         else if (is(zwlr_layer_shell_v1_interface)) bind(shell, zwlr_layer_shell_v1_interface, 4);
+        else if (is(xdg_wm_base_interface)) { bind(xdgBase, xdg_wm_base_interface, 2); xdg_wm_base_add_listener(xdgBase, &xdgBaseL, nullptr); }
         else if (is(zxdg_output_manager_v1_interface)) bind(outMgr, zxdg_output_manager_v1_interface, 3);
         else if (is(wp_viewporter_interface)) bind(porter, wp_viewporter_interface, 1);
         else if (is(wp_presentation_interface)) bind(presentation, wp_presentation_interface, 1);
@@ -127,6 +149,8 @@ static pw_main_loop* mainLoop;
 static spa_source *showTimer, *restartTimer;
 static wl_surface* surf;
 static zwlr_layer_surface_v1* layer;
+static xdg_surface* xdgSurf;
+static xdg_toplevel* xdgTop;
 static wp_viewport* view;
 static Output* home;
 static int homeW, homeH;
@@ -134,6 +158,11 @@ static int layerW, layerH; // la ventana o, si se agranda, toda la pantalla
 static int scaleUsed;      // FG_Scale con el que se hizo la capa
 static bool scaled;
 static bool configured;
+static uint32_t W, H;
+static uint32_t pendingW, pendingH;
+static bool restarting;
+static int xdgCfgW, xdgCfgH;
+static VkSurfaceKHR vkSurf;
 
 static void arm(spa_source* t, int64_t inNs) {
     inNs = std::max<int64_t>(inNs, 1);
@@ -142,8 +171,68 @@ static void arm(spa_source* t, int64_t inNs) {
 }
 
 static void place() {
-    if (scaled) return; // ya cubre la pantalla
+    if (scaled || !layer || !target || !home) return; // ya cubre la pantalla o no hay ventana KDE
     zwlr_layer_surface_v1_set_margin(layer, target->y - home->y, 0, 0, target->x - home->x);
+}
+
+static void destroyOverlay() {
+    if (view) { wp_viewport_destroy(view); view = nullptr; }
+    if (layer) { zwlr_layer_surface_v1_destroy(layer); layer = nullptr; }
+    if (xdgTop) { xdg_toplevel_destroy(xdgTop); xdgTop = nullptr; }
+    if (xdgSurf) { xdg_surface_destroy(xdgSurf); xdgSurf = nullptr; }
+    if (surf) { wl_surface_destroy(surf); surf = nullptr; }
+    configured = false;
+    xdgCfgW = xdgCfgH = 0;
+}
+
+static void makePortalOverlay() {
+    if (!home && !outputs.empty()) home = &outputs.front();
+    homeW = W; homeH = H;
+    scaleUsed = settings().scale;
+    scaled = scaleUsed && home && home->w > 0 && home->hh > 0 && std::min(home->w / (double)W, home->hh / (double)H) > 1.01;
+    layerW = scaled ? home->w : (home && home->w > 0 && home->w < (int)W ? home->w : (int)W);
+    layerH = scaled ? home->hh : (home && home->hh > 0 && home->hh < (int)H ? home->hh : (int)H);
+    surf = wl_compositor_create_surface(comp);
+    if (!surf) die("no se pudo crear la superficie Wayland");
+    if (shell) {
+        layer = zwlr_layer_shell_v1_get_layer_surface(shell, surf, home ? home->h : nullptr, ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY, "freegeneration");
+        static const zwlr_layer_surface_v1_listener l = {
+            [](void*, zwlr_layer_surface_v1* s, uint32_t serial, uint32_t, uint32_t) { zwlr_layer_surface_v1_ack_configure(s, serial); configured = true; },
+            [](void*, zwlr_layer_surface_v1*) { portalQuit(STOPPED); } };
+        zwlr_layer_surface_v1_add_listener(layer, &l, nullptr);
+        zwlr_layer_surface_v1_set_size(layer, layerW, layerH);
+        zwlr_layer_surface_v1_set_anchor(layer, ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT);
+        zwlr_layer_surface_v1_set_exclusive_zone(layer, -1);
+    } else if (xdgBase) {
+        xdgSurf = xdg_wm_base_get_xdg_surface(xdgBase, surf);
+        xdgTop = xdg_surface_get_toplevel(xdgSurf);
+        static const xdg_surface_listener sl = {
+            [](void*, xdg_surface* s, uint32_t serial) { xdg_surface_ack_configure(s, serial); configured = true; } };
+        static const xdg_toplevel_listener tl = {
+            [](void*, xdg_toplevel*, int32_t w, int32_t h, wl_array*) { if (w > 0 && h > 0) { xdgCfgW = w; xdgCfgH = h; } },
+            [](void*, xdg_toplevel*) { portalQuit(STOPPED); } };
+        xdg_surface_add_listener(xdgSurf, &sl, nullptr);
+        xdg_toplevel_add_listener(xdgTop, &tl, nullptr);
+        xdg_toplevel_set_title(xdgTop, "freegeneration");
+        xdg_toplevel_set_app_id(xdgTop, "freegeneration");
+        if (scaled || (home && home->w > 0 && home->hh > 0 && (int)W >= home->w && (int)H >= home->hh))
+            xdg_toplevel_set_fullscreen(xdgTop, home ? home->h : nullptr);
+    } else {
+        die("el compositor Wayland no ofrece ni wlr-layer-shell ni xdg-shell");
+    }
+    wl_region* none = wl_compositor_create_region(comp); // ratón y teclado siguen yendo al juego
+    wl_surface_set_input_region(surf, none);
+    wl_region_destroy(none);
+    if (porter) {
+        view = wp_viewporter_get_viewport(porter, surf);
+        wp_viewport_set_destination(view, layerW, layerH);
+    }
+    wl_surface_commit(surf);
+    while (!configured) if (wl_display_roundtrip(dpy) < 0) die("el compositor rechazó la ventana de superposición");
+    if (xdgTop && xdgCfgW > 0 && xdgCfgH > 0) {
+        layerW = xdgCfgW; layerH = xdgCfgH;
+        if (view) wp_viewport_set_destination(view, layerW, layerH);
+    }
 }
 
 static void makeLayer() {
@@ -250,7 +339,7 @@ static void initVulkan() {
 
 // ---------------------------------------------------------------- generar y mostrar
 
-static uint32_t W, H; static uint64_t modifier;
+static uint64_t modifier;
 static std::unique_ptr<Interpolator> ip;
 static std::unique_ptr<Escala> up; static uint32_t screenW, screenH, upW, upH; // píxeles de la capa y de la imagen agrandada
 struct Slot { VkCommandBuffer c; VkFence done; };
@@ -375,14 +464,38 @@ static void tick() { // muestra lo que ya toca y programa lo siguiente
     }
 }
 
+static void resetPortalView(bool dropOverlay) {
+    if (dev) VK(f.DeviceWaitIdle(dev));
+    plan.clear(); frame = 0; dt = 0; lastAt = 0; visible = false; turn = 0;
+    for (auto s : ready) f.DestroySemaphore(dev, s, nullptr);
+    ready.clear(); screen.clear();
+    if (swap) { vkDestroySwapchainKHR(dev, swap, nullptr); swap = VK_NULL_HANDLE; }
+    if (vkSurf) { vkDestroySurfaceKHR(inst, vkSurf, nullptr); vkSurf = VK_NULL_HANDLE; }
+    for (auto& s : slot) {
+        if (s.c) vkFreeCommandBuffers(dev, cmdPool, 1, &s.c);
+        if (s.done) f.DestroyFence(dev, s.done, nullptr);
+        s = {};
+    }
+    for (auto& b : ring) {
+        if (b.c) vkFreeCommandBuffers(dev, cmdPool, 1, &b.c);
+        if (b.acquired) f.DestroySemaphore(dev, b.acquired, nullptr);
+        if (b.done) f.DestroyFence(dev, b.done, nullptr);
+        b = {};
+    }
+    up.reset(); ip.reset();
+    if (dropOverlay) destroyOverlay();
+    restarting = false;
+}
+
 static float flowScale; // con la que se creó ip
 static void build() {
+    if (portalMode && !surf) makePortalOverlay();
     ip.reset(new Interpolator);
     VK(ip->init(f, dev, mp, FMT, W, H, flowScale = settings().flow));
     for (auto& s : slot) s = { newCmd(), newFence() };
     for (auto& b : ring) b = { newCmd(), newSem(), newFence() };
     screenW = W; screenH = H;
-    if (scaleUsed) {
+    if (scaleUsed && home) {
         // Resolución física real del monitor (rotada si procede); si falta, se estima desde el tamaño lógico de la ventana.
         const int outW = (home->rot & 1) ? home->physH : home->physW, outH = (home->rot & 1) ? home->physW : home->physH;
         const uint32_t tgtW = outW > 0 && home->w > 0 ? std::lround(outW * (layerW / (double)home->w)) : std::lround(layerW * (W / (double)homeW));
@@ -400,30 +513,31 @@ static void build() {
     }
     begin(slot[0].c); ip->prepare(slot[0].c); if (up) up->prepare(slot[0].c); submit(slot[0].c, VK_NULL_HANDLE, VK_NULL_HANDLE, slot[0].done); wait(slot[0].done);
 
-    VkSurfaceKHR vs; VkWaylandSurfaceCreateInfoKHR wi{ VK_STRUCTURE_TYPE_WAYLAND_SURFACE_CREATE_INFO_KHR, nullptr, 0, dpy, surf };
-    VK(vkCreateWaylandSurfaceKHR(inst, &wi, nullptr, &vs));
-    VkBool32 ok; vkGetPhysicalDeviceSurfaceSupportKHR(pd, fam, vs, &ok);
-    VkSurfaceCapabilitiesKHR caps; VK(vkGetPhysicalDeviceSurfaceCapabilitiesKHR(pd, vs, &caps));
-    uint32_t pmN = 0; vkGetPhysicalDeviceSurfacePresentModesKHR(pd, vs, &pmN, nullptr);
-    std::vector<VkPresentModeKHR> pms(pmN); vkGetPhysicalDeviceSurfacePresentModesKHR(pd, vs, &pmN, pms.data());
+    VkWaylandSurfaceCreateInfoKHR wi{ VK_STRUCTURE_TYPE_WAYLAND_SURFACE_CREATE_INFO_KHR, nullptr, 0, dpy, surf };
+    VK(vkCreateWaylandSurfaceKHR(inst, &wi, nullptr, &vkSurf));
+    VkBool32 ok; vkGetPhysicalDeviceSurfaceSupportKHR(pd, fam, vkSurf, &ok);
+    VkSurfaceCapabilitiesKHR caps; VK(vkGetPhysicalDeviceSurfaceCapabilitiesKHR(pd, vkSurf, &caps));
+    uint32_t pmN = 0; vkGetPhysicalDeviceSurfacePresentModesKHR(pd, vkSurf, &pmN, nullptr);
+    std::vector<VkPresentModeKHR> pms(pmN); vkGetPhysicalDeviceSurfacePresentModesKHR(pd, vkSurf, &pmN, pms.data());
     const bool hasMailbox = std::find(pms.begin(), pms.end(), VK_PRESENT_MODE_MAILBOX_KHR) != pms.end();
     VkSwapchainCreateInfoKHR ci{ VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR };
-    ci.surface = vs; ci.minImageCount = std::max(caps.minImageCount, 4u); ci.imageFormat = FMT; ci.imageColorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
+    ci.surface = vkSurf; ci.minImageCount = std::max(caps.minImageCount, 4u); ci.imageFormat = FMT; ci.imageColorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
     ci.imageExtent = { screenW, screenH }; ci.imageArrayLayers = 1; ci.imageUsage = VK_IMAGE_USAGE_TRANSFER_DST_BIT; ci.preTransform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
-    ci.compositeAlpha = VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR; // no se declara opaca: KWin deja de pedir cuadros a un juego totalmente tapado
+    const bool preMul = caps.supportedCompositeAlpha & VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR;
+    ci.compositeAlpha = preMul ? VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR : VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR; // no se declara opaca si el compositor admite alfa
     ci.presentMode = hasMailbox ? VK_PRESENT_MODE_MAILBOX_KHR : VK_PRESENT_MODE_FIFO_KHR; ci.clipped = VK_TRUE;
     VK(vkCreateSwapchainKHR(dev, &ci, nullptr, &swap));
     uint32_t n = 0; vkGetSwapchainImagesKHR(dev, swap, &n, nullptr);
     screen.resize(n); vkGetSwapchainImagesKHR(dev, swap, &n, screen.data());
     for (uint32_t i = 0; i < n; i++) ready.push_back(newSem());
-    LOG("activo en «%s», %ux%u, x%d", target->title.c_str(), W, H, settings().mult);
+    LOG("activo en «%s», %ux%u, x%d", target ? target->title.c_str() : "portal", W, H, settings().mult);
 }
 
 // Cambió de tamaño o de pantalla: empezar de cero cuando se quede quieta.
 static void restart() { hide(); arm(restartTimer, 300'000'000); }
 
 static void targetChanged() {
-    if (!layer) return;
+    if (!layer || !target) return;
     if (target->w != homeW || target->hh != homeH || outputOf(*target) != home) { restart(); return; }
     place(); wl_surface_commit(surf);
     if (!active(*target) && swap) hide();
@@ -459,7 +573,6 @@ static VkImage import(pw_buffer* b) { // la primera vez que llega cada búfer
 
 static void onFrame(pw_buffer* b) {
     const Settings cfg = settings();
-    static bool restarting;
     if (cfg.flow != flowScale || cfg.scale != scaleUsed) { if (!restarting) { restarting = true; restart(); } return; }
     auto h = (spa_meta_header*)spa_buffer_find_meta_data(b->buffer, SPA_META_Header, sizeof(spa_meta_header));
     const int64_t pts = h && h->pts > 0 ? h->pts : now();
@@ -562,11 +675,15 @@ static const spa_pod* enumFormat(spa_pod_builder& b) {
     return (spa_pod*)spa_pod_builder_pop(&b, &fo);
 }
 
+static bool portalStreaming;
 static const pw_stream_events streamL = [] {
     pw_stream_events e{}; e.version = PW_VERSION_STREAM_EVENTS;
-    e.state_changed = [](void*, pw_stream_state, pw_stream_state s, const char* err) { 
+    e.state_changed = [](void*, pw_stream_state, pw_stream_state s, const char* err) {
+        if (s == PW_STREAM_STATE_STREAMING) { portalStreaming = true; return; }
+        if (portalMode && s == PW_STREAM_STATE_UNCONNECTED && portalStreaming) portalQuit(STOPPED);
         if (s != PW_STREAM_STATE_ERROR) return;
         const std::string why = err ? err : "error";
+        if (portalMode) { LOG("captura finalizada: %s", why.c_str()); portalQuit(STOPPED); }
         wl_display_roundtrip(dpy); // si es que se cerró la ventana, KWin lo cuenta ahora y se sale por «unmapped»
         die("captura: %s", why.c_str());
     };
@@ -575,9 +692,16 @@ static const pw_stream_events streamL = [] {
         spa_video_info_raw i{}; if (spa_format_video_raw_parse(p, &i) < 0) die("formato de captura desconocido");
         if (settings().log) LOG("captura %ux%u %s, modificador %llx, tope %u/%u fps%s", i.size.width, i.size.height, spa_debug_type_find_name(spa_type_video_format, i.format),
                        (unsigned long long)i.modifier, i.max_framerate.num, i.max_framerate.denom, i.flags & SPA_VIDEO_FLAG_MODIFIER_FIXATION_REQUIRED ? ", por fijar" : "");
-        if (W && (i.size.width != W || i.size.height != H)) { restart(); return; }
+        if (W && (i.size.width != W || i.size.height != H)) {
+            if (portalMode) { pendingW = i.size.width; pendingH = i.size.height; modifier = i.modifier; restarting = true; }
+            restart(); return;
+        }
         modifier = i.modifier;
-        if (!W) { W = i.size.width; H = i.size.height; if (W < 64 || H < 64) die("ventana demasiado pequeña"); build(); }
+        if (!W) {
+            W = i.size.width; H = i.size.height;
+            if (W < 64 || H < 64) die("ventana demasiado pequeña");
+            build();
+        }
         uint8_t buf[1024]; spa_pod_builder b = SPA_POD_BUILDER_INIT(buf, sizeof buf);
         const spa_pod* ps[] = {
             (spa_pod*)spa_pod_builder_add_object(&b, SPA_TYPE_OBJECT_ParamBuffers, SPA_PARAM_Buffers, SPA_PARAM_BUFFERS_buffers, SPA_POD_CHOICE_RANGE_Int(4, 3, 8),
@@ -589,7 +713,10 @@ static const pw_stream_events streamL = [] {
     e.add_buffer = [](void*, pw_buffer* b) { b->user_data = new Import; };
     e.remove_buffer = [](void*, pw_buffer* b) {
         auto i = (Import*)b->user_data; // onFrame espera a la GPU antes de volver: ya nadie lo lee
-        f.DestroyImage(dev, i->img, nullptr); f.FreeMemory(dev, i->mem, nullptr); delete i;
+        if (!i) return;
+        if (i->img) f.DestroyImage(dev, i->img, nullptr);
+        if (i->mem) f.FreeMemory(dev, i->mem, nullptr);
+        delete i;
     };
     e.process = [](void*) {
         pw_buffer *b, *last = nullptr;
@@ -601,20 +728,288 @@ static const pw_stream_events streamL = [] {
             last = b;
         }
         if (!last) return;
-        if (active(*target) && target->w == homeW && target->hh == homeH) onFrame(last);
+        const bool ok = portalMode ? (swap && ip && !restarting) : (target && active(*target) && target->w == homeW && target->hh == homeH);
+        if (ok) onFrame(last);
         pw_stream_queue_buffer(stream, last);
     };
     return e;
 }();
 
-static void capture(uint32_t node) {
-    auto core = pw_context_connect(pw_context_new(pw_main_loop_get_loop(mainLoop), nullptr, 0), nullptr, 0);
+static void capture(uint32_t node, int pwFd = -1) {
+    auto ctx = pw_context_new(pw_main_loop_get_loop(mainLoop), nullptr, 0);
+    if (!ctx) die("PipeWire no responde");
+    auto core = pwFd >= 0 ? pw_context_connect_fd(ctx, pwFd, nullptr, 0) : pw_context_connect(ctx, nullptr, 0);
     if (!core) die("PipeWire no responde");
     stream = pw_stream_new(core, "freegeneration", pw_properties_new(PW_KEY_MEDIA_TYPE, "Video", PW_KEY_MEDIA_CATEGORY, "Capture", PW_KEY_MEDIA_ROLE, "Screen", nullptr));
     static spa_hook hook; pw_stream_add_listener(stream, &hook, &streamL, nullptr);
     uint8_t buf[4096]; spa_pod_builder b = SPA_POD_BUILDER_INIT(buf, sizeof buf);
     const spa_pod* p = enumFormat(b);
     if (pw_stream_connect(stream, PW_DIRECTION_INPUT, node, pw_stream_flags(PW_STREAM_FLAG_AUTOCONNECT | PW_STREAM_FLAG_DONT_RECONNECT), &p, 1) < 0) die("no se pudo abrir la captura");
+}
+
+// ---------------------------------------------------------------- XDG Desktop Portal (GNOME, Hyprland, Sway, Cosmic)
+
+static DBusConnection* portalConn;
+static std::string portalSession;
+static int portalPwFd = -1;
+static uint32_t portalSeq;
+
+static void portalAddDictStr(DBusMessageIter* dict, const char* key, const char* val) {
+    DBusMessageIter entry, var;
+    dbus_message_iter_open_container(dict, DBUS_TYPE_DICT_ENTRY, nullptr, &entry);
+    dbus_message_iter_append_basic(&entry, DBUS_TYPE_STRING, &key);
+    dbus_message_iter_open_container(&entry, DBUS_TYPE_VARIANT, "s", &var);
+    dbus_message_iter_append_basic(&var, DBUS_TYPE_STRING, &val);
+    dbus_message_iter_close_container(&entry, &var);
+    dbus_message_iter_close_container(dict, &entry);
+}
+static void portalAddDictU32(DBusMessageIter* dict, const char* key, dbus_uint32_t val) {
+    DBusMessageIter entry, var;
+    dbus_message_iter_open_container(dict, DBUS_TYPE_DICT_ENTRY, nullptr, &entry);
+    dbus_message_iter_append_basic(&entry, DBUS_TYPE_STRING, &key);
+    dbus_message_iter_open_container(&entry, DBUS_TYPE_VARIANT, "u", &var);
+    dbus_message_iter_append_basic(&var, DBUS_TYPE_UINT32, &val);
+    dbus_message_iter_close_container(&entry, &var);
+    dbus_message_iter_close_container(dict, &entry);
+}
+static void portalAddDictBool(DBusMessageIter* dict, const char* key, dbus_bool_t val) {
+    DBusMessageIter entry, var;
+    dbus_message_iter_open_container(dict, DBUS_TYPE_DICT_ENTRY, nullptr, &entry);
+    dbus_message_iter_append_basic(&entry, DBUS_TYPE_STRING, &key);
+    dbus_message_iter_open_container(&entry, DBUS_TYPE_VARIANT, "b", &var);
+    dbus_message_iter_append_basic(&var, DBUS_TYPE_BOOLEAN, &val);
+    dbus_message_iter_close_container(&entry, &var);
+    dbus_message_iter_close_container(dict, &entry);
+}
+
+static std::string portalSenderToken(DBusConnection* c) {
+    const char* name = dbus_bus_get_unique_name(c);
+    std::string s = name ? name : "";
+    if (!s.empty() && s[0] == ':') s.erase(0, 1);
+    for (char& ch : s) if (ch == '.') ch = '_';
+    return s;
+}
+
+static uint32_t portalPropU32(const char* prop, uint32_t fallback) {
+    DBusMessage* msg = dbus_message_new_method_call("org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop", "org.freedesktop.DBus.Properties", "Get");
+    if (!msg) return fallback;
+    const char* iface = "org.freedesktop.portal.ScreenCast";
+    dbus_message_append_args(msg, DBUS_TYPE_STRING, &iface, DBUS_TYPE_STRING, &prop, DBUS_TYPE_INVALID);
+    DBusError err; dbus_error_init(&err);
+    DBusMessage* rep = dbus_connection_send_with_reply_and_block(portalConn, msg, 3000, &err);
+    dbus_message_unref(msg);
+    if (!rep) { dbus_error_free(&err); return fallback; }
+    uint32_t out = fallback;
+    DBusMessageIter it, var;
+    if (dbus_message_iter_init(rep, &it) && dbus_message_iter_get_arg_type(&it) == DBUS_TYPE_VARIANT) {
+        dbus_message_iter_recurse(&it, &var);
+        if (dbus_message_iter_get_arg_type(&var) == DBUS_TYPE_UINT32) {
+            dbus_uint32_t v = 0; dbus_message_iter_get_basic(&var, &v); out = v;
+        }
+    }
+    dbus_message_unref(rep);
+    dbus_error_free(&err);
+    return out;
+}
+
+static bool portalWaitResponse(const std::string& reqPath, const std::string& altPath, int timeoutMs, dbus_uint32_t& code, std::string* outSession, uint32_t* outNode) {
+    const int64_t deadline = timeoutMs > 0 ? now() + int64_t(timeoutMs) * 1'000'000 : 0;
+    for (;;) {
+        if (stopReq) return false;
+        if (gamePid > 0 && kill(gamePid, 0) && errno == ESRCH) return false;
+        if (deadline && now() > deadline) die("el portal de escritorio no respondió a tiempo");
+        if (!dbus_connection_read_write_dispatch(portalConn, 100)) return false;
+        while (DBusMessage* m = dbus_connection_pop_message(portalConn)) {
+            if (dbus_message_is_signal(m, "org.freedesktop.portal.Request", "Response")) {
+                const char* p = dbus_message_get_path(m);
+                if (p && (reqPath == p || (!altPath.empty() && altPath == p))) {
+                    DBusMessageIter it, dict;
+                    if (!dbus_message_iter_init(m, &it) || dbus_message_iter_get_arg_type(&it) != DBUS_TYPE_UINT32) {
+                        dbus_message_unref(m);
+                        die("respuesta inválida del portal ScreenCast");
+                    }
+                    dbus_message_iter_get_basic(&it, &code);
+                    if (dbus_message_iter_next(&it) && dbus_message_iter_get_arg_type(&it) == DBUS_TYPE_ARRAY) {
+                        dbus_message_iter_recurse(&it, &dict);
+                        while (dbus_message_iter_get_arg_type(&dict) == DBUS_TYPE_DICT_ENTRY) {
+                            DBusMessageIter entry, var;
+                            dbus_message_iter_recurse(&dict, &entry);
+                            const char* k = nullptr;
+                            if (dbus_message_iter_get_arg_type(&entry) == DBUS_TYPE_STRING) {
+                                dbus_message_iter_get_basic(&entry, &k);
+                                if (k && dbus_message_iter_next(&entry) && dbus_message_iter_get_arg_type(&entry) == DBUS_TYPE_VARIANT) {
+                                    dbus_message_iter_recurse(&entry, &var);
+                                    if (outSession && !strcmp(k, "session_handle") && dbus_message_iter_get_arg_type(&var) == DBUS_TYPE_STRING) {
+                                        const char* s = nullptr; dbus_message_iter_get_basic(&var, &s); if (s) *outSession = s;
+                                    } else if (outNode && !strcmp(k, "streams") && dbus_message_iter_get_arg_type(&var) == DBUS_TYPE_ARRAY) {
+                                        DBusMessageIter arr, st;
+                                        dbus_message_iter_recurse(&var, &arr);
+                                        if (dbus_message_iter_get_arg_type(&arr) == DBUS_TYPE_STRUCT) {
+                                            dbus_message_iter_recurse(&arr, &st);
+                                            if (dbus_message_iter_get_arg_type(&st) == DBUS_TYPE_UINT32) {
+                                                dbus_uint32_t nid = 0; dbus_message_iter_get_basic(&st, &nid); *outNode = nid;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            dbus_message_iter_next(&dict);
+                        }
+                    }
+                    dbus_message_unref(m);
+                    return true;
+                }
+            }
+            dbus_message_unref(m);
+        }
+    }
+}
+
+static bool portalCall(DBusMessage* msg, const std::string& token, int timeoutMs, dbus_uint32_t& code, std::string* outSession, uint32_t* outNode) {
+    const std::string expected = "/org/freedesktop/portal/desktop/request/" + portalSenderToken(portalConn) + "/" + token;
+    std::string match = "type='signal',interface='org.freedesktop.portal.Request',path='" + expected + "'";
+    DBusError err; dbus_error_init(&err);
+    dbus_bus_add_match(portalConn, match.c_str(), &err);
+    if (dbus_error_is_set(&err)) {
+        std::string e = err.message ? err.message : "dbus add_match";
+        dbus_error_free(&err);
+        dbus_message_unref(msg);
+        die("portal D-Bus: %s", e.c_str());
+    }
+    dbus_connection_flush(portalConn);
+    DBusMessage* rep = dbus_connection_send_with_reply_and_block(portalConn, msg, 10000, &err);
+    dbus_message_unref(msg);
+    if (!rep) {
+        std::string e = err.message ? err.message : "sin respuesta";
+        dbus_error_free(&err);
+        dbus_bus_remove_match(portalConn, match.c_str(), nullptr);
+        die("portal ScreenCast: %s", e.c_str());
+    }
+    const char* realPath = nullptr;
+    std::string altPath, altMatch;
+    if (dbus_message_get_args(rep, &err, DBUS_TYPE_OBJECT_PATH, &realPath, DBUS_TYPE_INVALID) && realPath && expected != realPath) {
+        altPath = realPath;
+        altMatch = "type='signal',interface='org.freedesktop.portal.Request',path='" + altPath + "'";
+        dbus_bus_add_match(portalConn, altMatch.c_str(), nullptr);
+        dbus_connection_flush(portalConn);
+    }
+    dbus_error_free(&err);
+    dbus_message_unref(rep);
+    const bool got = portalWaitResponse(expected, altPath, timeoutMs, code, outSession, outNode);
+    dbus_bus_remove_match(portalConn, match.c_str(), nullptr);
+    if (!altMatch.empty()) dbus_bus_remove_match(portalConn, altMatch.c_str(), nullptr);
+    dbus_connection_flush(portalConn);
+    return got;
+}
+
+static void portalCloseSession() {
+    if (portalPwFd >= 0) { close(portalPwFd); portalPwFd = -1; }
+    if (!portalConn) return;
+    if (!portalSession.empty()) {
+        if (DBusMessage* msg = dbus_message_new_method_call("org.freedesktop.portal.Desktop", portalSession.c_str(), "org.freedesktop.portal.Session", "Close")) {
+            dbus_connection_send(portalConn, msg, nullptr);
+            dbus_message_unref(msg);
+            dbus_connection_flush(portalConn);
+        }
+        portalSession.clear();
+    }
+}
+
+static bool portalSetup(uint32_t& outNode, int& outFd) {
+    DBusError err; dbus_error_init(&err);
+    portalConn = dbus_bus_get(DBUS_BUS_SESSION, &err);
+    if (!portalConn) {
+        std::string e = err.message ? err.message : "sin bus de sesión";
+        dbus_error_free(&err);
+        die("D-Bus: %s", e.c_str());
+    }
+    dbus_connection_set_exit_on_disconnect(portalConn, FALSE);
+    const uint32_t ver = portalPropU32("version", 1);
+    const uint32_t availTypes = portalPropU32("AvailableSourceTypes", 3);
+    const uint32_t wantTypes = (availTypes & 3u) ? (availTypes & 3u) : 3u; // MONITOR (1) | WINDOW (2)
+
+    auto nextTok = [] { return "fg_" + std::to_string(getpid()) + "_" + std::to_string(++portalSeq); };
+    dbus_uint32_t code = 2;
+
+    // 1. CreateSession
+    std::string tok = nextTok(), sessTok = nextTok();
+    DBusMessage* msg = dbus_message_new_method_call("org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop", "org.freedesktop.portal.ScreenCast", "CreateSession");
+    if (!msg) die("sin memoria para D-Bus");
+    DBusMessageIter it, dict;
+    dbus_message_iter_init_append(msg, &it);
+    dbus_message_iter_open_container(&it, DBUS_TYPE_ARRAY, "{sv}", &dict);
+    portalAddDictStr(&dict, "handle_token", tok.c_str());
+    portalAddDictStr(&dict, "session_handle_token", sessTok.c_str());
+    dbus_message_iter_close_container(&it, &dict);
+    if (!portalCall(msg, tok, 15000, code, &portalSession, nullptr)) return false;
+    if (code != 0 || portalSession.empty()) {
+        if (code == 1) return false;
+        die("el portal rechazó CreateSession (código %u)", code);
+    }
+
+    // 2. SelectSources
+    tok = nextTok();
+    msg = dbus_message_new_method_call("org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop", "org.freedesktop.portal.ScreenCast", "SelectSources");
+    if (!msg) die("sin memoria para D-Bus");
+    const char* sess = portalSession.c_str();
+    dbus_message_iter_init_append(msg, &it);
+    dbus_message_iter_append_basic(&it, DBUS_TYPE_OBJECT_PATH, &sess);
+    dbus_message_iter_open_container(&it, DBUS_TYPE_ARRAY, "{sv}", &dict);
+    portalAddDictStr(&dict, "handle_token", tok.c_str());
+    portalAddDictU32(&dict, "types", wantTypes);
+    portalAddDictBool(&dict, "multiple", FALSE);
+    portalAddDictU32(&dict, "cursor_mode", 1); // HIDDEN
+    if (ver >= 4) portalAddDictU32(&dict, "persist_mode", 1); // mientras viva la app
+    dbus_message_iter_close_container(&it, &dict);
+    if (!portalCall(msg, tok, 15000, code, nullptr, nullptr)) return false;
+    if (code != 0) {
+        if (code == 1) return false;
+        die("el portal rechazó SelectSources (código %u)", code);
+    }
+
+    // 3. Start (sin timeout: la persona elige ventana o monitor)
+    tok = nextTok();
+    msg = dbus_message_new_method_call("org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop", "org.freedesktop.portal.ScreenCast", "Start");
+    if (!msg) die("sin memoria para D-Bus");
+    const char* parent = "";
+    dbus_message_iter_init_append(msg, &it);
+    dbus_message_iter_append_basic(&it, DBUS_TYPE_OBJECT_PATH, &sess);
+    dbus_message_iter_append_basic(&it, DBUS_TYPE_STRING, &parent);
+    dbus_message_iter_open_container(&it, DBUS_TYPE_ARRAY, "{sv}", &dict);
+    portalAddDictStr(&dict, "handle_token", tok.c_str());
+    dbus_message_iter_close_container(&it, &dict);
+    outNode = 0;
+    if (!portalCall(msg, tok, 0, code, nullptr, &outNode)) return false;
+    if (code == 1) return false; // cancelado por la persona
+    if (code != 0 || !outNode) die("el portal rechazó Start o no devolvió vídeo (código %u)", code);
+
+    // 4. OpenPipeWireRemote
+    msg = dbus_message_new_method_call("org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop", "org.freedesktop.portal.ScreenCast", "OpenPipeWireRemote");
+    if (!msg) die("sin memoria para D-Bus");
+    dbus_message_iter_init_append(msg, &it);
+    dbus_message_iter_append_basic(&it, DBUS_TYPE_OBJECT_PATH, &sess);
+    dbus_message_iter_open_container(&it, DBUS_TYPE_ARRAY, "{sv}", &dict);
+    dbus_message_iter_close_container(&it, &dict);
+    dbus_error_init(&err);
+    DBusMessage* rep = dbus_connection_send_with_reply_and_block(portalConn, msg, 10000, &err);
+    dbus_message_unref(msg);
+    if (!rep) {
+        std::string e = err.message ? err.message : "sin respuesta";
+        dbus_error_free(&err);
+        die("portal OpenPipeWireRemote: %s", e.c_str());
+    }
+    int fd = -1;
+    if (!dbus_message_get_args(rep, &err, DBUS_TYPE_UNIX_FD, &fd, DBUS_TYPE_INVALID) || fd < 0) {
+        std::string e = err.message ? err.message : "descriptor PipeWire inválido";
+        dbus_error_free(&err);
+        dbus_message_unref(rep);
+        die("portal OpenPipeWireRemote: %s", e.c_str());
+    }
+    dbus_error_free(&err);
+    dbus_message_unref(rep);
+    outFd = fd;
+    portalPwFd = fd;
+    return true;
 }
 
 // ---------------------------------------------------------------- FreeSync (opcional: «freegeneration freesync» o FG_FreeSync=0)
@@ -641,11 +1036,12 @@ static bool setPolicy(const std::string& output, int v) {
     return WIFEXITED(st) && !WEXITSTATUS(st) && policy(output) == v;
 }
 static void freesyncOff(const Output& o) {
+    if (o.name.empty()) return;
     const int s = settings().freesync;
     if (s == 1 || (s < 0 && access(cache("freesync").c_str(), F_OK))) return;
     int v = policy(o.name);
-    if (v == 0) return;
-    FILE* a = v < 0 ? nullptr : fopen(cache("freesync.antes").c_str(), "a");
+    if (v <= 0) return; // 0 = ya apagado, -1 = fuera de KDE / sin kscreen-doctor
+    FILE* a = fopen(cache("freesync.antes").c_str(), "a");
     if (!a || fprintf(a, "%s %d\n", o.name.c_str(), v) < 0 || fclose(a)) { LOG("no se pudo leer o guardar el FreeSync de %s: no se toca", o.name.c_str()); return; }
     if (!setPolicy(o.name, 0)) LOG("no se pudo apagar FreeSync en %s", o.name.c_str());
 }
@@ -671,7 +1067,6 @@ static void toggleInside() {
 }
 
 // Si ya hay uno en marcha, el atajo lo para; el encendido automático lo deja como está.
-static constexpr int STOPPED = 75; // este proceso solo vino a parar al otro
 static void toggle(bool stop = true) {
     std::string path = std::string(getenv("XDG_RUNTIME_DIR") ? getenv("XDG_RUNTIME_DIR") : "/tmp") + "/freegeneration.pid";
     int fd = open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
@@ -706,8 +1101,19 @@ static Window* waitFor(int game) {
     }
 }
 
+static void waitForPortal(int game) {
+    const int waitSteps = settings().inside ? 20 : 4;
+    for (int i = 0; i < waitSteps; i++, usleep(500'000)) {
+        if (kill(game, 0) && errno == ESRCH) { unlink(cache("dentro").c_str()); exit(STOPPED); }
+        if (byLayer()) exit(STOPPED);
+    }
+    if (settings().inside && access(cache("motivo").c_str(), F_OK))
+        tell("motivo", "por dentro no llegó a arrancar; casi siempre es porque el juego usa OpenGL o es de 32 bits");
+}
+
 int main(int argc, char** argv) { // sin argumentos: el atajo; «--juego PID»: lo pone el lanzador; un uuid: la ventana al reiniciarse
     const int game = argc == 3 && !strcmp(argv[1], "--juego") ? atoi(argv[2]) : 0;
+    gamePid = game;
     if (game < 0 || (argc > 2 && !game)) die("no se llama a mano: use freegeneration");
     if (argc == 1) toggleInside();
     while (argc != 2) { // este proceso solo espera: devuelve FreeSync acabe como acabe el otro, incluso con kill -9
@@ -731,47 +1137,85 @@ int main(int argc, char** argv) { // sin argumentos: el atajo; «--juego PID»: 
     if (!dpy) die("no hay sesión de Wayland");
     wl_registry_add_listener(wl_display_get_registry(dpy), &regL, nullptr);
     wl_display_roundtrip(dpy);
-    if (!caster || !wm || !shell || !outMgr || !porter || !comp) die("KWin no da permiso o no es Plasma 6: reinstale con instalar.fish");
-    org_kde_plasma_window_management_add_listener(wm, &wmL, nullptr);
-    for (auto& o : outputs) zxdg_output_v1_add_listener(zxdg_output_manager_v1_get_xdg_output(outMgr, o.h), &outL, &o);
-    for (int i = 0; i < 3; i++) wl_display_roundtrip(dpy); // lista de ventanas, luego sus datos
-    if (!game) for (auto& w : windows) if (argc > 1 ? w.uuid == argv[1] : active(w)) target = &w;
-    if (game) { target = waitFor(game); toggle(false); }
-    if (argc != 2) freesyncRestore(); // por si el PC se apagó a medias; ya con el candado
-    if (!target && argc == 2) exit(0); // se cerró mientras se reiniciaba
-    if (!target) die("no hay ventana activa");
-    unlink(cache("fallo").c_str());
-    if (outputOf(*target) == nullptr || target->w < 64 || target->hh < 64) die("la ventana no se puede capturar");
+    portalMode = !caster || !wm;
+    if (!portalMode && (!shell || !outMgr || !porter || !comp)) die("KWin no da permiso o no es Plasma 6: reinstale con instalar.fish");
+    if (portalMode && (!comp || (!shell && !xdgBase))) die("el compositor Wayland no ofrece ni wlr-layer-shell ni xdg-shell");
+    if (outMgr) for (auto& o : outputs) zxdg_output_v1_add_listener(zxdg_output_manager_v1_get_xdg_output(outMgr, o.h), &outL, &o);
+
+    uint32_t portalNode = 0;
+    int pwFd = -1;
+    if (!portalMode) {
+        org_kde_plasma_window_management_add_listener(wm, &wmL, nullptr);
+        for (int i = 0; i < 3; i++) wl_display_roundtrip(dpy); // lista de ventanas, luego sus datos
+        if (!game) for (auto& w : windows) if (argc > 1 ? w.uuid == argv[1] : active(w)) target = &w;
+        if (game) { target = waitFor(game); toggle(false); }
+        if (argc != 2) freesyncRestore(); // por si el PC se apagó a medias; ya con el candado
+        if (!target && argc == 2) exit(0); // se cerró mientras se reiniciaba
+        if (!target) die("no hay ventana activa");
+        unlink(cache("fallo").c_str());
+        if (outputOf(*target) == nullptr || target->w < 64 || target->hh < 64) die("la ventana no se puede capturar");
+    } else {
+        for (int i = 0; i < 2; i++) wl_display_roundtrip(dpy);
+        if (game) { waitForPortal(game); toggle(false); }
+        if (argc != 2) freesyncRestore();
+        for (int s : { SIGINT, SIGTERM, SIGHUP }) signal(s, [](int) { stopReq = 1; });
+        LOG("sin protocolos nativos de KWin: usando XDG Desktop Portal (ScreenCast)");
+        if (!portalSetup(portalNode, pwFd)) portalQuit(STOPPED);
+        if (!outputs.empty()) home = &outputs.front();
+        unlink(cache("fallo").c_str());
+    }
 
     mainLoop = pw_main_loop_new(nullptr);
     pw_loop* loop = pw_main_loop_get_loop(mainLoop);
     showTimer = pw_loop_add_timer(loop, [](void*, uint64_t) { tick(); }, nullptr);
     static char** args = argv;
     restartTimer = pw_loop_add_timer(loop, [](void*, uint64_t) {
+        if (portalMode) {
+            const bool sizeChanged = pendingW >= 64 && pendingH >= 64 && (pendingW != W || pendingH != H);
+            const bool scaleChanged = settings().scale != scaleUsed;
+            resetPortalView(sizeChanged || scaleChanged);
+            if (sizeChanged) { W = pendingW; H = pendingH; pendingW = pendingH = 0; }
+            if (W >= 64 && H >= 64) build();
+            return;
+        }
         if (outputOf(*target) != home) freesyncRestore(); // si se mudó de pantalla, no dejar FreeSync apagado en la anterior
         char self[4096] = {}; if (readlink("/proc/self/exe", self, sizeof self - 1) < 0) exit(1);
         execl(self, args[0], target->uuid.c_str(), nullptr); exit(1);
     }, nullptr);
     initVulkan();
-    freesyncOff(*outputOf(*target));
-    makeLayer();
-    static const zkde_screencast_stream_unstable_v1_listener sl = {
-        [](void*, zkde_screencast_stream_unstable_v1*) { exit(0); },
-        [](void*, zkde_screencast_stream_unstable_v1*, uint32_t node) { capture(node); },
-        [](void*, zkde_screencast_stream_unstable_v1*, const char* e) { die("KWin no deja capturar: %s", e); } };
-    zkde_screencast_stream_unstable_v1_add_listener(zkde_screencast_unstable_v1_stream_window(caster, target->uuid.c_str(), ZKDE_SCREENCAST_UNSTABLE_V1_POINTER_HIDDEN), &sl, nullptr);
+    if (!portalMode) {
+        freesyncOff(*outputOf(*target));
+        makeLayer();
+        static const zkde_screencast_stream_unstable_v1_listener sl = {
+            [](void*, zkde_screencast_stream_unstable_v1*) { exit(0); },
+            [](void*, zkde_screencast_stream_unstable_v1*, uint32_t node) { capture(node); },
+            [](void*, zkde_screencast_stream_unstable_v1*, const char* e) { die("KWin no deja capturar: %s", e); } };
+        zkde_screencast_stream_unstable_v1_add_listener(zkde_screencast_unstable_v1_stream_window(caster, target->uuid.c_str(), ZKDE_SCREENCAST_UNSTABLE_V1_POINTER_HIDDEN), &sl, nullptr);
+    } else {
+        if (home) freesyncOff(*home);
+        for (int s : { SIGINT, SIGTERM, SIGHUP })
+            pw_loop_add_signal(loop, s, [](void*, int) { portalQuit(STOPPED); }, nullptr);
+        capture(portalNode, pwFd);
+        portalPwFd = -1; // PipeWire se encarga de cerrar pwFd
+    }
 
     pw_loop_enter(loop);
     pw_loop_add_io(loop, wl_display_get_fd(dpy), SPA_IO_IN | SPA_IO_ERR | SPA_IO_HUP, false, [](void*, int, uint32_t m) {
-        if (m & (SPA_IO_ERR | SPA_IO_HUP)) exit(0);
+        if (m & (SPA_IO_ERR | SPA_IO_HUP)) { if (portalMode) portalQuit(STOPPED); exit(0); }
         if (wl_display_prepare_read(dpy) == 0) wl_display_read_events(dpy);
     }, nullptr);
-    if (settings().inside) { // la capa puede despertar más tarde, p. ej. tras un lanzador con ventana propia
+    if (settings().inside || (portalMode && game > 0)) { // la capa puede despertar más tarde o el juego cerrarse en modo portal
         timespec s{ 1, 0 };
-        pw_loop_update_timer(loop, pw_loop_add_timer(loop, [](void*, uint64_t) { if (byLayer()) exit(0); }, nullptr), &s, &s, false);
+        pw_loop_update_timer(loop, pw_loop_add_timer(loop, [](void*, uint64_t) {
+            if (settings().inside && byLayer()) { if (portalMode) portalQuit(STOPPED); exit(0); }
+            if (portalMode && gamePid > 0 && kill(gamePid, 0) && errno == ESRCH) portalQuit(STOPPED);
+        }, nullptr), &s, &s, false);
     }
     for (;;) { // Mesa lee del mismo conector: puede haber avisos nuestros ya leídos
-        if (wl_display_dispatch_pending(dpy) < 0) die("KWin cerró la conexión: %d", wl_display_get_error(dpy));
+        if (wl_display_dispatch_pending(dpy) < 0) {
+            if (portalMode) portalQuit(STOPPED);
+            die("KWin cerró la conexión: %d", wl_display_get_error(dpy));
+        }
         wl_display_flush(dpy);
         pw_loop_iterate(loop, -1);
     }

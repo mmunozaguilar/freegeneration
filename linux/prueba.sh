@@ -51,6 +51,34 @@ l FG_Inside=1 MANGOHUD=1 MANGOHUD_CONFIG=read_cfg,fps_limit=72 ./freegeneration 
 l FREEGENERATION=1 ./freegeneration sh -c "$Q" > "$t/o"; es "por fuera la capa duerme" "$(cat "$t/o")" "[] [] "
 l FG_Inside=0 MANGOHUD=1 ./freegeneration sh -c "$Q" > "$t/o"; es "FG_Inside=0" "$(cut -c1-5 "$t/o") $(grep -o 'fps_limit=[0-9]*' "$t/o") $(ahora)" "[] [] fps_limit=90 "
 
+# Fuera de KDE: fallbacks de Hz (GAMESCOPE_REFRESH, wlr-randr, xrandr, default 60) y ausencia de errores de kscreen-doctor
+mkdir "$t/bin-nokde"; ln -s "$t/bin/notify-send" "$t/bin-nokde/"
+printf '#!/bin/sh\nexit 1\n' > "$t/bin-nokde/kscreen-doctor"
+chmod +x "$t/bin-nokde/kscreen-doctor"
+lnk() { env -i HOME="$t" PATH="$t/bin-nokde:$PATH" "$@" 2>"$t/err"; r=$?; }
+lnk GAMESCOPE_REFRESH=144 FG_Inside=1 FG_FreeSync=0 ./freegeneration sh -c 'echo "$FREEGENERATION $FREEGENERATION_HZ"' > "$t/o"
+es "gamescope dentro" "$r $(cat "$t/o") $(cat "$t/err")" "0 1 144 "
+lnk GAMESCOPE_REFRESH=143.6 MANGOHUD=1 ./freegeneration $P > "$t/o"
+es "gamescope tope" "$(grep -o 'fps_limit=[0-9]*' "$t/o") $(cat "$t/err")" "fps_limit=72 "
+printf '#!/bin/sh\necho "DP-1 \"Demo\"\n  2560x1440 px, 120.000000 Hz (preferred, current)"\n' > "$t/bin-nokde/wlr-randr"; chmod +x "$t/bin-nokde/wlr-randr"
+lnk FG_Inside=1 ./freegeneration sh -c 'echo "$FREEGENERATION_HZ"' > "$t/o"
+es "wlr-randr Hz" "$r $(cat "$t/o") $(cat "$t/err")" "0 120 "
+printf '#!/bin/sh\nexit 1\n' > "$t/bin-nokde/wlr-randr"
+printf '#!/bin/sh\nprintf "HDMI-1 connected 1920x1080+0+0\n   1920x1080 60.00*+\nDP-1 connected primary 2560x1440+0+0\n   2560x1440 165.00*+ 120.00\n"\n' > "$t/bin-nokde/xrandr"; chmod +x "$t/bin-nokde/xrandr"
+lnk FG_Inside=1 ./freegeneration sh -c 'echo "$FREEGENERATION_HZ"' > "$t/o"
+es "xrandr primary Hz" "$r $(cat "$t/o") $(cat "$t/err")" "0 165 "
+printf '#!/bin/sh\nexit 1\n' > "$t/bin-nokde/xrandr"
+lnk FG_Inside=1 ./freegeneration sh -c 'echo "$FREEGENERATION_HZ"' > "$t/o"
+es "fallback 60 Hz sin errores" "$r $(cat "$t/o") $(cat "$t/err")" "0 60 "
+lnk MANGOHUD=1 ./freegeneration $P > "$t/o"
+es "fallback 60/2" "$(grep -o 'fps_limit=[0-9]*' "$t/o")" "fps_limit=30"
+mkdir "$t/bin-pure"
+for cmd in mkdir cat grep sed tr awk paste rm cut head tail sleep env sh printenv; do
+  p=$(command -v "$cmd" 2>/dev/null) && ln -sf "$p" "$t/bin-pure/$cmd"
+done
+env -i HOME="$t" PATH="$t/bin-pure" ./freegeneration freesync > "$t/o" 2>"$t/err"; r=$?
+es "freesync sin kscreen-doctor" "$r $(grep -c 'KDE Plasma' "$t/o") $(cat "$t/err")" "0 1 "
+
 # Sin decir nada, por fuera; dentro solo si se pide
 j="$t/Un juego"; mkdir -p "$j/bin"; : > "$j/bin/juego.exe"; : > "$j/bin/oceaca.dat"; I='echo "[$FREEGENERATION]"'
 a() { rm -f "$t/avisos" "$t/auto"; l STEAM_COMPAT_INSTALL_PATH="$j" SteamGameId=99 "$@" ./freegeneration sh -c "$I" > "$t/o"; sleep 0.2; echo "$(cat "$t/o") $(ahora) $(grep -c anticheat "$t/avisos" 2>/dev/null) $(grep -c juego "$t/auto" 2>/dev/null)"; }

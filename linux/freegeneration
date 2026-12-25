@@ -58,7 +58,12 @@ examen() {
 
 n=
 case "$1" in
-  freesync) if [ -e "$d/freesync" ]; then rm "$d/freesync" && echo "No se tocará FreeSync."; else : > "$d/freesync" && echo "Se apagará FreeSync mientras interpola y se devolverá al apagar. Vale desde el próximo encendido."; fi; exit ;;
+  freesync)
+    if ! command -v kscreen-doctor >/dev/null 2>&1; then
+      echo "El cambio automático de FreeSync solo aplica en KDE Plasma (no se encontró kscreen-doctor)."
+      exit 0
+    fi
+    if [ -e "$d/freesync" ]; then rm "$d/freesync" && echo "No se tocará FreeSync."; else : > "$d/freesync" && echo "Se apagará FreeSync mientras interpola y se devolverá al apagar. Vale desde el próximo encendido."; fi; exit ;;
   anticheat) examen "$2" "$3"; exit ;; # lo pregunta la ventana
   ventana) exec python3 "$HOME/.local/lib/freegeneration/ventana.py" ;;
   -h|--help) echo "$uso"; exit ;;
@@ -113,9 +118,41 @@ printf '%s\n' "$a" | grep . > "$d/ajustes.nuevo"; mv "$d/ajustes.nuevo" "$d/ajus
 [ "$juego" ] || exit 0
 export DISABLE_LSFGVK=1 # si no, interpolarían los dos
 rm -f "$d/fps" "$d/parado" "$d/dentro" "$d/motivo" "$d/fallo" # restos de un juego que se cerró a lo bruto
-hercios() { kscreen-doctor -j 2>/dev/null | python3 -c 'import json,sys
+hercios() {
+  h=
+  if command -v kscreen-doctor >/dev/null 2>&1; then
+    h=$(kscreen-doctor -j 2>/dev/null | python3 -c 'import json,sys
 o=min((o for o in json.load(sys.stdin)["outputs"] if o["enabled"]),key=lambda o:o["priority"])
-print(round(next(m["refreshRate"] for m in o["modes"] if m["id"]==o["currentModeId"])))' 2>/dev/null; }
+print(round(next(m["refreshRate"] for m in o["modes"] if m["id"]==o["currentModeId"])))' 2>/dev/null)
+    case $h in ''|0|*[!0-9]*) h= ;; esac
+  fi
+  if [ -z "$h" ] && [ "${GAMESCOPE_REFRESH:-}" ]; then
+    h=$(LC_ALL=C awk -v v="$GAMESCOPE_REFRESH" 'BEGIN { if (v ~ /^[0-9]+(\.[0-9]+)?$/ && v + 0 > 0) printf "%.0f\n", v + 0 }')
+  fi
+  if [ -z "$h" ] && command -v wlr-randr >/dev/null 2>&1; then
+    h=$(wlr-randr 2>/dev/null | LC_ALL=C awk '/current/ && match($0, /[0-9]+(\.[0-9]+)?[[:space:]]+Hz/) { v = substr($0, RSTART, RLENGTH); sub(/[[:space:]]+Hz/, "", v); if (v + 0 > 0) { printf "%.0f\n", v + 0; exit } }')
+  fi
+  if [ -z "$h" ] && command -v xrandr >/dev/null 2>&1; then
+    h=$(xrandr --current 2>/dev/null | LC_ALL=C awk '
+      / connected/ { prim = ($0 ~ / primary /); next }
+      / disconnected/ { prim = 0; next }
+      /\*/ && match($0, /[0-9]+(\.[0-9]+)?\*/) {
+        v = substr($0, RSTART, RLENGTH - 1) + 0
+        if (v > 0) { if (prim) { printf "%.0f\n", v; found = 1; exit } else if (!first) first = v }
+      }
+      END { if (!found && first > 0) printf "%.0f\n", first }')
+  fi
+  if [ -z "$h" ]; then
+    for s in /sys/class/drm/*/status; do
+      [ -r "$s" ] && [ "$(cat "$s" 2>/dev/null)" = connected ] || continue
+      m=${s%/status}/modes; [ -r "$m" ] || continue
+      h=$(LC_ALL=C awk -F@ 'NR == 1 && $2 ~ /^[0-9]+(\.[0-9]+)?/ { v = $2 + 0; if (v > 0) printf "%.0f\n", v; exit }' "$m" 2>/dev/null)
+      [ "$h" ] && break
+    done
+  fi
+  case $h in ''|0|*[!0-9]*) h=60 ;; esac
+  echo "$h"
+}
 solo=; tope=$(valor FG_FPS_LIMIT); [ "$tope" = 0 ] && tope=
 if [ -z "$MANGOHUD" ]; then
   if [ "$(valor FG_MANGOHUD)" = 1 ]; then export MANGOHUD=1
@@ -141,6 +178,6 @@ fuera=$HOME/.local/lib/freegeneration/fuera
 if [ -x "$fuera" ] && [ ! "$sinfuera" ]; then # se enciende solo cuando sale la ventana del juego (dentro, solo si la capa no puede con él); con el entorno limpio, para que no se le enganche nada de Steam
   log=; [ -S /run/systemd/journal/stdout ] && command -v systemd-cat >/dev/null 2>&1 && log="systemd-cat -t freegeneration"
   env -i HOME="$HOME" PATH="$PATH" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" WAYLAND_DISPLAY="$WAYLAND_DISPLAY" DBUS_SESSION_BUS_ADDRESS="$DBUS_SESSION_BUS_ADDRESS" \
-    ${XDG_CACHE_HOME:+XDG_CACHE_HOME="$XDG_CACHE_HOME"} setsid -f $log "$fuera" --juego $$ </dev/null >/dev/null 2>&1
+    ${XDG_CURRENT_DESKTOP:+XDG_CURRENT_DESKTOP="$XDG_CURRENT_DESKTOP"} ${XDG_CACHE_HOME:+XDG_CACHE_HOME="$XDG_CACHE_HOME"} setsid -f $log "$fuera" --juego $$ </dev/null >/dev/null 2>&1
 fi
 exec "$@"

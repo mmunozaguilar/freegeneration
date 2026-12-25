@@ -116,7 +116,7 @@ sincronizar() {
 case "${1:-}" in
   -h|--help)
     cat <<'HELP'
-freegeneration AppImage (Linux / KDE Plasma 6 Wayland)
+freegeneration AppImage (Linux Wayland: KDE Plasma 6, GNOME, Hyprland, Sway)
 
   Sin argumentos     Sincroniza el motor en ~/.local (KWin + capa Vulkan) y abre la ventana de ajustes.
   --instalar         Instala o actualiza el motor, el atajo Ctrl+Alt+S y la capa Vulkan en ~/.local.
