@@ -36,8 +36,13 @@ static const float PQ = 1.72; // con esto el blanco de referencia, 203 nits, que
 // Los umbrales de este archivo están ajustados a SDR: todo se compara y se mezcla en una escala parecida.
 float3 enc(float3 c) {
     if (HDR == 1) return c * PQ;
-    if (HDR == 2) return sign(c) * sqrt(min(abs(c), 125) * (80.0 / 203)); // 125 = 10000 nits: ataja infinitos
+    if (HDR == 2) return asfloat(asuint(sqrt(min(abs(c), 125) * (80.0 / 203))) | (asuint(c) & 0x80000000u)); // 125 = 10000 nits: ataja infinitos
     return c;
+}
+// En scRGB, los colores vivos de BT.2020 traen componentes negativos en BT.709; pasar a BT.2020 evita falsos contrastes al detectar HUD.
+float3 encHud(float3 c) {
+    if (HDR == 2) c = float3(dot(c, float3(0.627404, 0.329283, 0.043313)), dot(c, float3(0.069097, 0.919540, 0.011362)), dot(c, float3(0.016391, 0.088013, 0.895595)));
+    return enc(c);
 }
 float3 dec(float3 c) { return HDR == 1 ? c / PQ : HDR == 2 ? c * abs(c) * (203.0 / 80) : c; }
 
@@ -58,8 +63,11 @@ float luma(float3 c) { return dot(c, float3(0.299, 0.587, 0.114)); }
 }
 
 // ---- búsqueda: T0 = luma origen, T1 = luma destino, F0 = flujo de partida ----
-static float P[64]; // parche 8x8 del origen, una lectura por píxel
+groupshared uint gP[36 * 18]; // parche compartido del grupo 8x8 en half2 (2.6 KB)
+groupshared uint  gNeed;
+static uint gOff;   // inicio del parche 8x8 de este hilo dentro de gP
 static float U;     // coste de caer fuera de pantalla: la mitad del contraste del parche
+float Pval(uint x, uint y) { uint pk = gP[gOff + y * 18 + (x >> 1)]; return f16tof32((x & 1) ? (pk >> 16) : (pk & 0xffffu)); }
 
 float cost(float2 c, float2 v) {
     float d[32], s = 0, m = 0; uint i;
@@ -67,7 +75,7 @@ float cost(float2 c, float2 v) {
         uint y = i / 4, x = i % 4 * 2 + (y & 1);
         float2 uv = (c + v + float2(x, y) - 3.5) / lumaSize;
         // fuera de pantalla no hay prueba: coste fijo, y así manda el vector heredado del nivel grueso
-        d[i] = all(uv == saturate(uv)) ? P[y * 8 + x] - T1.SampleLevel(S, uv, 0).r : 9;
+        d[i] = all(uv == saturate(uv)) ? Pval(x, y) - T1.SampleLevel(S, uv, 0).r : 9;
         m += d[i] < 9 ? d[i] / 32 : 0;
     }
     LOOP64 for (i = 0; i < 32; i++) s += d[i] < 9 ? abs(d[i] - m) : U;
@@ -77,27 +85,43 @@ float cost(float2 c, float2 v) {
 // Cuánto se distingue el parche de lo que hay a esa distancia en su propio cuadro: casi nada si el dibujo se repite
 float self(float2 c, float2 v) {
     float s = 0;
-    LOOP64 for (uint i = 0; i < 32; i++) { uint y = i / 4, x = i % 4 * 2 + (y & 1); s += abs(P[y * 8 + x] - T0.SampleLevel(S, (c + v + float2(x, y) - 3.5) / lumaSize, 0).r); }
+    LOOP64 for (uint i = 0; i < 32; i++) { uint y = i / 4, x = i % 4 * 2 + (y & 1); s += abs(Pval(x, y) - T0.SampleLevel(S, (c + v + float2(x, y) - 3.5) / lumaSize, 0).r); }
     return s / 32;
 }
 
-[numthreads(8, 8, 1)] void Search(uint3 id : SV_DispatchThreadID) {
-    if (any(id.xy >= uint2(size))) return;
-    float2 c = (id.xy + 0.5) * CELL; // centro de la celda en píxeles de luma
+[numthreads(8, 8, 1)] void Search(uint3 id : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi : SV_GroupIndex) {
+    bool active = all(id.xy < uint2(size));
     static const float2 N[9] = { {0,0}, {-1,-1}, {1,-1}, {-1,1}, {1,1}, {0,-1}, {0,1}, {-1,0}, {1,0} };
     uint i; float2 R[16];
-    if (scale == 1) { // segunda vuelta: si los vecinos ya dicen lo mismo, no hay nada que corregir
+    if (gi == 0) gNeed = 0;
+    GroupMemoryBarrierWithGroupSync();
+    if (active && scale == 1) { // segunda vuelta: si los vecinos ya dicen lo mismo, no hay nada que corregir
         int2 lim; F0.GetDimensions(lim.x, lim.y);
         float2 v0 = F0[id.xy]; float dif = 0;
         [unroll] for (i = 0; i < 9; i++) dif = max(dif, distance(v0, F0[clamp(int2(id.xy) + int2(i % 3, i / 3) - 1, 0, lim - 1)]));
         [unroll] for (i = 0; i < 16; i++) { // y lo que se mueve más lejos, para las barras repetidas
             R[i] = F0[clamp(int2(id.xy) + int2(N[1 + i % 8] * (i < 8 ? 10 : 24)), 0, lim - 1)]; dif = max(dif, distance(v0, R[i]) - 0.5);
         }
-        if (dif < 0.5) { OutF[id.xy] = v0; return; }
+        if (dif < 0.5) { OutF[id.xy] = v0; active = false; }
     }
+    if (active) InterlockedOr(gNeed, 1);
+    GroupMemoryBarrierWithGroupSync();
+    if (!gNeed) return;
+    int2 llim = int2(lumaSize) - 1;
+    int2 baseP = int2(gid.xy) * 32 - 2;
+    [loop] for (uint k = gi; k < 36 * 18; k += 64) {
+        uint py = k / 18, px = (k % 18) * 2;
+        float v0 = T0[clamp(baseP + int2(px, py), 0, llim)].r;
+        float v1 = T0[clamp(baseP + int2(px + 1, py), 0, llim)].r;
+        gP[k] = f32tof16(v0) | (f32tof16(v1) << 16);
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (!active) return;
+    gOff = tid.y * (4 * 18) + tid.x * 2;
+    float2 c = (id.xy + 0.5) * CELL; // centro de la celda en píxeles de luma
     float mean = 0; U = 0;
-    LOOP64 for (i = 0; i < 64; i++) { P[i] = T0.SampleLevel(S, (c + float2(i % 8, i / 8) - 3.5) / lumaSize, 0).r; mean += P[i] / 64; }
-    LOOP64 for (i = 0; i < 64; i++) U += abs(P[i] - mean) / 128;
+    [loop] for (uint y = 0; y < 8; y++) [unroll] for (uint x = 0; x < 8; x++) mean += Pval(x, y) / 64;
+    [loop] for (uint y = 0; y < 8; y++) [unroll] for (uint x = 0; x < 8; x++) U += abs(Pval(x, y) - mean) / 128;
 
     float2 best = 0;
     float bc = cost(c, 0) + 0.001; // el vector nulo siempre compite (HUD, fondos quietos) pero pierde los empates en zonas lisas
@@ -159,18 +183,16 @@ float self(float2 c, float2 v) {
     }
     // Lucas-Kanade inverso: precisión de subpíxel
     float3 H = float3(1e-4, 0, 1e-4);
-    LOOP64 for (i = 0; i < 64; i++) {
-        uint x = i % 8, y = i / 8;
-        float2 g = float2(P[min(x + 1, 7) + y * 8] - P[max(x, 1) - 1 + y * 8], P[x + min(y + 1, 7) * 8] - P[x + (max(y, 1) - 1) * 8]) * 0.5;
+    [loop] for (uint y = 0; y < 8; y++) [unroll] for (uint x = 0; x < 8; x++) {
+        float2 g = float2(Pval(min(x + 1, 7), y) - Pval(max(x, 1) - 1, y), Pval(x, min(y + 1, 7)) - Pval(x, max(y, 1) - 1)) * 0.5;
         H += float3(g.x * g.x, g.x * g.y, g.y * g.y);
     }
     float inv = 1 / (H.x * H.z - H.y * H.y);
     [loop] for (uint n = 0; n < (opt ? 1u : 2u); n++) {
         float2 b = 0; float3 e = 0;
-        LOOP64 for (i = 0; i < 64; i++) {
-            uint x = i % 8, y = i / 8;
-            float2 g = float2(P[min(x + 1, 7) + y * 8] - P[max(x, 1) - 1 + y * 8], P[x + min(y + 1, 7) * 8] - P[x + (max(y, 1) - 1) * 8]) * 0.5;
-            float d = T1.SampleLevel(S, (c + best + float2(x, y) - 3.5) / lumaSize, 0).r - P[i];
+        [loop] for (uint y = 0; y < 8; y++) [unroll] for (uint x = 0; x < 8; x++) {
+            float2 g = float2(Pval(min(x + 1, 7), y) - Pval(max(x, 1) - 1, y), Pval(x, min(y + 1, 7)) - Pval(x, max(y, 1) - 1)) * 0.5;
+            float d = T1.SampleLevel(S, (c + best + float2(x, y) - 3.5) / lumaSize, 0).r - Pval(x, y);
             b += g * d; e += float3(g, d);
         }
         b -= e.xy * e.z / 64; // sin el cambio de brillo del parche
@@ -251,10 +273,11 @@ float3 sharp(Texture2D T, float2 p) {
     float2 c = floor(p - 0.5) + 0.5, f = p - c;
     float2 w0 = f * (-0.5 + f * (1 - 0.5 * f)), w1 = 1 + f * f * (1.5 * f - 2.5), w2 = f * (0.5 + f * (2 - 1.5 * f)), w3 = f * f * (0.5 * f - 0.5);
     float2 w12 = w1 + w2, m = (c + w2 / w12) / size, a = (c - 1) / size, b = (c + 2) / size;
-    float4 r = float4(enc(T.SampleLevel(S, m, 0).rgb), 1) * w12.x * w12.y
-             + float4(enc(T.SampleLevel(S, float2(m.x, a.y), 0).rgb), 1) * w12.x * w0.y + float4(enc(T.SampleLevel(S, float2(a.x, m.y), 0).rgb), 1) * w0.x * w12.y
-             + float4(enc(T.SampleLevel(S, float2(b.x, m.y), 0).rgb), 1) * w3.x * w12.y + float4(enc(T.SampleLevel(S, float2(m.x, b.y), 0).rgb), 1) * w12.x * w3.y;
-    return max(r.rgb / r.a, HDR == 2 ? min(enc(T.SampleLevel(S, m, 0).rgb), 0) : 0); // en scRGB un negativo es un color más vivo, no un error
+    float3 mid = T.SampleLevel(S, m, 0).rgb;
+    float4 r = float4(mid, 1) * w12.x * w12.y
+             + float4(T.SampleLevel(S, float2(m.x, a.y), 0).rgb, 1) * w12.x * w0.y + float4(T.SampleLevel(S, float2(a.x, m.y), 0).rgb, 1) * w0.x * w12.y
+             + float4(T.SampleLevel(S, float2(b.x, m.y), 0).rgb, 1) * w3.x * w12.y + float4(T.SampleLevel(S, float2(m.x, b.y), 0).rgb, 1) * w12.x * w3.y;
+    return enc(max(r.rgb / r.a, HDR == 2 ? min(mid, 0) : 0)); // en scRGB un negativo es un color más vivo, no un error
 }
 
 // HUD: píxeles pegados a la pantalla que el flujo arrastraría con el fondo. Letras y líneas finas pesan menos
@@ -266,28 +289,29 @@ float far(float3 a, float3 b) { float3 d = abs(a - b); return max(d.r, max(d.g, 
     if (opt <= 0) { OutL[id.xy] = 0; return; }
     float2 p = id.xy + 0.5;
     static const float2 R[8] = { {-2,0}, {2,0}, {0,-2}, {0,2}, {-12,-12}, {12,-12}, {-12,12}, {12,12} };
-    float3 a = enc(T0[id.xy].rgb), z = enc(T1[id.xy].rgb);
+    // Con todo el entorno casi parado no hay nada que proteger. Comprobar flujo antes evita leer T0/T1 en fondos quietos.
+    float fast2 = 0; float2 v = 0; // el movimiento más rápido del entorno: el del fondo si esto es HUD
+    [unroll] for (uint j = 0; j < 4; j++) { float2 f = flowLin(F0, p + R[j] * 16); float d2 = dot(f, f); if (d2 > fast2) { fast2 = d2; v = f; } }
+    if (fast2 <= 4) { OutL[id.xy] = 0; return; }
+    float fast = sqrt(fast2);
+    float3 a = encHud(T0[id.xy].rgb), z = encHud(T1[id.xy].rgb);
     float still = far(a, z);
-    if (HDR == 0 && still >= 0.4 * opt) { OutL[id.xy] = 0; return; } // en SDR g <= 1: el primer factor ya sería 0
-    // Con todo el entorno casi parado no hay nada que proteger. El flujo propio no vale: sobre un HUD grande ya es cero.
-    float fast = 0; float2 v = 0; // el movimiento más rápido del entorno: el del fondo si esto es HUD
-    [unroll] for (uint j = 0; j < 4; j++) { float2 f = flowLin(F0, p + R[j] * 16); if (length(f) > fast) { fast = length(f); v = f; } }
-    if (fast <= 2) { OutL[id.xy] = 0; return; }
-    float ida = far(a, enc(T1.SampleLevel(S, (p + flowLin(F0, p)) / size, 0).rgb)), vuelta = far(z, enc(T0.SampleLevel(S, (p + flowLin(F1, p)) / size, 0).rgb)), moved = min(ida, vuelta);
+    if (HDR < 2 && still >= (HDR == 1 ? 0.4 * PQ : 0.4) * opt) { OutL[id.xy] = 0; return; }
+    float ida = far(a, encHud(T1.SampleLevel(S, (p + flowLin(F0, p)) / size, 0).rgb)), vuelta = far(z, encHud(T0.SampleLevel(S, (p + flowLin(F1, p)) / size, 0).rgb)), moved = min(ida, vuelta);
     if (still > moved + 0.01) { OutL[id.xy] = 0; return; }
     float g = 0; // contraste con el mismo vecino en los dos cuadros: si cambia de lado, es algo fino que pasa por aquí
     [unroll] for (uint i = 0; i < 4; i++) {
         float2 q = (p + R[i]) / size; // con enteros, el compilador de Wine lee otro vecino
-        g = max(g, min(far(a, enc(T0.SampleLevel(S, q, 0).rgb)), far(z, enc(T1.SampleLevel(S, q, 0).rgb))));
+        g = max(g, min(far(a, encHud(T0.SampleLevel(S, q, 0).rgb)), far(z, encHud(T1.SampleLevel(S, q, 0).rgb))));
     }
     // A 12 px se ve el interior de barras y letras gruesas, pero solo aporta si ni el flujo local ni el del entorno explican el píxel.
     float hi = max(ida, vuelta);
     if (hi > still + 0.03) {
-        float otro = min(hi, far(enc(T0.SampleLevel(S, (p - v / 2) / size, 0).rgb), enc(T1.SampleLevel(S, (p + v / 2) / size, 0).rgb)));
+        float otro = min(hi, far(encHud(T0.SampleLevel(S, (p - v / 2) / size, 0).rgb), encHud(T1.SampleLevel(S, (p + v / 2) / size, 0).rgb)));
         float w12 = saturate((otro - still) / 0.03 - 1);
         if (w12 > 0) [unroll] for (uint i = 4; i < 8; i++) {
             float2 q = (p + R[i]) / size;
-            g = max(g, min(far(a, enc(T0.SampleLevel(S, q, 0).rgb)), far(z, enc(T1.SampleLevel(S, q, 0).rgb))) * w12);
+            g = max(g, min(far(a, encHud(T0.SampleLevel(S, q, 0).rgb)), far(z, encHud(T1.SampleLevel(S, q, 0).rgb))) * w12);
         }
     }
     OutL[id.xy] = saturate(2 - still / (0.2 * opt * g + 1e-4)) * saturate((g - still) * opt / 0.06 - 0.5) * saturate(fast / 2 - 1);
@@ -326,11 +350,10 @@ float far(float3 a, float3 b) { float3 d = abs(a - b); return max(d.r, max(d.g, 
     if (F0[uint2(0, 0)].x >= CUT * 0.99) { OutC[id.xy] = float4(t < 0.5 ? T0[id.xy].rgb : T1[id.xy].rgb, 1); return; }
 
     static const float2 D[5] = { {-1.5,-1.5}, {1.5,-1.5}, {-1.5,1.5}, {1.5,1.5}, {0,0} };
-    float2 f = flowLin(F0, p), b = -flowLin(F1, p);
-    bool good = false; float4 acc = 0, sum[3]; float2 done[3]; uint i, j; // lo ya calculado: los 2 primeros y el último distinto
-    [unroll] for (i = 0; i < 3; i++) { done[i] = 1e9; sum[i] = 0; }
     float hud = M[id.xy]; float3 fijo = hud > 0 ? lerp(enc(T0[id.xy].rgb), enc(T1[id.xy].rgb), t) : 0;
     if (hud > 0.99) { OutC[id.xy] = float4(dec(fijo), 1); return; }
+    bool good = false; float4 acc = 0, sum[3]; float2 done[3]; uint i, j; // lo ya calculado: los 2 primeros y el último distinto
+    [unroll] for (i = 0; i < 3; i++) { done[i] = 1e9; sum[i] = 0; }
     float4 lay = L[uint2(p * cells()) / 2] * (size / lumaSize).xyxy;
     if (any(lay != 0)) {
         float2 bg = lay.xy, v = lay.zw, a = p - t * v, z = p + (1 - t) * v; float3 e = 0;
@@ -357,8 +380,8 @@ float far(float3 a, float3 b) { float3 d = abs(a - b); return max(d.r, max(d.g, 
         if (good) break; // el primero encaja en color y en los dos flujos: probar más cuesta el doble y no se ve
         if (opt && i > 1 && i < 10) continue;
         float2 v = 0; // el último: quieto (HUD)
-        if (i == 0) v = flowLin(F0, p - t * f);
-        else if (i == 1) v = -flowLin(F1, p + (1 - t) * b);
+        if (i == 0) v = flowLin(F0, p - t * flowLin(F0, p));
+        else if (i == 1) v = -flowLin(F1, p - (1 - t) * flowLin(F1, p));
         else if (i < 6) v = flowNear(F0, p + 2 * D[i - 2]);
         else if (i < 10) v = -flowNear(F1, p + 2 * D[i - 6]);
         bool dup = false;
