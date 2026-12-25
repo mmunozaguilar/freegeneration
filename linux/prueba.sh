@@ -441,6 +441,8 @@ void fill(double fps, double goal, double jit, double refresh) {
 int main() {
     for (double fps : { 50, 60, 88, 100, 134, 150, 165 }) { fill(fps, 176.4, 0, 0); fill(fps, 176.4, 0.1, 0); fill(fps, 176.4, 0, 1000 / 180.0); }
     fill(134, 141, 0.05, 0);
+    const double hz180 = 1000 / 180.0;
+    assert(lowLatencyGap(hz180, hz180) == hz180 && lowLatencyGap(1000 / 90.0, hz180) > hz180 && lowLatencyGap(1000 / 90.0, hz180) < 1000 / 90.0 && lowLatencyGap(4, hz180) == 4 && lowLatencyGap(10, 0) == 6.7); // baja latencia en Windows
     assert(!fillGaps(1, true) && fillGaps(1.1, false) && fillGaps(1.03, true) && !fillGaps(1.03, false));
     for (int M = 2; M <= 4; M++) for (double base : { 8.0, 12.5, 16.7, 25.0 }) {
         assert(smooth(base, 0, 0, M, 0) < base / M * 1.01);                    // parejo sigue parejo

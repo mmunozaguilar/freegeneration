@@ -747,8 +747,8 @@ struct Engine {
 
         // Extrapolación experimental (t=1.0 inmediato, luego t=1+k/M) y modo clásico (normal o baja latencia VRR).
         while (step < steps) {
-            const double paceScale = usingLowLatency ? 0.67 : 1.0;
-            const INT64 target100 = base + (INT64)(dt100 * step / steps * paceScale);
+            const double gap100 = usingLowLatency ? lowLatencyGap(dt100 / steps, monitorHz > 1.0 ? 1e7 / monitorHz : 0.0) : dt100 / steps;
+            const INT64 target100 = base + (INT64)(gap100 * step);
             if (!waitUntil(target100)) return S_OK;
             const float t = usingExtrapolate
                 ? (step == 0 ? 1.0f : 1.0f + (float)step / steps)

@@ -73,6 +73,9 @@ inline int adaptiveMultiplier(double ratio, int current) {
 // FG_Adaptive=2: ¿le faltan cuadros al juego para llegar al objetivo? Con margen, para no entrar y salir cuando va justo.
 inline bool fillGaps(double ratio, bool on) { return ratio > (on ? 1.02 : 1.05); }
 
+// FG_Low_Latency en Windows: separación entre cuadros. Más corta, pero nunca menos de un refresco (caerían dos en el mismo y uno se perdería) ni más que el paso normal.
+inline double lowLatencyGap(double step, double refresh) { return std::min(step, std::max(step * 0.67, refresh)); }
+
 // FG_Smooth: las imágenes salen a paso fijo aunque los cuadros del juego lleguen a destiempo, y cada una se calcula para el instante en que se verá.
 // Todo en ms, con el origen que quiera quien llama.
 struct Smoother {
