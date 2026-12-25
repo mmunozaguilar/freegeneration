@@ -1014,24 +1014,27 @@ static void portalSetupShortcuts() {
         return;
     }
 
-    // 2. BindShortcuts con id "toggle", descripción y preferred_trigger "CTRL+ALT+s"
+    // 2. BindShortcuts con ids "toggle" (Ctrl+Alt+S) y "hud" (Ctrl+Alt+O)
     tok = nextTok();
     msg = dbus_message_new_method_call("org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop", "org.freedesktop.portal.GlobalShortcuts", "BindShortcuts");
     if (!msg) { portalCloseHandle(portalShortcutsSession); return; }
     const char* sess = portalShortcutsSession.c_str();
-    const char* scId = "toggle";
     const char* parent = "";
     DBusMessageIter scArr, scStruct, scDict;
     dbus_message_iter_init_append(msg, &it);
     dbus_message_iter_append_basic(&it, DBUS_TYPE_OBJECT_PATH, &sess);
     dbus_message_iter_open_container(&it, DBUS_TYPE_ARRAY, "(sa{sv})", &scArr);
-    dbus_message_iter_open_container(&scArr, DBUS_TYPE_STRUCT, nullptr, &scStruct);
-    dbus_message_iter_append_basic(&scStruct, DBUS_TYPE_STRING, &scId);
-    dbus_message_iter_open_container(&scStruct, DBUS_TYPE_ARRAY, "{sv}", &scDict);
-    portalAddDictStr(&scDict, "description", "Encender o apagar freegeneration");
-    portalAddDictStr(&scDict, "preferred_trigger", "CTRL+ALT+s");
-    dbus_message_iter_close_container(&scStruct, &scDict);
-    dbus_message_iter_close_container(&scArr, &scStruct);
+    auto addShortcut = [&](const char* scId, const char* desc, const char* trigger) {
+        dbus_message_iter_open_container(&scArr, DBUS_TYPE_STRUCT, nullptr, &scStruct);
+        dbus_message_iter_append_basic(&scStruct, DBUS_TYPE_STRING, &scId);
+        dbus_message_iter_open_container(&scStruct, DBUS_TYPE_ARRAY, "{sv}", &scDict);
+        portalAddDictStr(&scDict, "description", desc);
+        portalAddDictStr(&scDict, "preferred_trigger", trigger);
+        dbus_message_iter_close_container(&scStruct, &scDict);
+        dbus_message_iter_close_container(&scArr, &scStruct);
+    };
+    addShortcut("toggle", "Encender o apagar freegeneration", "CTRL+ALT+s");
+    addShortcut("hud", "Abrir menú HUD de freegeneration", "CTRL+ALT+o");
     dbus_message_iter_close_container(&it, &scArr);
     dbus_message_iter_append_basic(&it, DBUS_TYPE_STRING, &parent);
     dbus_message_iter_open_container(&it, DBUS_TYPE_ARRAY, "{sv}", &dict);
@@ -1039,7 +1042,7 @@ static void portalSetupShortcuts() {
     dbus_message_iter_close_container(&it, &dict);
     code = 2;
     if (!portalCall(msg, tok, 30000, code, nullptr, nullptr, false) || code != 0) {
-        LOG("atajo global Ctrl+Alt+S no vinculado (%s); continuando sin él", code == 1 ? "cancelado" : "rechazado");
+        LOG("atajos globales no vinculados (%s); continuando sin ellos", code == 1 ? "cancelado" : "rechazado");
         portalCloseHandle(portalShortcutsSession);
         return;
     }
@@ -1047,14 +1050,37 @@ static void portalSetupShortcuts() {
     DBusError err; dbus_error_init(&err);
     dbus_bus_add_match(portalConn, PORTAL_GS_MATCH, &err);
     if (dbus_error_is_set(&err)) {
-        LOG("atajo global Ctrl+Alt+S: no se pudo suscribir a Activated (%s); continuando sin él", err.message ? err.message : "dbus");
+        LOG("atajos globales: no se pudo suscribir a Activated (%s); continuando sin ellos", err.message ? err.message : "dbus");
         dbus_error_free(&err);
         portalCloseHandle(portalShortcutsSession);
         return;
     }
     portalShortcutsMatch = true;
     dbus_connection_flush(portalConn);
-    LOG("atajo global registrado vía portal (Ctrl+Alt+S para pausar/reanudar)");
+    LOG("atajos globales registrados vía portal (Ctrl+Alt+S pausar/reanudar, Ctrl+Alt+O HUD)");
+}
+
+static void portalLaunchHud() {
+    pid_t pid = fork();
+    if (pid < 0) { LOG("atajo global HUD: no se pudo crear proceso"); return; }
+    if (pid == 0) {
+        pid_t grand = fork();
+        if (grand == 0) {
+            setsid();
+            int devnull = open("/dev/null", O_RDWR | O_CLOEXEC);
+            if (devnull >= 0) { dup2(devnull, 0); dup2(devnull, 1); dup2(devnull, 2); if (devnull > 2) close(devnull); }
+            const char* home = getenv("HOME");
+            if (home && home[0]) {
+                std::string localBin = std::string(home) + "/.local/bin/freegeneration";
+                if (!access(localBin.c_str(), X_OK)) execl(localBin.c_str(), localBin.c_str(), "hud", nullptr);
+            }
+            execlp("freegeneration", "freegeneration", "hud", nullptr);
+            _exit(127);
+        }
+        _exit(0);
+    }
+    int status = 0;
+    waitpid(pid, &status, 0);
 }
 
 static void portalShortcutsDispatch() {
@@ -1069,10 +1095,14 @@ static void portalShortcutsDispatch() {
                 if (dbus_message_iter_next(&it) && dbus_message_iter_get_arg_type(&it) == DBUS_TYPE_STRING)
                     dbus_message_iter_get_basic(&it, &id);
             }
-            if (sess && id && portalShortcutsSession == sess && !strcmp(id, "toggle")) {
-                portalPaused = !portalPaused;
-                if (portalPaused) { hide(); LOG("interpolación pausada (Ctrl+Alt+S)"); }
-                else LOG("interpolación reanudada (Ctrl+Alt+S)");
+            if (sess && id && portalShortcutsSession == sess) {
+                if (!strcmp(id, "toggle")) {
+                    portalPaused = !portalPaused;
+                    if (portalPaused) { hide(); LOG("interpolación pausada (Ctrl+Alt+S)"); }
+                    else LOG("interpolación reanudada (Ctrl+Alt+S)");
+                } else if (!strcmp(id, "hud")) {
+                    portalLaunchHud();
+                }
             }
         }
         dbus_message_unref(m);

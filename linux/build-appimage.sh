@@ -21,9 +21,9 @@ mkdir -p \
   "$APPDIR/usr/share/icons/hicolor/256x256/apps"
 
 install -m755 "$BUILD/cmake/fuera" "$BUILD/cmake/libfreegeneration_capa.so" "$APPDIR/usr/lib/freegeneration/"
-install -m644 "$SRC/ventana.py" "$SRC/ventana.qml" "$SRC"/escala/LICENCIA-*.txt "$APPDIR/usr/lib/freegeneration/"
+install -m644 "$SRC/ventana.py" "$SRC/ventana.qml" "$SRC/hud.qml" "$SRC"/escala/LICENCIA-*.txt "$APPDIR/usr/lib/freegeneration/"
 install -m755 "$SRC/freegeneration" "$APPDIR/usr/bin/freegeneration"
-install -m644 "$SRC/freegeneration.desktop.in" "$SRC/freegeneration-ajustes.desktop.in" "$SRC/freegeneration.json.in" "$APPDIR/usr/share/freegeneration/"
+install -m644 "$SRC/freegeneration.desktop.in" "$SRC/freegeneration-ajustes.desktop.in" "$SRC/freegeneration-hud.desktop.in" "$SRC/freegeneration.json.in" "$APPDIR/usr/share/freegeneration/"
 install -m644 "$SRC/freegeneration.svg" "$APPDIR/freegeneration.svg"
 install -m644 "$SRC/freegeneration.svg" "$APPDIR/usr/share/icons/hicolor/256x256/apps/freegeneration.svg"
 # Icono PNG 256x256 para .DirIcon (lo exige appimagetool)
@@ -46,6 +46,7 @@ sha256sum \
   "$APPDIR/usr/lib/freegeneration/libfreegeneration_capa.so" \
   "$APPDIR/usr/lib/freegeneration/ventana.py" \
   "$APPDIR/usr/lib/freegeneration/ventana.qml" \
+  "$APPDIR/usr/lib/freegeneration/hud.qml" \
   "$APPDIR/usr/bin/freegeneration" | awk '{print $1}' | sha256sum | awk '{print $1}' > "$APPDIR/usr/share/freegeneration/version"
 
 cat > "$APPDIR/freegeneration.desktop" <<'EOF'
@@ -68,7 +69,9 @@ LIB="$HOME/.local/lib/freegeneration"
 BIN="$HOME/.local/bin/freegeneration"
 APP="$HOME/.local/share/applications/freegeneration.desktop"
 MENU="$HOME/.local/share/applications/freegeneration-ajustes.desktop"
+HUDMENU="$HOME/.local/share/applications/freegeneration-hud.desktop"
 KEY="$HOME/.local/share/kglobalaccel/freegeneration.desktop"
+HUDKEY="$HOME/.local/share/kglobalaccel/freegeneration-hud.desktop"
 CAPA="$HOME/.local/share/vulkan/implicit_layer.d/freegeneration.json"
 ICON="$HOME/.local/share/icons/hicolor/scalable/apps/freegeneration.svg"
 VER="$(cat "$HERE/usr/share/freegeneration/version")"
@@ -85,12 +88,14 @@ instalar() {
   fi
   mkdir -p "$LIB" "$(dirname "$BIN")" "$(dirname "$APP")" "$(dirname "$KEY")" "$(dirname "$CAPA")" "$(dirname "$ICON")"
   install -m755 "$HERE/usr/lib/freegeneration/fuera" "$HERE/usr/lib/freegeneration/libfreegeneration_capa.so" "$LIB/"
-  install -m644 "$HERE/usr/lib/freegeneration/ventana.py" "$HERE/usr/lib/freegeneration/ventana.qml" "$HERE/usr/lib/freegeneration"/LICENCIA-*.txt "$LIB/"
+  install -m644 "$HERE/usr/lib/freegeneration/ventana.py" "$HERE/usr/lib/freegeneration/ventana.qml" "$HERE/usr/lib/freegeneration/hud.qml" "$HERE/usr/lib/freegeneration"/LICENCIA-*.txt "$LIB/"
   install -m755 "$HERE/usr/bin/freegeneration" "$BIN"
   install -m644 "$HERE/freegeneration.svg" "$ICON"
   sed "s|@BIN@|$BIN|g" "$HERE/usr/share/freegeneration/freegeneration-ajustes.desktop.in" > "$MENU"
+  sed "s|@BIN@|$BIN|g" "$HERE/usr/share/freegeneration/freegeneration-hud.desktop.in" > "$HUDMENU"
   sed "s|@LIB@|$LIB|g" "$HERE/usr/share/freegeneration/freegeneration.desktop.in" > "$APP"
   cp "$APP" "$KEY"
+  cp "$HUDMENU" "$HUDKEY"
   sed "s|@LIB@|$LIB/libfreegeneration_capa.so|g" "$HERE/usr/share/freegeneration/freegeneration.json.in" > "$CAPA"
   printf '%s\n' "$VER" > "$LIB/.appimage-version"
   kbuildsycoca6 --noincremental >/dev/null 2>&1 || true
@@ -101,8 +106,9 @@ quitar() {
     echo "freegeneration: está en marcha; cierre el juego (o Ctrl+Alt+S) antes de quitar." >&2
     exit 1
   fi
-  rm -rf "$LIB" "$BIN" "$APP" "$KEY" "$MENU" "$CAPA" "$ICON"
+  rm -rf "$LIB" "$BIN" "$APP" "$KEY" "$MENU" "$HUDMENU" "$HUDKEY" "$CAPA" "$ICON"
   soltar freegeneration
+  soltar freegeneration-hud
   echo "Quitado. Los perfiles siguen en ~/.config/freegeneration."
 }
 

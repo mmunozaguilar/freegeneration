@@ -1,0 +1,502 @@
+import QtQuick
+import QtQuick.Controls.Basic
+
+// Menú HUD flotante compacto estilo OptiScaler: se abre/cierra con Ctrl+Alt+O, Insert o Escape.
+Window {
+    id: win
+    readonly property var p: backend.profile
+    readonly property var game: backend.game
+    readonly property var colors: game.colors
+    readonly property color base: colors.base
+    readonly property color raised: colors.raised
+    readonly property color line: colors.line
+    readonly property color accent: colors.accent
+    readonly property color ink: colors.text
+    readonly property color soft: colors.soft
+    readonly property bool isLive: backend.live.key !== "" && backend.live.key === game.key
+    readonly property bool isPaused: backend.paused
+
+    title: "freegeneration HUD"
+    width: 360
+    height: Math.min(580, Math.max(500, content.implicitHeight + 28))
+    minimumWidth: 340
+    minimumHeight: 480
+    x: 24
+    y: 24
+    visible: true
+    color: "transparent"
+    flags: Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool
+
+    Shortcut { sequence: "Insert"; context: Qt.ApplicationShortcut; onActivated: win.close() }
+    Shortcut { sequence: "Escape"; context: Qt.ApplicationShortcut; onActivated: win.close() }
+
+    // ------------------------------------------------------------ controles
+
+    component Chip: AbstractButton {
+        id: chip
+        property bool active
+        implicitHeight: 30
+        padding: 0
+        focusPolicy: Qt.TabFocus
+        background: Rectangle {
+            radius: 6
+            color: chip.active ? win.accent : (chip.hovered || chip.down ? Qt.lighter(win.raised, 1.25) : win.raised)
+            border.width: chip.visualFocus ? 2 : 1
+            border.color: chip.visualFocus ? win.ink : (chip.active ? win.accent : Qt.rgba(win.line.r, win.line.g, win.line.b, 0.5))
+        }
+        contentItem: Text {
+            text: chip.text
+            color: chip.active ? win.base : win.ink
+            font.pixelSize: 12
+            font.weight: chip.active ? Font.Bold : Font.DemiBold
+            horizontalAlignment: Text.AlignHCenter
+            verticalAlignment: Text.AlignVCenter
+        }
+    }
+
+    component HudSwitch: Switch {
+        id: sw
+        property string key
+        checked: (win.p[key] ?? 0) === 1
+        onToggled: backend.set(key, checked ? 1 : 0)
+        leftPadding: 0
+        rightPadding: 0
+        topPadding: 2
+        bottomPadding: 2
+        spacing: 10
+        width: parent ? parent.width : 300
+        indicator: Rectangle {
+            x: sw.width - width
+            y: Math.round((sw.height - height) / 2)
+            width: 36
+            height: 20
+            radius: 10
+            color: sw.checked ? win.accent : win.raised
+            border.width: sw.visualFocus ? 2 : (sw.checked ? 0 : 1)
+            border.color: sw.visualFocus ? win.ink : win.line
+            Rectangle {
+                x: sw.checked ? parent.width - width - 3 : 3
+                y: Math.round((parent.height - height) / 2)
+                width: 14
+                height: 14
+                radius: 7
+                color: sw.checked ? win.base : win.soft
+                Behavior on x { NumberAnimation { duration: 100 } }
+            }
+        }
+        contentItem: Text {
+            text: sw.text
+            color: win.ink
+            font.pixelSize: 13
+            verticalAlignment: Text.AlignVCenter
+            rightPadding: 44
+        }
+    }
+
+    component HudSlider: Column {
+        id: hs
+        property string key
+        property string label
+        property real from: 0
+        spacing: 3
+        width: parent ? parent.width : 300
+        Item {
+            width: parent.width
+            height: 18
+            Text {
+                text: hs.label
+                color: win.ink
+                font.pixelSize: 12
+                anchors.verticalCenter: parent.verticalCenter
+            }
+            Text {
+                text: Math.round(slider.value * 100) + " %"
+                color: win.accent
+                font.pixelSize: 12
+                font.weight: Font.DemiBold
+                anchors.right: parent.right
+                anchors.verticalCenter: parent.verticalCenter
+            }
+        }
+        Slider {
+            id: slider
+            width: parent.width
+            height: 22
+            leftPadding: 0
+            rightPadding: 0
+            topPadding: 0
+            bottomPadding: 0
+            from: hs.from
+            to: 1
+            stepSize: 0.05
+            value: win.p[hs.key] ?? 0.5
+            onMoved: backend.set(hs.key, value)
+            background: Rectangle {
+                y: Math.round((slider.height - height) / 2)
+                width: slider.width
+                height: 4
+                radius: 2
+                color: win.raised
+                Rectangle {
+                    width: slider.visualPosition * parent.width
+                    height: parent.height
+                    radius: 2
+                    color: win.accent
+                }
+            }
+            handle: Rectangle {
+                x: slider.visualPosition * (slider.width - width)
+                y: Math.round((slider.height - height) / 2)
+                width: 14
+                height: 14
+                radius: 7
+                color: slider.pressed ? win.accent : win.ink
+                border.width: slider.visualFocus ? 2 : 1
+                border.color: slider.visualFocus ? win.accent : win.base
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ panel
+
+    Rectangle {
+        id: panel
+        anchors.fill: parent
+        radius: 12
+        color: Qt.rgba(win.base.r, win.base.g, win.base.b, 0.90)
+        border.width: 1
+        border.color: Qt.rgba(win.accent.r, win.accent.g, win.accent.b, 0.55)
+        clip: true
+
+        Flickable {
+            anchors.fill: parent
+            anchors.margins: 14
+            contentWidth: width
+            contentHeight: content.implicitHeight
+            clip: true
+            boundsBehavior: Flickable.StopAtBounds
+
+            Column {
+                id: content
+                width: parent.width
+                spacing: 10
+
+                // Cabecera arrastrable
+                Item {
+                    id: header
+                    width: parent.width
+                    height: 44
+
+                    DragHandler {
+                        target: null
+                        onActiveChanged: if (active) win.startSystemMove()
+                    }
+
+                    Column {
+                        anchors.left: parent.left
+                        anchors.right: closeBtn.left
+                        anchors.rightMargin: 8
+                        anchors.verticalCenter: parent.verticalCenter
+                        spacing: 2
+
+                        Text {
+                            width: parent.width
+                            text: win.game.name || "freegeneration"
+                            color: win.ink
+                            font.pixelSize: 16
+                            font.weight: Font.Bold
+                            elide: Text.ElideRight
+                        }
+
+                        Row {
+                            spacing: 6
+                            Rectangle {
+                                width: 8
+                                height: 8
+                                radius: 4
+                                anchors.verticalCenter: parent.verticalCenter
+                                color: win.isPaused ? "#f5a524" : (win.isLive && backend.live.fps ? win.accent : win.soft)
+                            }
+                            Text {
+                                text: win.isPaused
+                                    ? "Pausado"
+                                    : (win.isLive && backend.live.fps === "apagado"
+                                        ? "Pausado"
+                                        : (win.isLive && backend.live.fps
+                                            ? "En pantalla: " + backend.live.fps
+                                            : "En espera"))
+                                color: win.isPaused ? "#f5a524" : (win.isLive && backend.live.fps ? win.accent : win.soft)
+                                font.pixelSize: 12
+                                font.weight: Font.DemiBold
+                            }
+                        }
+                    }
+
+                    AbstractButton {
+                        id: closeBtn
+                        anchors.right: parent.right
+                        anchors.verticalCenter: parent.verticalCenter
+                        width: 28
+                        height: 28
+                        onClicked: win.close()
+                        Accessible.name: "Cerrar HUD"
+                        background: Rectangle {
+                            radius: 6
+                            color: closeBtn.hovered || closeBtn.down ? "#c42b1c" : Qt.rgba(win.raised.r, win.raised.g, win.raised.b, 0.7)
+                        }
+                        contentItem: Text {
+                            text: "×"
+                            color: win.ink
+                            font.pixelSize: 18
+                            horizontalAlignment: Text.AlignHCenter
+                            verticalAlignment: Text.AlignVCenter
+                        }
+                    }
+                }
+
+                // Separador sutil
+                Rectangle {
+                    width: parent.width
+                    height: 1
+                    color: Qt.rgba(win.line.r, win.line.g, win.line.b, 0.35)
+                }
+
+                // Botón grande Pausar / Reanudar
+                AbstractButton {
+                    id: pauseBtn
+                    width: parent.width
+                    height: 38
+                    onClicked: backend.togglePause()
+                    background: Rectangle {
+                        radius: 8
+                        color: win.isPaused ? win.accent : (pauseBtn.hovered || pauseBtn.down ? Qt.lighter(win.raised, 1.25) : win.raised)
+                        border.width: 1
+                        border.color: pauseBtn.visualFocus ? win.ink : (win.isPaused ? win.accent : Qt.rgba(win.accent.r, win.accent.g, win.accent.b, 0.55))
+                    }
+                    contentItem: Text {
+                        text: win.isPaused ? "Reanudar interpolación" : "Pausar interpolación"
+                        color: win.isPaused ? win.base : win.ink
+                        font.pixelSize: 13
+                        font.weight: Font.Bold
+                        horizontalAlignment: Text.AlignHCenter
+                        verticalAlignment: Text.AlignVCenter
+                    }
+                }
+
+                // Multiplicador
+                Column {
+                    width: parent.width
+                    spacing: 5
+                    Text { text: "Multiplicador"; color: win.soft; font.pixelSize: 11; font.weight: Font.DemiBold }
+                    Row {
+                        id: multRow
+                        width: parent.width
+                        spacing: 6
+                        Repeater {
+                            model: [
+                                { label: "1x", m: 1, auto: false },
+                                { label: "2x", m: 2, auto: false },
+                                { label: "3x", m: 3, auto: false },
+                                { label: "4x", m: 4, auto: false },
+                                { label: "Auto", m: 0, auto: true }
+                            ]
+                            Chip {
+                                required property var modelData
+                                width: Math.floor((multRow.width - 24) / 5)
+                                text: modelData.label
+                                active: modelData.auto
+                                    ? (win.p.FG_ADAPTIVE ?? 0) > 0
+                                    : (win.p.FG_ADAPTIVE ?? 0) === 0 && (win.p.FG_MULTIPLIER ?? 2) === modelData.m
+                                onClicked: {
+                                    if (modelData.auto) {
+                                        backend.set("FG_ADAPTIVE", (win.p.FG_ADAPTIVE ?? 0) > 0 ? win.p.FG_ADAPTIVE : 1)
+                                    } else {
+                                        backend.set("FG_MULTIPLIER", modelData.m)
+                                        backend.set("FG_ADAPTIVE", 0)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Modo adaptativo + Objetivo FPS
+                Column {
+                    width: parent.width
+                    spacing: 5
+                    Text { text: "Modo adaptativo"; color: win.soft; font.pixelSize: 11; font.weight: Font.DemiBold }
+                    Row {
+                        id: adaptRow
+                        width: parent.width
+                        spacing: 6
+                        Repeater {
+                            model: ["Fijo", "Adaptativo", "Rellenar"]
+                            Chip {
+                                required property int index
+                                required property string modelData
+                                width: Math.floor((adaptRow.width - 12) / 3)
+                                text: modelData
+                                active: (win.p.FG_ADAPTIVE ?? 0) === index
+                                onClicked: backend.set("FG_ADAPTIVE", index)
+                            }
+                        }
+                    }
+                    Item {
+                        width: parent.width
+                        height: 30
+                        visible: (win.p.FG_ADAPTIVE ?? 0) > 0
+                        Text {
+                            text: "Objetivo FPS"
+                            color: win.ink
+                            font.pixelSize: 12
+                            anchors.verticalCenter: parent.verticalCenter
+                        }
+                        Row {
+                            anchors.right: parent.right
+                            anchors.verticalCenter: parent.verticalCenter
+                            spacing: 4
+                            Chip {
+                                width: 28; height: 26; text: "−"
+                                enabled: (win.p.FG_TARGET_FPS ?? 0) > 0
+                                opacity: enabled ? 1 : 0.4
+                                onClicked: backend.set("FG_TARGET_FPS", Math.max(0, (win.p.FG_TARGET_FPS ?? 0) - 5))
+                            }
+                            TextField {
+                                id: targetField
+                                width: 68; height: 26
+                                leftPadding: 4; rightPadding: 4; topPadding: 0; bottomPadding: 0
+                                horizontalAlignment: TextInput.AlignHCenter
+                                verticalAlignment: TextInput.AlignVCenter
+                                color: win.ink
+                                font.pixelSize: 12
+                                font.weight: Font.DemiBold
+                                selectByMouse: true
+                                inputMethodHints: Qt.ImhDigitsOnly
+                                validator: RegularExpressionValidator { regularExpression: /\d{0,4}|\D*/ }
+                                text: {
+                                    const v = win.p.FG_TARGET_FPS ?? 0
+                                    if (activeFocus) return v ? String(v) : ""
+                                    return v ? v + " fps" : "Auto"
+                                }
+                                background: Rectangle {
+                                    radius: 5
+                                    color: win.raised
+                                    border.width: targetField.activeFocus ? 1 : 1
+                                    border.color: targetField.activeFocus ? win.accent : Qt.rgba(win.line.r, win.line.g, win.line.b, 0.5)
+                                }
+                                onEditingFinished: {
+                                    const parsed = parseInt(text) || 0
+                                    backend.set("FG_TARGET_FPS", Math.max(0, Math.min(1000, parsed)))
+                                    focus = false
+                                }
+                            }
+                            Chip {
+                                width: 28; height: 26; text: "+"
+                                onClicked: {
+                                    const cur = win.p.FG_TARGET_FPS ?? 0
+                                    backend.set("FG_TARGET_FPS", Math.min(1000, cur ? cur + 5 : 120))
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Toggles rápidos
+                Column {
+                    width: parent.width
+                    spacing: 2
+                    HudSwitch { key: "FG_PERFORMANCE"; text: "Gastar menos GPU" }
+                    HudSwitch { key: "FG_SMOOTH"; text: "Suavizar" }
+                }
+
+                // Sliders
+                Column {
+                    width: parent.width
+                    spacing: 8
+                    HudSlider { key: "FG_FLOW_SCALE"; label: "Flujo"; from: 0.25 }
+                    HudSlider { key: "FG_UI_THRESHOLD"; label: "Protección HUD"; from: 0 }
+                }
+
+                // Escalado
+                Column {
+                    width: parent.width
+                    spacing: 5
+                    opacity: (win.p.FG_INSIDE ?? 0) === 1 ? 0.5 : 1
+                    enabled: (win.p.FG_INSIDE ?? 0) === 0
+                    Text { text: "Agrandar"; color: win.soft; font.pixelSize: 11; font.weight: Font.DemiBold }
+                    Row {
+                        id: scaleRow
+                        width: parent.width
+                        spacing: 6
+                        Repeater {
+                            model: ["No", "Rápido", "Calidad"]
+                            Chip {
+                                required property int index
+                                required property string modelData
+                                width: Math.floor((scaleRow.width - 12) / 3)
+                                text: modelData
+                                active: (win.p.FG_SCALE ?? 0) === index
+                                onClicked: backend.set("FG_SCALE", index)
+                            }
+                        }
+                    }
+                }
+
+                // Log
+                HudSwitch { key: "FG_LOG"; text: "Log" }
+
+                // Mensaje breve si existe
+                Text {
+                    visible: backend.message !== ""
+                    width: parent.width
+                    text: backend.message
+                    color: win.soft
+                    font.pixelSize: 11
+                    wrapMode: Text.Wrap
+                    maximumLineCount: 2
+                    elide: Text.ElideRight
+                }
+
+                // Separador inferior
+                Rectangle {
+                    width: parent.width
+                    height: 1
+                    color: Qt.rgba(win.line.r, win.line.g, win.line.b, 0.35)
+                }
+
+                // Enlaces compactos
+                Item {
+                    width: parent.width
+                    height: 24
+                    AbstractButton {
+                        id: fullLink
+                        anchors.left: parent.left
+                        anchors.verticalCenter: parent.verticalCenter
+                        leftPadding: 0; rightPadding: 0; topPadding: 0; bottomPadding: 0
+                        onClicked: backend.openFull()
+                        contentItem: Text {
+                            text: "Abrir ventana completa"
+                            color: fullLink.hovered ? win.ink : win.accent
+                            font.pixelSize: 12
+                            font.weight: Font.DemiBold
+                        }
+                        background: Item {}
+                    }
+                    AbstractButton {
+                        id: closeLink
+                        anchors.right: parent.right
+                        anchors.verticalCenter: parent.verticalCenter
+                        leftPadding: 0; rightPadding: 0; topPadding: 0; bottomPadding: 0
+                        onClicked: win.close()
+                        contentItem: Text {
+                            text: "Cerrar (Esc / Insert)"
+                            color: closeLink.hovered ? win.ink : win.soft
+                            font.pixelSize: 11
+                        }
+                        background: Item {}
+                    }
+                }
+            }
+        }
+    }
+}

@@ -60,6 +60,7 @@ package() {
   install -Dm755 "${build}/libfreegeneration_capa.so" "${libdir}/libfreegeneration_capa.so"
   install -Dm644 "${src}/linux/ventana.py" "${libdir}/ventana.py"
   install -Dm644 "${src}/linux/ventana.qml" "${libdir}/ventana.qml"
+  install -Dm644 "${src}/linux/hud.qml" "${libdir}/hud.qml"
 
   # Ajustar rutas de usuario (~/.local) a instalación de sistema (/usr) sin parchear el código fuente
   sed -i \
@@ -91,9 +92,14 @@ package() {
       -e 's|^Icon=.*|Icon=freegeneration|' \
       "${src}/linux/freegeneration-ajustes.desktop.in" \
       > "${pkgdir}/usr/share/applications/freegeneration-ajustes.desktop"
+  sed -e 's|@BIN@|/usr/bin/freegeneration|g' \
+      -e 's|^Icon=.*|Icon=freegeneration|' \
+      "${src}/linux/freegeneration-hud.desktop.in" \
+      > "${pkgdir}/usr/share/applications/freegeneration-hud.desktop"
   chmod 644 \
     "${pkgdir}/usr/share/applications/freegeneration.desktop" \
-    "${pkgdir}/usr/share/applications/freegeneration-ajustes.desktop"
+    "${pkgdir}/usr/share/applications/freegeneration-ajustes.desktop" \
+    "${pkgdir}/usr/share/applications/freegeneration-hud.desktop"
 
   install -Dm644 "${src}/linux/freegeneration.svg" \
     "${pkgdir}/usr/share/icons/hicolor/scalable/apps/freegeneration.svg"

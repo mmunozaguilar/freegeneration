@@ -3,6 +3,7 @@
 # FG_X=valor … freegeneration             cambia solo esos ajustes, también con el juego abierto. Sin nada: los enseña.
 # freegeneration N [programa…]            atajo de FG_Multiplier=N.
 # freegeneration ventana                 abre la ventana de ajustes, con un perfil por juego. Lo que diga la línea de Steam manda sobre el perfil.
+# freegeneration hud [--in-game]         abre o cierra el menú HUD flotante (con --in-game o sin entorno gráfico, alterna ~/.cache/freegeneration/hud-toggle).
 # freegeneration freesync                 activa o desactiva apagar FreeSync mientras interpola (lo devuelve al apagar). Viene desactivado.
 # Al abrir un programa se enciende solo cuando su ventana lleva unos 2 s delante; Ctrl+Alt+S apaga y enciende. Si el programa usa MangoHud (MANGOHUD=1): le añade los fps en pantalla y, si nadie puso fps_limit,
 # limita el juego a Hz de la pantalla principal (o FG_Target_FPS) / FG_Multiplier (con FG_Adaptive=1, siempre / 2; con 2, sin límite por fuera). Todo por variables: no edita MangoHud.conf.
@@ -66,7 +67,18 @@ case "$1" in
     if [ -e "$d/freesync" ]; then rm "$d/freesync" && echo "No se tocará FreeSync."; else : > "$d/freesync" && echo "Se apagará FreeSync mientras interpola y se devolverá al apagar. Vale desde el próximo encendido."; fi; exit ;;
   anticheat) examen "$2" "$3"; exit ;; # lo pregunta la ventana
   ventana) exec python3 "$HOME/.local/lib/freegeneration/ventana.py" ;;
-  -h|--help) echo "$uso"; exit ;;
+  hud)
+    shift
+    if [ "${1:-}" = "--in-game" ] || [ "${FG_HUD_INGAME:-}" = 1 ] || { [ -z "${DISPLAY:-}" ] && [ -z "${WAYLAND_DISPLAY:-}" ]; }; then
+      : > "$d/hud-toggle"
+      exit $?
+    fi
+    if [ -f "$HOME/.local/lib/freegeneration/ventana.py" ] && python3 -c 'import PyQt6.QtQuick' 2>/dev/null; then
+      exec python3 "$HOME/.local/lib/freegeneration/ventana.py" --hud
+    fi
+    : > "$d/hud-toggle"
+    exit $? ;;
+  -h|--help) echo "$uso"; echo; echo "Comandos: ventana | hud [--in-game] | freesync | anticheat | N [programa...]"; exit ;;
   *[!0-9]*|'') ;;
   *) n=$1; shift ;;
 esac
