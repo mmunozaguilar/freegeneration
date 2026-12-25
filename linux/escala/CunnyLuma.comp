@@ -2,6 +2,7 @@
 #extension GL_GOOGLE_include_directive : require
 #extension GL_EXT_shader_16bit_storage : enable
 #extension GL_EXT_shader_explicit_arithmetic_types : enable
+layout(constant_id=0) const uint HDR=0u; // 0 = SDR, 1 = HDR10 (PQ BT.2020), 2 = scRGB (lineal, 1 = 80 nits)
 layout(push_constant) uniform P { vec4 tam; }; // entrada y salida en píxeles
 #define IW tam.x
 #define IH tam.y
@@ -9,5 +10,18 @@ layout(push_constant) uniform P { vec4 tam; }; // entrada y salida en píxeles
 #define OH tam.w
 layout(set=0,binding=0) uniform writeonly image2D dst;
 layout(set=0,binding=1) uniform sampler2D src;
+vec3 encL(vec3 c){
+ if(HDR==2u){
+  vec3 a=sqrt(min(abs(c),vec3(125.0))*(80.0/203.0));
+  vec3 t=a/(a+1.0);
+  return uintBitsToFloat(floatBitsToUint(t)|(floatBitsToUint(c)&0x80000000u));
+ }
+ return c;
+}
 layout(local_size_x=8,local_size_y=8) in;
-void main(){ivec2 p=ivec2(gl_GlobalInvocationID.xy);imageStore(dst,p,vec4(dot(texelFetch(src,p,0).rgb,vec3(.2126,.7152,.0722))));}
+void main(){
+ ivec2 p=ivec2(gl_GlobalInvocationID.xy);
+ if(p.x>=int(IW)||p.y>=int(IH))return;
+ vec3 w=HDR==1u?vec3(.2627,.6780,.0593):vec3(.2126,.7152,.0722);
+ imageStore(dst,p,vec4(dot(encL(texelFetch(src,p,0).rgb),w)));
+}

@@ -527,7 +527,7 @@ static void build() {
     for (auto& s : slot) s = { newCmd(), newFence() };
     for (auto& b : ring) b = { newCmd(), newSem(), newFence() };
     screenW = W; screenH = H;
-    if (scaleUsed && home && !curHdr) {
+    if (scaleUsed && home) {
         // Resolución física real del monitor (rotada si procede); si falta, se estima desde el tamaño lógico de la ventana.
         const int outW = (home->rot & 1) ? home->physH : home->physW, outH = (home->rot & 1) ? home->physW : home->physH;
         const uint32_t tgtW = outW > 0 && home->w > 0 ? std::lround(outW * (layerW / (double)home->w)) : std::lround(layerW * (W / (double)homeW));
@@ -539,10 +539,10 @@ static void build() {
             const bool quality = scaleUsed == 2 && fit > 1.3 && float16; // la red dobla la imagen: para agrandar poco no compensa
             if (scaleUsed == 2 && !quality) LOG("FG_Scale: va con «rapido», %s", float16 ? "agranda menos de 1,3 veces" : "la GPU no puede con «calidad»");
             up.reset(new Escala);
-            VK(up->init(f, dev, mp, curFmt, quality, W, H, upW, upH));
-            LOG("agranda %ux%u a %ux%u, %s", W, H, upW, upH, quality ? "calidad" : "rápido");
+            VK(up->init(f, dev, mp, curFmt, quality, W, H, upW, upH, curHdr));
+            LOG("agranda %ux%u a %ux%u, %s%s", W, H, upW, upH, quality ? "calidad" : "rápido", curHdr == 1 ? ", HDR10" : curHdr == 2 ? ", scRGB" : "");
         } else LOG("FG_Scale: el juego ya llena la pantalla, no hay nada que agrandar. Póngalo en una ventana sin bordes y más pequeña");
-    } else if (scaleUsed && curHdr) LOG("FG_Scale: desactivado en HDR por fuera");
+    }
     begin(slot[0].c); ip->prepare(slot[0].c); if (up) up->prepare(slot[0].c); submit(slot[0].c, VK_NULL_HANDLE, VK_NULL_HANDLE, slot[0].done); wait(slot[0].done);
 
     uint32_t pmN = 0; vkGetPhysicalDeviceSurfacePresentModesKHR(pd, vkSurf, &pmN, nullptr);
@@ -707,7 +707,7 @@ static const spa_pod* enumFormat(spa_pod_builder& b, const std::vector<uint32_t>
     return (spa_pod*)spa_pod_builder_pop(&b, &fo);
 }
 
-static bool portalStreaming;
+static bool portalStreaming, portalPaused;
 static const pw_stream_events streamL = [] {
     pw_stream_events e{}; e.version = PW_VERSION_STREAM_EVENTS;
     e.state_changed = [](void*, pw_stream_state, pw_stream_state s, const char* err) {
@@ -767,7 +767,7 @@ static const pw_stream_events streamL = [] {
             last = b;
         }
         if (!last) return;
-        const bool ok = portalMode ? (swap && ip && !restarting) : (target && active(*target) && target->w == homeW && target->hh == homeH);
+        const bool ok = portalMode ? (swap && ip && !restarting && !portalPaused) : (target && active(*target) && target->w == homeW && target->hh == homeH);
         if (ok) onFrame(last);
         pw_stream_queue_buffer(stream, last);
     };
@@ -811,8 +811,11 @@ static void capture(uint32_t node, int pwFd = -1) {
 
 static DBusConnection* portalConn;
 static std::string portalSession;
+static std::string portalShortcutsSession;
+static bool portalShortcutsMatch;
 static int portalPwFd = -1;
 static uint32_t portalSeq;
+static constexpr const char* PORTAL_GS_MATCH = "type='signal',interface='org.freedesktop.portal.GlobalShortcuts',member='Activated',path='/org/freedesktop/portal/desktop'";
 
 static void portalAddDictStr(DBusMessageIter* dict, const char* key, const char* val) {
     DBusMessageIter entry, var;
@@ -872,12 +875,15 @@ static uint32_t portalPropU32(const char* prop, uint32_t fallback) {
     return out;
 }
 
-static bool portalWaitResponse(const std::string& reqPath, const std::string& altPath, int timeoutMs, dbus_uint32_t& code, std::string* outSession, uint32_t* outNode) {
+static bool portalWaitResponse(const std::string& reqPath, const std::string& altPath, int timeoutMs, dbus_uint32_t& code, std::string* outSession, uint32_t* outNode, bool fatal = true) {
     const int64_t deadline = timeoutMs > 0 ? now() + int64_t(timeoutMs) * 1'000'000 : 0;
     for (;;) {
         if (stopReq) return false;
         if (gamePid > 0 && kill(gamePid, 0) && errno == ESRCH) return false;
-        if (deadline && now() > deadline) die("el portal de escritorio no respondió a tiempo");
+        if (deadline && now() > deadline) {
+            if (fatal) die("el portal de escritorio no respondió a tiempo");
+            return false;
+        }
         while (DBusMessage* m = dbus_connection_pop_message(portalConn)) {
             if (dbus_message_is_signal(m, "org.freedesktop.portal.Request", "Response")) {
                 const char* p = dbus_message_get_path(m);
@@ -885,7 +891,8 @@ static bool portalWaitResponse(const std::string& reqPath, const std::string& al
                     DBusMessageIter it, dict;
                     if (!dbus_message_iter_init(m, &it) || dbus_message_iter_get_arg_type(&it) != DBUS_TYPE_UINT32) {
                         dbus_message_unref(m);
-                        die("respuesta inválida del portal ScreenCast");
+                        if (fatal) die("respuesta inválida del portal ScreenCast");
+                        return false;
                     }
                     dbus_message_iter_get_basic(&it, &code);
                     if (dbus_message_iter_next(&it) && dbus_message_iter_get_arg_type(&it) == DBUS_TYPE_ARRAY) {
@@ -898,9 +905,10 @@ static bool portalWaitResponse(const std::string& reqPath, const std::string& al
                                 dbus_message_iter_get_basic(&entry, &k);
                                 if (k && dbus_message_iter_next(&entry) && dbus_message_iter_get_arg_type(&entry) == DBUS_TYPE_VARIANT) {
                                     dbus_message_iter_recurse(&entry, &var);
-                                    if (outSession && !strcmp(k, "session_handle") && dbus_message_iter_get_arg_type(&var) == DBUS_TYPE_STRING) {
+                                    const int vt = dbus_message_iter_get_arg_type(&var);
+                                    if (outSession && !strcmp(k, "session_handle") && (vt == DBUS_TYPE_STRING || vt == DBUS_TYPE_OBJECT_PATH)) {
                                         const char* s = nullptr; dbus_message_iter_get_basic(&var, &s); if (s) *outSession = s;
-                                    } else if (outNode && !strcmp(k, "streams") && dbus_message_iter_get_arg_type(&var) == DBUS_TYPE_ARRAY) {
+                                    } else if (outNode && !strcmp(k, "streams") && vt == DBUS_TYPE_ARRAY) {
                                         DBusMessageIter arr, st;
                                         dbus_message_iter_recurse(&var, &arr);
                                         if (dbus_message_iter_get_arg_type(&arr) == DBUS_TYPE_STRUCT) {
@@ -925,7 +933,7 @@ static bool portalWaitResponse(const std::string& reqPath, const std::string& al
     }
 }
 
-static bool portalCall(DBusMessage* msg, const std::string& token, int timeoutMs, dbus_uint32_t& code, std::string* outSession, uint32_t* outNode) {
+static bool portalCall(DBusMessage* msg, const std::string& token, int timeoutMs, dbus_uint32_t& code, std::string* outSession, uint32_t* outNode, bool fatal = true) {
     const std::string expected = "/org/freedesktop/portal/desktop/request/" + portalSenderToken(portalConn) + "/" + token;
     std::string match = "type='signal',interface='org.freedesktop.portal.Request',path='" + expected + "'";
     DBusError err; dbus_error_init(&err);
@@ -934,7 +942,8 @@ static bool portalCall(DBusMessage* msg, const std::string& token, int timeoutMs
         std::string e = err.message ? err.message : "dbus add_match";
         dbus_error_free(&err);
         dbus_message_unref(msg);
-        die("portal D-Bus: %s", e.c_str());
+        if (fatal) die("portal D-Bus: %s", e.c_str());
+        return false;
     }
     dbus_connection_flush(portalConn);
     DBusMessage* rep = dbus_connection_send_with_reply_and_block(portalConn, msg, 10000, &err);
@@ -943,7 +952,8 @@ static bool portalCall(DBusMessage* msg, const std::string& token, int timeoutMs
         std::string e = err.message ? err.message : "sin respuesta";
         dbus_error_free(&err);
         dbus_bus_remove_match(portalConn, match.c_str(), nullptr);
-        die("portal ScreenCast: %s", e.c_str());
+        if (fatal) die("portal ScreenCast: %s", e.c_str());
+        return false;
     }
     const char* realPath = nullptr;
     std::string altPath, altMatch;
@@ -955,23 +965,117 @@ static bool portalCall(DBusMessage* msg, const std::string& token, int timeoutMs
     }
     dbus_error_free(&err);
     dbus_message_unref(rep);
-    const bool got = portalWaitResponse(expected, altPath, timeoutMs, code, outSession, outNode);
+    const bool got = portalWaitResponse(expected, altPath, timeoutMs, code, outSession, outNode, fatal);
     dbus_bus_remove_match(portalConn, match.c_str(), nullptr);
     if (!altMatch.empty()) dbus_bus_remove_match(portalConn, altMatch.c_str(), nullptr);
     dbus_connection_flush(portalConn);
     return got;
 }
 
+static void portalCloseHandle(std::string& handle) {
+    if (!portalConn || handle.empty()) return;
+    if (DBusMessage* msg = dbus_message_new_method_call("org.freedesktop.portal.Desktop", handle.c_str(), "org.freedesktop.portal.Session", "Close")) {
+        dbus_connection_send(portalConn, msg, nullptr);
+        dbus_message_unref(msg);
+        dbus_connection_flush(portalConn);
+    }
+    handle.clear();
+}
+
 static void portalCloseSession() {
     if (portalPwFd >= 0) { close(portalPwFd); portalPwFd = -1; }
     if (!portalConn) return;
-    if (!portalSession.empty()) {
-        if (DBusMessage* msg = dbus_message_new_method_call("org.freedesktop.portal.Desktop", portalSession.c_str(), "org.freedesktop.portal.Session", "Close")) {
-            dbus_connection_send(portalConn, msg, nullptr);
-            dbus_message_unref(msg);
-            dbus_connection_flush(portalConn);
+    if (portalShortcutsMatch) {
+        dbus_bus_remove_match(portalConn, PORTAL_GS_MATCH, nullptr);
+        portalShortcutsMatch = false;
+    }
+    portalCloseHandle(portalShortcutsSession);
+    portalCloseHandle(portalSession);
+}
+
+static void portalSetupShortcuts() {
+    if (!portalConn) return;
+    auto nextTok = [] { return "fg_gs_" + std::to_string(getpid()) + "_" + std::to_string(++portalSeq); };
+    dbus_uint32_t code = 2;
+
+    // 1. CreateSession en org.freedesktop.portal.GlobalShortcuts (opcional, no fatal)
+    std::string tok = nextTok(), sessTok = nextTok();
+    DBusMessage* msg = dbus_message_new_method_call("org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop", "org.freedesktop.portal.GlobalShortcuts", "CreateSession");
+    if (!msg) return;
+    DBusMessageIter it, dict;
+    dbus_message_iter_init_append(msg, &it);
+    dbus_message_iter_open_container(&it, DBUS_TYPE_ARRAY, "{sv}", &dict);
+    portalAddDictStr(&dict, "handle_token", tok.c_str());
+    portalAddDictStr(&dict, "session_handle_token", sessTok.c_str());
+    dbus_message_iter_close_container(&it, &dict);
+    if (!portalCall(msg, tok, 5000, code, &portalShortcutsSession, nullptr, false) || code != 0 || portalShortcutsSession.empty()) {
+        LOG("atajo global Ctrl+Alt+S no disponible en este escritorio; continuando sin él");
+        portalShortcutsSession.clear();
+        return;
+    }
+
+    // 2. BindShortcuts con id "toggle", descripción y preferred_trigger "CTRL+ALT+s"
+    tok = nextTok();
+    msg = dbus_message_new_method_call("org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop", "org.freedesktop.portal.GlobalShortcuts", "BindShortcuts");
+    if (!msg) { portalCloseHandle(portalShortcutsSession); return; }
+    const char* sess = portalShortcutsSession.c_str();
+    const char* scId = "toggle";
+    const char* parent = "";
+    DBusMessageIter scArr, scStruct, scDict;
+    dbus_message_iter_init_append(msg, &it);
+    dbus_message_iter_append_basic(&it, DBUS_TYPE_OBJECT_PATH, &sess);
+    dbus_message_iter_open_container(&it, DBUS_TYPE_ARRAY, "(sa{sv})", &scArr);
+    dbus_message_iter_open_container(&scArr, DBUS_TYPE_STRUCT, nullptr, &scStruct);
+    dbus_message_iter_append_basic(&scStruct, DBUS_TYPE_STRING, &scId);
+    dbus_message_iter_open_container(&scStruct, DBUS_TYPE_ARRAY, "{sv}", &scDict);
+    portalAddDictStr(&scDict, "description", "Encender o apagar freegeneration");
+    portalAddDictStr(&scDict, "preferred_trigger", "CTRL+ALT+s");
+    dbus_message_iter_close_container(&scStruct, &scDict);
+    dbus_message_iter_close_container(&scArr, &scStruct);
+    dbus_message_iter_close_container(&it, &scArr);
+    dbus_message_iter_append_basic(&it, DBUS_TYPE_STRING, &parent);
+    dbus_message_iter_open_container(&it, DBUS_TYPE_ARRAY, "{sv}", &dict);
+    portalAddDictStr(&dict, "handle_token", tok.c_str());
+    dbus_message_iter_close_container(&it, &dict);
+    code = 2;
+    if (!portalCall(msg, tok, 30000, code, nullptr, nullptr, false) || code != 0) {
+        LOG("atajo global Ctrl+Alt+S no vinculado (%s); continuando sin él", code == 1 ? "cancelado" : "rechazado");
+        portalCloseHandle(portalShortcutsSession);
+        return;
+    }
+
+    DBusError err; dbus_error_init(&err);
+    dbus_bus_add_match(portalConn, PORTAL_GS_MATCH, &err);
+    if (dbus_error_is_set(&err)) {
+        LOG("atajo global Ctrl+Alt+S: no se pudo suscribir a Activated (%s); continuando sin él", err.message ? err.message : "dbus");
+        dbus_error_free(&err);
+        portalCloseHandle(portalShortcutsSession);
+        return;
+    }
+    portalShortcutsMatch = true;
+    dbus_connection_flush(portalConn);
+    LOG("atajo global registrado vía portal (Ctrl+Alt+S para pausar/reanudar)");
+}
+
+static void portalShortcutsDispatch() {
+    if (!portalConn || portalShortcutsSession.empty()) return;
+    dbus_connection_read_write(portalConn, 0);
+    while (DBusMessage* m = dbus_connection_pop_message(portalConn)) {
+        if (dbus_message_is_signal(m, "org.freedesktop.portal.GlobalShortcuts", "Activated")) {
+            const char* sess = nullptr; const char* id = nullptr;
+            DBusMessageIter it;
+            if (dbus_message_iter_init(m, &it) && dbus_message_iter_get_arg_type(&it) == DBUS_TYPE_OBJECT_PATH) {
+                dbus_message_iter_get_basic(&it, &sess);
+                if (dbus_message_iter_next(&it) && dbus_message_iter_get_arg_type(&it) == DBUS_TYPE_STRING)
+                    dbus_message_iter_get_basic(&it, &id);
+            }
+            if (sess && id && portalShortcutsSession == sess && !strcmp(id, "toggle")) {
+                portalPaused = !portalPaused;
+                if (portalPaused) { hide(); LOG("interpolación pausada (Ctrl+Alt+S)"); }
+                else LOG("interpolación reanudada (Ctrl+Alt+S)");
+            }
         }
-        portalSession.clear();
+        dbus_message_unref(m);
     }
 }
 
@@ -1221,6 +1325,7 @@ int main(int argc, char** argv) { // sin argumentos: el atajo; «--juego PID»: 
         for (int s : { SIGINT, SIGTERM, SIGHUP }) signal(s, [](int) { stopReq = 1; });
         LOG("sin protocolos nativos de KWin: usando XDG Desktop Portal (ScreenCast)");
         if (!portalSetup(portalNode, pwFd)) portalQuit(STOPPED);
+        portalSetupShortcuts();
         if (!outputs.empty()) home = &outputs.front();
         unlink(cache("fallo").c_str());
     }
@@ -1264,6 +1369,15 @@ int main(int argc, char** argv) { // sin argumentos: el atajo; «--juego PID»: 
         if (m & (SPA_IO_ERR | SPA_IO_HUP)) { if (portalMode) portalQuit(STOPPED); exit(0); }
         if (wl_display_prepare_read(dpy) == 0) wl_display_read_events(dpy);
     }, nullptr);
+    if (portalMode && !portalShortcutsSession.empty() && portalConn) {
+        int dbusFd = -1;
+        if (dbus_connection_get_unix_fd(portalConn, &dbusFd) && dbusFd >= 0) {
+            pw_loop_add_io(loop, dbusFd, SPA_IO_IN, false, [](void*, int, uint32_t) { portalShortcutsDispatch(); }, nullptr);
+        } else {
+            timespec t{ 0, 200'000'000 };
+            pw_loop_update_timer(loop, pw_loop_add_timer(loop, [](void*, uint64_t) { portalShortcutsDispatch(); }, nullptr), &t, &t, false);
+        }
+    }
     if (settings().inside || (portalMode && game > 0)) { // la capa puede despertar más tarde o el juego cerrarse en modo portal
         timespec s{ 1, 0 };
         pw_loop_update_timer(loop, pw_loop_add_timer(loop, [](void*, uint64_t) {
@@ -1276,6 +1390,7 @@ int main(int argc, char** argv) { // sin argumentos: el atajo; «--juego PID»: 
             if (portalMode) portalQuit(STOPPED);
             die("KWin cerró la conexión: %d", wl_display_get_error(dpy));
         }
+        if (portalMode && !portalShortcutsSession.empty()) portalShortcutsDispatch();
         wl_display_flush(dpy);
         pw_loop_iterate(loop, -1);
     }

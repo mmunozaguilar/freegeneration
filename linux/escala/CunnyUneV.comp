@@ -1,5 +1,6 @@
 #version 460
 // Pasada vertical separable (Lanczos2 1D) sobre luminancia CuNNy + Catmull-Rom 5-tap para croma.
+layout(constant_id=0) const uint HDR=0u; // 0 = SDR, 1 = HDR10 (PQ BT.2020), 2 = scRGB (lineal, 1 = 80 nits)
 layout(push_constant) uniform P { vec4 tam; }; // entrada y salida en píxeles
 #define IW tam.x
 #define IH tam.y
@@ -10,14 +11,32 @@ layout(set=0,binding=1) uniform sampler2D src;
 layout(set=0,binding=2) uniform sampler2D lumH;
 #define R 2.
 float L(float x){x=abs(x);if(x<1e-4)return 1.;if(x>=R)return 0.;x*=3.14159265;return R*sin(x)*sin(x/R)/(x*x);}
+vec3 encL(vec3 c){
+ if(HDR==2u){
+  vec3 a=sqrt(min(abs(c),vec3(125.0))*(80.0/203.0));
+  vec3 t=a/(a+1.0);
+  return uintBitsToFloat(floatBitsToUint(t)|(floatBitsToUint(c)&0x80000000u));
+ }
+ return c;
+}
+vec3 decL(vec3 t){
+ if(HDR==2u){
+  vec3 a=min(abs(t),vec3(0.92));
+  vec3 u=a/max(vec3(1.0)-a,vec3(1e-4));
+  vec3 v=u*u*(203.0/80.0);
+  return uintBitsToFloat(floatBitsToUint(v)|(floatBitsToUint(t)&0x80000000u));
+ }
+ return t;
+}
 vec3 sharp5(sampler2D t,vec2 uv){
  vec2 s=vec2(IW,IH),p=uv*s,c=floor(p-.5)+.5,f=p-c;
  vec2 w0=f*(-.5+f*(1.-.5*f)),w1=1.+f*f*(1.5*f-2.5),w2=f*(.5+f*(2.-1.5*f)),w3=f*f*(.5*f-.5);
  vec2 w12=w1+w2,m=(c+w2/w12)/s,a=(c-1.)/s,b=(c+2.)/s;
- vec4 r=vec4(textureLod(t,m,0.).rgb,1.)*w12.x*w12.y
-       +vec4(textureLod(t,vec2(m.x,a.y),0.).rgb,1.)*w12.x*w0.y+vec4(textureLod(t,vec2(a.x,m.y),0.).rgb,1.)*w0.x*w12.y
-       +vec4(textureLod(t,vec2(b.x,m.y),0.).rgb,1.)*w3.x*w12.y+vec4(textureLod(t,vec2(m.x,b.y),0.).rgb,1.)*w12.x*w3.y;
- return max(r.rgb/r.a,0.);
+ vec4 r=vec4(encL(textureLod(t,m,0.).rgb),1.)*w12.x*w12.y
+       +vec4(encL(textureLod(t,vec2(m.x,a.y),0.).rgb),1.)*w12.x*w0.y+vec4(encL(textureLod(t,vec2(a.x,m.y),0.).rgb),1.)*w0.x*w12.y
+       +vec4(encL(textureLod(t,vec2(b.x,m.y),0.).rgb),1.)*w3.x*w12.y+vec4(encL(textureLod(t,vec2(m.x,b.y),0.).rgb),1.)*w12.x*w3.y;
+ vec3 res=r.rgb/r.a;
+ return HDR==2u?res:max(res,0.);
 }
 layout(local_size_x=8,local_size_y=8) in;
 void main(){
@@ -27,5 +46,8 @@ void main(){
  float a=0.,w=0.;
  for(int y=1-n;y<=n;y++){float c=L((float(b+y)-q)/k);a+=c*texelFetch(lumH,ivec2(p.x,clamp(b+y,0,hi)),0).r;w+=c;}
  vec2 uv=(vec2(p)+.5)/vec2(OW,OH); vec3 col=sharp5(src,uv); float yv=a/w;
- imageStore(dst,p,vec4(clamp(col+yv-dot(col,vec3(.2126,.7152,.0722)),0,1),1));
+ vec3 lw=HDR==1u?vec3(.2627,.6780,.0593):vec3(.2126,.7152,.0722);
+ vec3 outc=decL(col+yv-dot(col,lw));
+ if(HDR==0u)outc=clamp(outc,0.,1.);
+ imageStore(dst,p,vec4(outc,1));
 }

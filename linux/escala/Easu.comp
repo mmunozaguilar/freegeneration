@@ -2,6 +2,7 @@
 #extension GL_GOOGLE_include_directive : require
 #extension GL_EXT_shader_16bit_storage : enable
 #extension GL_EXT_shader_explicit_arithmetic_types : enable
+layout(constant_id=0) const uint HDR=0u; // 0 = SDR, 1 = HDR10 (PQ), 2 = scRGB (lineal, 1 = 80 nits)
 layout(push_constant) uniform P { vec4 tam; }; // entrada y salida en píxeles
 #define IW tam.x
 #define IH tam.y
@@ -9,11 +10,31 @@ layout(push_constant) uniform P { vec4 tam; }; // entrada y salida en píxeles
 #define OH tam.w
 layout(set=0,binding=0) uniform writeonly image2D dst;
 layout(set=0,binding=1) uniform sampler2D src;
+const float PQ=1.72;
+vec4 encL(vec4 c){
+ if(HDR==1u)return c*PQ;
+ if(HDR==2u)return uintBitsToFloat(floatBitsToUint(sqrt(min(abs(c),vec4(125.0))*(80.0/203.0)))|(floatBitsToUint(c)&0x80000000u));
+ return c;
+}
+vec3 decL(vec3 c){
+ if(HDR==1u)return c/PQ;
+ if(HDR==2u)return c*abs(c)*(203.0/80.0);
+ return c;
+}
 #define A_GPU 1
 #define A_GLSL 1
 #include "ffx_a.h"
 #define FSR_EASU_F 1
-vec4 FsrEasuRF(vec2 p){return textureGather(src,p,0);}vec4 FsrEasuGF(vec2 p){return textureGather(src,p,1);}vec4 FsrEasuBF(vec2 p){return textureGather(src,p,2);}
+vec4 FsrEasuRF(vec2 p){return encL(textureGather(src,p,0));}
+vec4 FsrEasuGF(vec2 p){return encL(textureGather(src,p,1));}
+vec4 FsrEasuBF(vec2 p){return encL(textureGather(src,p,2));}
 #include "ffx_fsr1.h"
 layout(local_size_x=8,local_size_y=8) in;
-void main(){uvec4 a,b,c,d;FsrEasuCon(a,b,c,d,IW,IH,IW,IH,OW,OH);vec3 r;FsrEasuF(r,gl_GlobalInvocationID.xy,a,b,c,d);imageStore(dst,ivec2(gl_GlobalInvocationID.xy),vec4(r,1));}
+void main(){
+ if(gl_GlobalInvocationID.x>=uint(OW)||gl_GlobalInvocationID.y>=uint(OH))return;
+ uvec4 a,b,c,d;FsrEasuCon(a,b,c,d,IW,IH,IW,IH,OW,OH);
+ vec3 r;FsrEasuF(r,gl_GlobalInvocationID.xy,a,b,c,d);
+ r=decL(r);
+ if(HDR==0u)r=clamp(r,0.0,1.0);
+ imageStore(dst,ivec2(gl_GlobalInvocationID.xy),vec4(r,1.0));
+}
