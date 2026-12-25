@@ -76,11 +76,16 @@ ApplicationWindow {
         id: toggle
         property string key
         property string note
+        property string tip: ""
         property bool inverted
         property int on: 1
         property int off: 0
         checked: (win.p[key] === on) !== inverted
         onToggled: backend.set(key, checked !== inverted ? on : off)
+        hoverEnabled: true
+        ToolTip.visible: toggle.hovered && toggle.tip !== ""
+        ToolTip.text: toggle.tip
+        ToolTip.delay: 400
         padding: 0; spacing: 12 * win.u
         Accessible.name: text; Accessible.description: note
         indicator: Rectangle {
@@ -525,6 +530,19 @@ ApplicationWindow {
                             }
                         }
                     }
+                }
+                Toggle {
+                    width: parent.width; key: "FG_LOW_LATENCY"
+                    text: "Baja latencia (VRR)"
+                    note: "Suelta antes el cuadro real (y usa tearing/menos cola por fuera). Ideal en monitores con VRR/FreeSync; sin efecto con Suavizar, Rellenar o Extrapolación."
+                    tip: "Reduce la retención del cuadro real y solicita presentación asíncrona por fuera (wp_tearing_control_v1). Recomendado en monitores VRR."
+                    opacity: win.p.FG_SMOOTH || win.p.FG_EXTRAPOLATE || win.p.FG_ADAPTIVE === 2 ? 0.55 : 1
+                }
+                Toggle {
+                    width: parent.width; key: "FG_EXTRAPOLATE"
+                    text: "Extrapolación (experimental)"
+                    note: "Muestra el cuadro real al instante y proyecta hacia adelante (t > 1). Latencia mínima, pero con más artefactos en bordes, desoclusiones y giros rápidos."
+                    tip: "No espera al siguiente cuadro del juego. Tiene prioridad sobre Suavizar y Baja latencia, a cambio de más artefactos visuales que la interpolación normal."
                 }
                 Toggle { width: parent.width; key: "FG_MANGOHUD"; text: "Abrir con MangoHud" }
                 Toggle { width: parent.width; key: "FG_FREESYNC"; inverted: true; enabled: !win.p.FG_INSIDE; text: "Apagar FreeSync al interpolar"; note: "Solo por fuera." }

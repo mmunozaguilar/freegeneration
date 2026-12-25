@@ -18,7 +18,7 @@ Window {
 
     title: "freegeneration HUD"
     width: 360
-    height: Math.min(580, Math.max(500, content.implicitHeight + 28))
+    height: Math.min(680, Math.max(520, content.implicitHeight + 28))
     minimumWidth: 340
     minimumHeight: 480
     x: 24
@@ -57,8 +57,14 @@ Window {
     component HudSwitch: Switch {
         id: sw
         property string key
+        property string note: ""
+        property string tip: ""
         checked: (win.p[key] ?? 0) === 1
         onToggled: backend.set(key, checked ? 1 : 0)
+        hoverEnabled: true
+        ToolTip.visible: sw.hovered && sw.tip !== ""
+        ToolTip.text: sw.tip
+        ToolTip.delay: 350
         leftPadding: 0
         rightPadding: 0
         topPadding: 2
@@ -84,12 +90,24 @@ Window {
                 Behavior on x { NumberAnimation { duration: 100 } }
             }
         }
-        contentItem: Text {
-            text: sw.text
-            color: win.ink
-            font.pixelSize: 13
-            verticalAlignment: Text.AlignVCenter
+        contentItem: Column {
+            spacing: 1
             rightPadding: 44
+            Text {
+                width: parent.width - parent.rightPadding
+                text: sw.text
+                color: win.ink
+                font.pixelSize: 13
+                elide: Text.ElideRight
+            }
+            Text {
+                visible: sw.note !== ""
+                width: parent.width - parent.rightPadding
+                text: sw.note
+                color: win.soft
+                font.pixelSize: 10
+                wrapMode: Text.Wrap
+            }
         }
     }
 
@@ -404,9 +422,26 @@ Window {
                 // Toggles rápidos
                 Column {
                     width: parent.width
-                    spacing: 2
+                    spacing: 4
                     HudSwitch { key: "FG_PERFORMANCE"; text: "Gastar menos GPU" }
-                    HudSwitch { key: "FG_SMOOTH"; text: "Suavizar" }
+                    HudSwitch {
+                        key: "FG_SMOOTH"
+                        text: "Suavizar"
+                        opacity: (win.p.FG_EXTRAPOLATE ?? 0) === 1 ? 0.55 : 1
+                    }
+                    HudSwitch {
+                        key: "FG_LOW_LATENCY"
+                        text: "Baja latencia (VRR)"
+                        note: "Suelta antes el cuadro real / tearing por fuera (ideal VRR)"
+                        tip: "Reduce la retención del cuadro real (y usa tearing/menos cola por fuera). Ideal en pantallas VRR/FreeSync; sin efecto con Suavizar o Extrapolación."
+                        opacity: (win.p.FG_SMOOTH ?? 0) === 1 || (win.p.FG_EXTRAPOLATE ?? 0) === 1 || (win.p.FG_ADAPTIVE ?? 0) === 2 ? 0.55 : 1
+                    }
+                    HudSwitch {
+                        key: "FG_EXTRAPOLATE"
+                        text: "Extrapolación (experimental)"
+                        note: "Latencia mínima; más artefactos en bordes y giros rápidos"
+                        tip: "Muestra el cuadro real al instante y proyecta hacia adelante (t > 1). Menor latencia posible a cambio de más artefactos en bordes y desoclusiones."
+                    }
                 }
 
                 // Sliders
