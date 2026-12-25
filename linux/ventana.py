@@ -29,6 +29,7 @@ TIPS = {
     "FG_LOW_LATENCY": "Enseña antes el cuadro real, así el mando responde antes. A cambio la imagen puede salir cortada en horizontal, salvo en pantallas con VRR o FreeSync. Por dentro hace menos con Suavizar, Rellenar o Extrapolación.",
     "FG_EXTRAPOLATE": "Adivina el cuadro siguiente en vez de esperarlo: es lo que menos retraso añade, pero deja más fallos en los bordes y al girar rápido. Anula Suavizar.",
     "FG_FLOW_SCALE": "Con cuánto detalle se mira el movimiento. Más alto sigue mejor lo fino y gasta más GPU; más bajo ahorra. Al cambiarlo se reinicia un instante.",
+    "FG_SHARPEN": "Añade nitidez (RCAS de FidelityFX) sin cambiar el tamaño de la imagen: sirve contra el borroso del TAA o de FSR 2. Empiece por poco, un 20-30 %; más puede marcar bordes. En Linux solo vale con Dentro del juego: por fuera, Agrandar ya incluye nitidez.",
     "FG_UI_THRESHOLD": "Deja quietos los marcadores, el mapa y los textos del juego. Súbala si tiemblan o se deforman; en 0 % no los protege.",
     "FG_SCALE:0": "Deja la imagen al tamaño que la da el juego.",
     "FG_SCALE:1": "Agranda la imagen hasta llenar la pantalla con FSR 1, que gasta poco. El juego debe ir sin bordes y a menos resolución que la pantalla. Solo por fuera.",
@@ -389,7 +390,7 @@ class Backend(QObject):
                   "FG_TARGET_FPS": int(number("FG_TARGET_FPS", 0, 0, 1000)), "FG_PERFORMANCE": int(number("FG_PERFORMANCE", 0, 0, 1, ("true", "false"))),
                   "FG_SMOOTH": int(number("FG_SMOOTH", 0, 0, 1, ("true", "false"))), "FG_LOW_LATENCY": int(number("FG_LOW_LATENCY", 0, 0, 1, ("true", "false"))),
                   "FG_EXTRAPOLATE": int(number("FG_EXTRAPOLATE", 0, 0, 1, ("true", "false"))),
-                  "FG_FLOW_SCALE": number("FG_FLOW_SCALE", 0.5, 0.25, 1), "FG_UI_THRESHOLD": number("FG_UI_THRESHOLD", 0.5, 0, 1),
+                  "FG_FLOW_SCALE": number("FG_FLOW_SCALE", 0.5, 0.25, 1), "FG_UI_THRESHOLD": number("FG_UI_THRESHOLD", 0.5, 0, 1), "FG_SHARPEN": round(number("FG_SHARPEN", 0.0, 0, 1), 2),
                   "FG_SCALE": int(number("FG_SCALE", 0, 0, 2, ("no", "rapido", "rápido", "calidad"))), "FG_MANGOHUD": int(number("FG_MANGOHUD", 0, 0, 1, ("true", "false"))), "FG_FREESYNC": int(number("FG_FREESYNC", freesync(), 0, 1, ("true", "false"))),
                   "FG_LOG": int(number("FG_LOG", 0, 0, 1, ("true", "false")))}
         self._fps = self.p["FG_MANGOHUD"]  # sin tocarlo va con MangoHud, que también se enciende con MANGOHUD=1 en Steam: con el juego abierto manda lo que puso el lanzador
@@ -404,7 +405,7 @@ class Backend(QObject):
     @pyqtSlot(str, float)
     def set(self, name, value):
         if not self.key: return
-        value = round(value, 2) if name in ("FG_FLOW_SCALE", "FG_UI_THRESHOLD") else int(value)
+        value = round(value, 2) if name in ("FG_FLOW_SCALE", "FG_UI_THRESHOLD", "FG_SHARPEN") else int(value)
         if name == "FG_SMOOTH" and value and self.p.get("FG_EXTRAPOLATE"): return  # Extrapolación la anula
         if self.p.get(name, value) == value:
             if name == "FG_EXTRAPOLATE" and value and self.p.get("FG_SMOOTH"):
@@ -428,6 +429,7 @@ class Backend(QObject):
         if old.get("FG_INSIDE", "").strip().lower() == "solo" and self.p["FG_INSIDE"] == 1: new["FG_INSIDE"] = "solo"  # conserva «solo» salvo si se apaga
         if "FG_FREESYNC" not in old and self.p["FG_FREESYNC"] == freesync(): del new["FG_FREESYNC"]  # sin tocarlo, sigue al ajuste general
         if "FG_SHOW_FPS" not in old and self.p["FG_SHOW_FPS"] == self._fps: del new["FG_SHOW_FPS"]
+        if "FG_SHARPEN" not in old and not self.p["FG_SHARPEN"]: del new["FG_SHARPEN"]  # apagado y sin tocar: el perfil no se llena de claves nuevas
         if not self._log_touched:
             if "FG_LOG" in old: new["FG_LOG"] = old["FG_LOG"]
             else: new.pop("FG_LOG", None)
@@ -440,7 +442,12 @@ class Backend(QObject):
     def apply(self, done):
         if running() != self.key: self.say(f"{done}. Vale al abrir el juego."); return
         env = {k: v for k, v in os.environ.items() if not k.upper().startswith("FG_")}
-        r = subprocess.run([COMMAND], env=env | {k: v for k, v in self.values().items() if k not in ONLY_AT_START}, capture_output=True, text=True)
+        send = {k: v for k, v in self.values().items() if k not in ONLY_AT_START}
+        if not self.p["FG_SHARPEN"]:
+            try: live = (CACHE / "ajustes").read_text()
+            except OSError: live = ""
+            if "FG_SHARPEN=" not in live: send.pop("FG_SHARPEN", None)
+        r = subprocess.run([COMMAND], env=env | send, capture_output=True, text=True)
         self.say(f"{done} y aplicado. Dentro o por fuera, MangoHud y el límite por fuera cambian al volver a abrir el juego." if r.returncode == 0
                  else f"{done}, pero no se aplicó al juego abierto: {r.stderr.strip()}")
 

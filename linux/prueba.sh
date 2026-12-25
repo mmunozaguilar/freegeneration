@@ -137,7 +137,7 @@ if python3 -c 'import PyQt6.QtQuick' 2>/dev/null; then # la ventana, sin mostrar
   printf '"AppState"\n{\n"appid" "7"\n"name" "Proton 11.0"\n}' > "$st/steamapps/appmanifest_7.acf"
   printf '"UserLocalConfigStore"{"Software"{"Valve"{"Steam"{"apps"{"42"{"x"{"y" ""}"LaunchOptions" "FG_Performance=1 ~/.local/bin/freegeneration %%command%%"}}}}}}' > "$st/userdata/1/config/localconfig.vdf"
   printf '\0shortcuts\0\0000\0\2appid\0\1\2\3\4\1AppName\0Mío\0\1Exe\0x\0\1LaunchOptions\0\0\b\0001\0\1AppName\0Otro\0\2appid\0\5\6\7\10\b\b\b' > "$st/userdata/1/config/shortcuts.vdf"
-  l SteamGameId=42 ./freegeneration sleep 30 & sleep 0.5
+  l SteamGameId=42 ./freegeneration sleep 60 & sleep 0.5
   cat > "$t/v.py" <<'PY'
 import sys; sys.path.insert(0, "."); sys.dont_write_bytecode = True
 import ventana as v; from PyQt6.QtGui import QWindow; v.QWindow = QWindow
@@ -194,6 +194,13 @@ b.forget(); (v.PROFILES / "42").write_text("FG_MULTIPLIER=dos\nFG_FPS_LIMIT=auto
 assert b.p["FG_INSIDE"] == 1 and b.p["FG_SCALE"] == 2 and b.p["FG_PERFORMANCE"] == 1 and b.p["FG_FLOW_SCALE"] == 0.75, b.p
 b.set("FG_SMOOTH", 1); b.store(); assert v.load("42")["FG_INSIDE"] == "solo" and v.load("42")["FG_SCALE"] == "2"  # preserva «solo»
 b.set("FG_INSIDE", 0); b.store(); assert v.load("42")["FG_INSIDE"] == "0"
+# FG_SHARPEN: 0-1 con dos decimales; apagado y sin tocar no ensucia el perfil
+assert b.p["FG_SHARPEN"] == 0 and "FG_SHARPEN" not in v.load("42") and b.values()["FG_SHARPEN"] == "0.0"
+b.set("FG_SHARPEN", 0.333); assert b.p["FG_SHARPEN"] == 0.33; b.store(); assert v.load("42")["FG_SHARPEN"] == "0.33"; b.read(); assert b.p["FG_SHARPEN"] == 0.33
+for raw, want in (("7", 1.0), ("-1", 0.0), ("0,4", 0.4), ("0.456", 0.46), ("mucho", 0.0)):
+    v.save("42", v.load("42") | {"FG_SHARPEN": raw}); b.read(); assert b.p["FG_SHARPEN"] == want, (raw, b.p["FG_SHARPEN"])
+b.set("FG_SHARPEN", 0); b.store(); assert v.load("42")["FG_SHARPEN"] == "0.0"  # ya estaba en el perfil: se escribe el 0
+v.save("42", {k: x for k, x in v.load("42").items() if k != "FG_SHARPEN"}); b.read(); b.set("FG_LOG", 1); b.store(); assert "FG_SHARPEN" not in v.load("42"); b.set("FG_LOG", 0); b.store()
 # HUD: Backend.paused, togglePause() con «dentro» y FG_LOG
 (v.CACHE / "dentro").write_text(""); (v.CACHE / "parado").unlink(missing_ok=True)
 b.look(); assert not b.paused
@@ -244,6 +251,13 @@ b.set("FG_SMOOTH", 1); assert b.p["FG_SMOOTH"] == 0
 b.set("FG_EXTRAPOLATE", 1); b.set("FG_INSIDE", 1); b.set("FG_ADAPTIVE", 0); QTest.qWait(200)
 lost, seen = explained(hud); assert not lost, lost
 b.set("FG_ADAPTIVE", 2); QTest.qWait(200); lost, more_seen = explained(hud); assert not lost, lost; seen |= more_seen
+def sharp(root, top=None): return [i for i in items(top or root.contentItem()) if i.property("key") == "FG_SHARPEN"]
+for inside in (0, 1):  # Nitidez: gris y bloqueada por fuera, libre por dentro; su explicación sale en las dos ventanas
+    b.set("FG_INSIDE", inside); QTest.qWait(200)
+    s = sharp(hud); assert len(s) == 1 and s[0].isEnabled() == bool(inside) and (dim(s[0]) < 1) == (not inside), ("hud", inside, s)
+    lost, more_seen = explained(hud, s[0]); assert not lost and "FG_SHARPEN" in more_seen, (lost, more_seen); seen |= more_seen
+    more.open(); QTest.qWait(400); s = sharp(win, more.property("contentItem")); assert len(s) == 1 and s[0].isEnabled() == bool(inside) and (dim(s[0]) < 1) == (not inside), ("ventana", inside, s)
+    lost, more_seen = explained(win, s[0]); more.close(); QTest.qWait(400); assert not lost and "FG_SHARPEN" in more_seen, (lost, more_seen); seen |= more_seen
 lost, more_seen = explained(win); assert not lost, lost; seen |= more_seen
 more.open(); QTest.qWait(400); lost, more_seen = explained(win, more.property("contentItem")); more.close(); QTest.qWait(400)
 seen |= more_seen; assert not lost, lost; assert set(v.TIPS) - seen <= {"limitar", "pantalla"}, set(v.TIPS) - seen  # solo salen a veces: con un límite que no cuadra y con varias pantallas

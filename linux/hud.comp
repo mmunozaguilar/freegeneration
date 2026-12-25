@@ -9,13 +9,13 @@ layout(constant_id = 0) const uint HDR = 0u; // 0 = SDR, 1 = HDR10 (PQ), 2 = scR
 layout(set = 0, binding = 0) uniform writeonly image2D dst;
 layout(set = 0, binding = 1) uniform sampler2D src;
 
-const uint ROW_COUNT = 16u;
+const uint ROW_COUNT = 20u;
 
 layout(std140, set = 0, binding = 2) uniform HudUbo {
-    uvec4 meta;     // x = imgW, y = imgH, z = scale, w = numRows (<= ROW_COUNT)
+    uvec4 meta;     // x = imgW, y = imgH, z = scale, w = numRows (<= ROW_COUNT; 1 = mini-pill FPS)
     uvec4 box;      // x = panelX, y = panelY, z = panelW, w = panelH
     uvec4 state;    // x = selectedRow, y = active (1=ACTIVO, 0=PAUSADO), z = valueCol, w = dimMask
-    uvec4 text[48]; // 16 filas * 3 uvec4 = 48 caracteres ASCII por fila
+    uvec4 text[60]; // 20 filas * 3 uvec4 = 48 caracteres ASCII por fila
 } u;
 
 // Fuente bitmap 8x8 ASCII (caracteres 32..126, 2 uints por caracter, MSB = izquierda).
@@ -90,27 +90,28 @@ bool glyphBit(uint ch, uint cx, uint cy) {
 }
 
 void main() {
-    ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
-    if (gid.x >= int(u.meta.x) || gid.y >= int(u.meta.y)) return;
-
-    vec4 orig = texelFetch(src, gid, 0);
-
+    ivec2 lid = ivec2(gl_GlobalInvocationID.xy);
     int px = int(u.box.x);
     int py = int(u.box.y);
     int pw = int(u.box.z);
     int ph = int(u.box.w);
-    if (gid.x < px || gid.y < py || gid.x >= px + pw || gid.y >= py + ph) {
-        imageStore(dst, gid, orig);
-        return;
-    }
+    if (lid.x >= pw || lid.y >= ph) return;
+
+    ivec2 gid = ivec2(px, py) + lid;
+    if (gid.x >= int(u.meta.x) || gid.y >= int(u.meta.y)) return;
+
+    vec4 orig = texelFetch(src, gid, 0);
 
     uint sc = max(u.meta.z, 1u);
     float lw = float(pw) / float(sc);
     float lh = float(ph) / float(sc);
-    vec2 lp = (vec2(gid - ivec2(px, py)) + 0.5) / float(sc);
+    vec2 lp = (vec2(lid) + 0.5) / float(sc);
 
-    // SDF de rectangulo redondeado (radio 6 px logicos)
-    const float rad = 6.0;
+    uint numRows = min(u.meta.w, ROW_COUNT);
+    bool miniMode = (numRows == 1u);
+
+    // SDF de rectangulo redondeado
+    float rad = miniMode ? min(6.0, min(lw, lh) * 0.35) : 6.0;
     vec2 halfSz = vec2(lw, lh) * 0.5;
     vec2 q = abs(lp - halfSz) - (halfSz - vec2(rad));
     float dist = length(max(q, vec2(0.0))) + min(max(q.x, q.y), 0.0) - rad;
@@ -121,12 +122,6 @@ void main() {
 
     int lx = int(floor(lp.x));
     int ly = int(floor(lp.y));
-    uint numRows = min(u.meta.w, ROW_COUNT);
-    uint itemCount = (numRows > 3u) ? (numRows - 3u) : 0u;
-    int itemsStartY = 60;
-    int rowH = 24;
-    int itemsEndY = itemsStartY + int(itemCount) * rowH;
-    int footerTopY = itemsEndY + 6;
 
     bool isActive = u.state.y != 0u;
     vec3 accent = isActive ? vec3(0.22, 0.74, 0.97) : vec3(0.96, 0.62, 0.04);
@@ -135,70 +130,105 @@ void main() {
 
     // Color de fondo base segun zona del panel
     vec3 panelCol = vec3(0.055, 0.075, 0.115);
-    float panelAlpha = 0.88;
+    float panelAlpha = miniMode ? 0.86 : 0.88;
 
     int rowIdx = -1;
     int rowTextY = 0;
 
-    if (ly < 30) {
-        panelCol = vec3(0.095, 0.135, 0.205);
-        panelAlpha = 0.94;
+    if (miniMode) {
         rowIdx = 0;
-        rowTextY = 11;
-    } else if (ly < 54) {
-        panelCol = vec3(0.070, 0.100, 0.155);
-        panelAlpha = 0.91;
-        rowIdx = 1;
-        rowTextY = 38;
-    } else if (ly == 54) {
-        panelCol = mix(vec3(0.22, 0.30, 0.42), accent, 0.35);
-        panelAlpha = 0.95;
-    } else if (ly >= itemsStartY && ly < itemsEndY) {
-        int rel = (ly - itemsStartY) / rowH;
-        rowIdx = 2 + rel;
-        rowTextY = itemsStartY + rel * rowH + 8;
-        if (uint(rowIdx) == u.state.x && lx >= 6 && lx < int(lw) - 6) {
-            panelCol = isActive ? vec3(0.11, 0.22, 0.35) : vec3(0.26, 0.18, 0.07);
+        rowTextY = max(0, int(floor((lh - 8.0) * 0.5)));
+    } else {
+        uint itemCount = (numRows > 4u) ? (numRows - 4u) : 0u;
+        int itemsStartY = 74;
+        int rowH = 24;
+        int itemsEndY = itemsStartY + int(itemCount) * rowH;
+        int footerTopY = itemsEndY + 6;
+
+        if (ly < 30) {
+            panelCol = vec3(0.095, 0.135, 0.205);
+            panelAlpha = 0.94;
+            rowIdx = 0;
+            rowTextY = 11;
+        } else if (ly < 50) {
+            panelCol = vec3(0.070, 0.100, 0.155);
+            panelAlpha = 0.91;
+            rowIdx = 1;
+            rowTextY = 35;
+        } else if (ly < 69) {
+            panelCol = vec3(0.062, 0.088, 0.138);
+            panelAlpha = 0.91;
+            rowIdx = 2;
+            rowTextY = 53;
+        } else if (ly == 69) {
+            panelCol = mix(vec3(0.22, 0.30, 0.42), accent, 0.35);
             panelAlpha = 0.95;
-            if (lx < 9) {
-                panelCol = accent;
-                panelAlpha = 1.0;
+        } else if (ly >= itemsStartY && ly < itemsEndY) {
+            int rel = (ly - itemsStartY) / rowH;
+            rowIdx = 3 + rel;
+            rowTextY = itemsStartY + rel * rowH + 8;
+            if (uint(rowIdx) == u.state.x && lx >= 6 && lx < int(lw) - 6) {
+                panelCol = isActive ? vec3(0.11, 0.22, 0.35) : vec3(0.26, 0.18, 0.07);
+                panelAlpha = 0.95;
+                if (lx < 9) {
+                    panelCol = accent;
+                    panelAlpha = 1.0;
+                }
+            } else if ((rel & 1) == 1 && lx >= 6 && lx < int(lw) - 6) {
+                panelCol = vec3(0.070, 0.092, 0.138);
+                panelAlpha = 0.89;
             }
-        } else if ((rel & 1) == 1 && lx >= 6 && lx < int(lw) - 6) {
-            panelCol = vec3(0.070, 0.092, 0.138);
-            panelAlpha = 0.89;
+        } else if (ly == footerTopY - 3) {
+            panelCol = vec3(0.18, 0.25, 0.36);
+            panelAlpha = 0.90;
+        } else if (ly >= footerTopY && numRows >= 4u) {
+            panelCol = vec3(0.045, 0.062, 0.095);
+            panelAlpha = 0.90;
+            rowIdx = int(numRows) - 1;
+            rowTextY = footerTopY + 8;
         }
-    } else if (ly == footerTopY - 3) {
-        panelCol = vec3(0.18, 0.25, 0.36);
-        panelAlpha = 0.90;
-    } else if (ly >= footerTopY && numRows >= 3u) {
-        panelCol = vec3(0.045, 0.062, 0.095);
-        panelAlpha = 0.90;
-        rowIdx = int(numRows) - 1;
-        rowTextY = footerTopY + 8;
     }
 
-    // Borde del panel (1.2 px logicos)
-    if (dist > -1.25) {
+    // Borde del panel
+    float borderW = miniMode ? -1.1 : -1.25;
+    if (dist > borderW) {
         panelCol = mix(vec3(0.24, 0.33, 0.46), accent, 0.55);
-        panelAlpha = 0.96;
+        panelAlpha = miniMode ? 0.94 : 0.96;
     }
 
     vec3 outRgb = blendUi(orig.rgb, panelCol, panelAlpha);
 
     // Renderizado de texto 8x8
     if (rowIdx >= 0 && uint(rowIdx) < numRows) {
-        int tx = lx - 14;
+        int tx = lx - (miniMode ? 10 : 14);
         int ty = ly - rowTextY;
         if (tx >= 0 && tx < 48 * 8 && ty >= 0 && ty < 8) {
             uint col = uint(tx >> 3);
             uint ch = fetchChar(uint(rowIdx), col);
             if (glyphBit(ch, uint(tx & 7), uint(ty))) {
                 vec3 txtCol = vec3(0.86, 0.90, 0.95);
-                if (rowIdx == 0) {
+                if (miniMode) {
+                    if (!isActive) {
+                        txtCol = warnCol;
+                    } else if (u.state.z > 0u && col >= u.state.z) {
+                        txtCol = okCol;
+                    } else {
+                        txtCol = vec3(0.96, 0.99, 1.0);
+                    }
+                } else if (rowIdx == 0) {
                     txtCol = (col >= 35u) ? (isActive ? okCol : warnCol) : vec3(0.97, 0.98, 1.0);
                 } else if (rowIdx == 1) {
                     txtCol = vec3(0.68, 0.86, 0.98);
+                } else if (rowIdx == 2) {
+                    if (col < 11u) {
+                        txtCol = vec3(0.68, 0.86, 0.98);
+                    } else if (col == 11u) {
+                        txtCol = vec3(0.45, 0.56, 0.70);
+                    } else if (col < 17u) {
+                        txtCol = (fetchChar(2u, 15u) == 49u) ? okCol : vec3(0.56, 0.72, 0.86);
+                    } else {
+                        txtCol = okCol;
+                    }
                 } else if (rowIdx == int(numRows) - 1) {
                     txtCol = vec3(0.56, 0.65, 0.76);
                 } else {
@@ -209,7 +239,7 @@ void main() {
                         txtCol = isVal ? (isActive ? vec3(0.54, 0.86, 1.0) : vec3(1.0, 0.83, 0.38)) : vec3(1.0, 1.0, 1.0);
                     } else if (dim) {
                         txtCol = vec3(0.48, 0.55, 0.64);
-                    } else if (rowIdx == 2 && isVal) {
+                    } else if (rowIdx == 3 && isVal) {
                         txtCol = isActive ? okCol : warnCol;
                     } else {
                         txtCol = isVal ? vec3(0.62, 0.82, 0.96) : vec3(0.84, 0.89, 0.94);

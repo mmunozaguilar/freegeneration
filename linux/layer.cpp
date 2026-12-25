@@ -3,6 +3,7 @@
 #include "interpolator_vk.h"
 #include "../ajustes.h"
 #include "hud_vk.h"
+#include "Rcas.h"
 #include <vulkan/vk_layer.h>
 #include <atomic>
 #include <chrono>
@@ -50,6 +51,9 @@ static void preciseSleepUntil(Clock::time_point target) {
     }
 }
 static double number(const char* name) { const char* v = getenv(name); return v ? atof(v) : 0; }
+static bool envIs1(const char* name) { const char* v = getenv(name); return v && !strcmp(v, "1"); }
+static bool disabledByEnv() { return envIs1("DISABLE_FREEGENERATION"); }
+static bool capOnlyMode() { return !disabledByEnv() && envIs1("FREEGENERATION_CAP_ONLY") && !envIs1("FREEGENERATION"); }
 static double ms(Clock::duration d) { return std::chrono::duration<double, std::milli>(d).count(); }
 static void* key(const void* handle) { return *(void* const*)handle; }
 #define LOG(...) (fprintf(stderr, "freegeneration: " __VA_ARGS__), fputc('\n', stderr))
@@ -75,6 +79,11 @@ static int hdrMode(VkColorSpaceKHR c) {
 }
 
 struct Swap;
+struct CapState {
+    std::mutex m;
+    Clock::time_point next{};
+    uint64_t antiLagFrame = 0;
+};
 struct Device {
     VkDevice h; VkPhysicalDevice pd; Instance* in; PFN_vkGetDeviceProcAddr gdpa; PFN_vkSetDeviceLoaderData setLoader;
     DevFns f;
@@ -89,10 +98,174 @@ struct Device {
     std::vector<uint32_t> families;     // las del juego y la nuestra
     std::map<VkQueue, uint32_t> queues; // familia de cada cola del juego
     std::map<VkSwapchainKHR, std::unique_ptr<Swap>> swaps;
+    std::map<VkSwapchainKHR, std::shared_ptr<CapState>> capSwaps; // solo en FREEGENERATION_CAP_ONLY=1
     std::map<VkSurfaceKHR, VkSwapchainKHR> orphans; // no se pudieron destruir: la GPU aún las usa
-    std::shared_mutex m;                // protege queues, swaps y orphans
+    std::shared_mutex m;                // protege queues, swaps, capSwaps y orphans
     std::atomic<bool> broken{ false };  // la GPU no terminó a tiempo: este dispositivo ya no interpola
-    bool leaked = false, timing = false, antiLag = false, presentWait = false, fp16 = false;
+    bool leaked = false, timing = false, antiLag = false, presentWait = false, fp16 = false, capOnly = false;
+};
+
+static void sendAntiLag(Device* d, VkAntiLagStageAMD stage, uint64_t idx) {
+    if (!d || !d->antiLag || !d->AntiLagUpdateAMD) return;
+    VkAntiLagPresentationInfoAMD pi{ VK_STRUCTURE_TYPE_ANTI_LAG_PRESENTATION_INFO_AMD, nullptr, stage, idx };
+    VkAntiLagDataAMD data{ VK_STRUCTURE_TYPE_ANTI_LAG_DATA_AMD, nullptr, VK_ANTI_LAG_MODE_ON_AMD, 0, &pi };
+    d->AntiLagUpdateAMD(d->h, &data);
+}
+
+// Pase opcional de nitidez FidelityFX RCAS (FG_SHARPEN=0..1). Lazy-init: 0 recursos GPU y 0 coste cuando sharpen <= 0.01.
+class RcasPass {
+    static constexpr uint32_t MAX_SETS = Interpolator::SLOTS * Interpolator::MAXM + 4;
+    struct SrcEntry { VkImageView view = VK_NULL_HANDLE; VkDescriptorSet ds = VK_NULL_HANDLE; };
+
+    const DevFns* f = nullptr;
+    VkDevice dev = VK_NULL_HANDLE;
+    VkPhysicalDeviceMemoryProperties mp{};
+    VkFormat fmt = VK_FORMAT_UNDEFINED;
+    uint32_t w = 0, h = 0, hdr = 0;
+
+    bool gpuReady = false, gpuFailed = false;
+    VkSampler smp = VK_NULL_HANDLE;
+    VkDescriptorSetLayout dsl = VK_NULL_HANDLE;
+    VkPipelineLayout pl = VK_NULL_HANDLE;
+    VkPipeline pipe = VK_NULL_HANDLE;
+    VkDescriptorPool pool = VK_NULL_HANDLE;
+    VkImage outImg = VK_NULL_HANDLE;
+    VkDeviceMemory outMem = VK_NULL_HANDLE;
+    VkImageView outView = VK_NULL_HANDLE;
+    std::map<VkImage, SrcEntry> sets;
+
+    void destroyGpu() {
+        if (!f || !dev) return;
+        for (auto& kv : sets) if (kv.second.view) f->DestroyImageView(dev, kv.second.view, nullptr);
+        sets.clear();
+        if (pool) { f->DestroyDescriptorPool(dev, pool, nullptr); pool = VK_NULL_HANDLE; }
+        if (outView) { f->DestroyImageView(dev, outView, nullptr); outView = VK_NULL_HANDLE; }
+        if (outImg) { f->DestroyImage(dev, outImg, nullptr); outImg = VK_NULL_HANDLE; }
+        if (outMem) { f->FreeMemory(dev, outMem, nullptr); outMem = VK_NULL_HANDLE; }
+        if (pipe) { f->DestroyPipeline(dev, pipe, nullptr); pipe = VK_NULL_HANDLE; }
+        if (pl) { f->DestroyPipelineLayout(dev, pl, nullptr); pl = VK_NULL_HANDLE; }
+        if (dsl) { f->DestroyDescriptorSetLayout(dev, dsl, nullptr); dsl = VK_NULL_HANDLE; }
+        if (smp) { f->DestroySampler(dev, smp, nullptr); smp = VK_NULL_HANDLE; }
+        gpuReady = false;
+    }
+
+    VkResult ensureGpu(VkCommandBuffer c) {
+        if (gpuReady) return VK_SUCCESS;
+        if (gpuFailed || !f || !dev) return VK_ERROR_INITIALIZATION_FAILED;
+        auto fail = [&](VkResult r) { destroyGpu(); gpuFailed = true; return r; };
+
+        VkSamplerCreateInfo si{ VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO };
+        si.magFilter = si.minFilter = VK_FILTER_NEAREST;
+        si.addressModeU = si.addressModeV = si.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        if (VkResult r = f->CreateSampler(dev, &si, nullptr, &smp); r != VK_SUCCESS) return fail(r);
+
+        const VkDescriptorSetLayoutBinding bindings[2] = {
+            { 0, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr },
+            { 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr },
+        };
+        VkDescriptorSetLayoutCreateInfo dli{ VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 2, bindings };
+        if (VkResult r = f->CreateDescriptorSetLayout(dev, &dli, nullptr, &dsl); r != VK_SUCCESS) return fail(r);
+
+        const VkPushConstantRange pcr{ VK_SHADER_STAGE_COMPUTE_BIT, 0, 4u * sizeof(float) };
+        VkPipelineLayoutCreateInfo pli{ VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 1, &dsl, 1, &pcr };
+        if (VkResult r = f->CreatePipelineLayout(dev, &pli, nullptr, &pl); r != VK_SUCCESS) return fail(r);
+
+        VkShaderModuleCreateInfo smi{ VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0, sizeof(spvRcas), spvRcas };
+        VkShaderModule mod = VK_NULL_HANDLE;
+        if (VkResult r = f->CreateShaderModule(dev, &smi, nullptr, &mod); r != VK_SUCCESS) return fail(r);
+
+        const VkSpecializationMapEntry se{ 0, 0, sizeof(hdr) };
+        const VkSpecializationInfo spec{ 1, &se, sizeof(hdr), &hdr };
+        VkComputePipelineCreateInfo cpi{ VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO };
+        cpi.stage = { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT, mod, "main", &spec };
+        cpi.layout = pl;
+        const VkResult pr = f->CreateComputePipelines(dev, VK_NULL_HANDLE, 1, &cpi, nullptr, &pipe);
+        f->DestroyShaderModule(dev, mod, nullptr);
+        if (pr != VK_SUCCESS) return fail(pr);
+
+        VkImageCreateInfo ici{ VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO };
+        ici.imageType = VK_IMAGE_TYPE_2D; ici.format = fmt; ici.extent = { w, h, 1 };
+        ici.mipLevels = ici.arrayLayers = 1; ici.samples = VK_SAMPLE_COUNT_1_BIT;
+        ici.usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+        if (VkResult r = f->CreateImage(dev, &ici, nullptr, &outImg); r != VK_SUCCESS) return fail(r);
+
+        VkMemoryRequirements ir{};
+        f->GetImageMemoryRequirements(dev, outImg, &ir);
+        VkMemoryAllocateInfo iai{ VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, ir.size,
+                                  memoryType(mp, ir.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) };
+        if (VkResult r = f->AllocateMemory(dev, &iai, nullptr, &outMem); r != VK_SUCCESS) return fail(r);
+        if (VkResult r = f->BindImageMemory(dev, outImg, outMem, 0); r != VK_SUCCESS) return fail(r);
+
+        VkImageViewCreateInfo ivi{ VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, nullptr, 0, outImg, VK_IMAGE_VIEW_TYPE_2D, fmt, {},
+                                   { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 } };
+        if (VkResult r = f->CreateImageView(dev, &ivi, nullptr, &outView); r != VK_SUCCESS) return fail(r);
+
+        const VkDescriptorPoolSize ps[2] = {
+            { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, MAX_SETS },
+            { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, MAX_SETS },
+        };
+        VkDescriptorPoolCreateInfo dpi{ VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0, MAX_SETS, 2, ps };
+        if (VkResult r = f->CreateDescriptorPool(dev, &dpi, nullptr, &pool); r != VK_SUCCESS) return fail(r);
+
+        transition(*f, c, outImg, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
+        gpuReady = true;
+        return VK_SUCCESS;
+    }
+
+    VkResult descriptorFor(VkImage src, VkDescriptorSet& outDs) {
+        if (auto it = sets.find(src); it != sets.end()) { outDs = it->second.ds; return VK_SUCCESS; }
+        if (sets.size() >= MAX_SETS) return VK_ERROR_OUT_OF_POOL_MEMORY;
+
+        SrcEntry e{};
+        VkImageViewCreateInfo vi{ VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, nullptr, 0, src, VK_IMAGE_VIEW_TYPE_2D, fmt, {},
+                                  { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 } };
+        FG_VK(f->CreateImageView(dev, &vi, nullptr, &e.view));
+
+        VkDescriptorSetAllocateInfo ai{ VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, pool, 1, &dsl };
+        if (VkResult r = f->AllocateDescriptorSets(dev, &ai, &e.ds); r != VK_SUCCESS) {
+            f->DestroyImageView(dev, e.view, nullptr);
+            return r;
+        }
+        const VkDescriptorImageInfo dstInfo{ VK_NULL_HANDLE, outView, VK_IMAGE_LAYOUT_GENERAL };
+        const VkDescriptorImageInfo srcInfo{ smp, e.view, VK_IMAGE_LAYOUT_GENERAL };
+        const VkWriteDescriptorSet writes[2] = {
+            { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, e.ds, 0, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &dstInfo, nullptr, nullptr },
+            { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, e.ds, 1, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &srcInfo, nullptr, nullptr },
+        };
+        f->UpdateDescriptorSets(dev, 2, writes, 0, nullptr);
+        sets.emplace(src, e);
+        outDs = e.ds;
+        return VK_SUCCESS;
+    }
+
+public:
+    void configure(const DevFns& fns, VkDevice device, const VkPhysicalDeviceMemoryProperties& memProps,
+                   VkFormat format, uint32_t width, uint32_t height, uint32_t hdrModeVal) {
+        f = &fns; dev = device; mp = memProps; fmt = format; w = width; h = height; hdr = hdrModeVal;
+    }
+
+    VkResult record(VkCommandBuffer c, VkImage src, float sharpen, VkImage* result) {
+        if (sharpen <= 0.01f) { *result = src; return VK_SUCCESS; }
+        if (ensureGpu(c) != VK_SUCCESS) { *result = src; return VK_SUCCESS; }
+        VkDescriptorSet ds = VK_NULL_HANDLE;
+        if (descriptorFor(src, ds) != VK_SUCCESS) { *result = src; return VK_SUCCESS; }
+
+        // Escala natural FidelityFX RCAS: FsrRcasCon aplica exp2(-stops), así stops = -log2(sharpen) da respuesta lineal [0.01..1].
+        const float stops = -std::log2(std::clamp(sharpen, 0.01f, 1.0f));
+        const float pc[4] = { -1.0f, stops, static_cast<float>(w), static_cast<float>(h) };
+
+        barrier(*f, c);
+        f->CmdBindPipeline(c, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
+        f->CmdPushConstants(c, pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), pc);
+        f->CmdBindDescriptorSets(c, VK_PIPELINE_BIND_POINT_COMPUTE, pl, 0, 1, &ds, 0, nullptr);
+        f->CmdDispatch(c, (w + 7u) / 8u, (h + 7u) / 8u, 1u);
+        barrier(*f, c);
+
+        *result = outImg;
+        return VK_SUCCESS;
+    }
+
+    ~RcasPass() { destroyGpu(); }
 };
 
 static std::shared_mutex g_m;
@@ -110,6 +283,7 @@ struct Swap {
     Device* d; const DevFns& f; VkSwapchainKHR real; VkSurfaceKHR surface;
     uint32_t w, h; float scale = settings().flow;
     std::unique_ptr<Interpolator> ip;
+    RcasPass rcas;
     fg_hud::HudOverlay hud;
     double hudRealFps = 0, hudOutFps = 0;
 
@@ -135,17 +309,12 @@ struct Swap {
     std::thread th; std::mutex m; std::condition_variable cv;
     struct Pending { int s, n; Smoother::Out o[Smoother::MAX]; bool fixed, split, extrap; Clock::time_point at; }; // fixed: instantes desde `birth`; si no, desde que la GPU termina
     const Clock::time_point birth = Clock::now(); Smoother smooth; std::atomic<double> lat{ 0 }, realHz{ 0 }; // lat: ms GPU; realHz: refresco real de esta pantalla
-    bool has = false, stop = false, replaced = false, hasTiming = false; Pending pending{};
+    bool has = false, stop = false, replaced = false, hasTiming = false, fifoRelaxed = false; Pending pending{};
     std::atomic<VkResult> state{ VK_SUCCESS };
 
     Swap(Device* dev, VkSwapchainKHR r, VkSurfaceKHR sf, VkExtent2D e) : d(dev), f(dev->f), real(r), surface(sf), w(e.width), h(e.height) {}
 
-    void antiLag(VkAntiLagStageAMD stage, uint64_t idx) {
-        if (!d->antiLag || !d->AntiLagUpdateAMD) return;
-        VkAntiLagPresentationInfoAMD pi{ VK_STRUCTURE_TYPE_ANTI_LAG_PRESENTATION_INFO_AMD, nullptr, stage, idx };
-        VkAntiLagDataAMD data{ VK_STRUCTURE_TYPE_ANTI_LAG_DATA_AMD, nullptr, VK_ANTI_LAG_MODE_ON_AMD, 0, &pi };
-        d->AntiLagUpdateAMD(d->h, &data);
-    }
+    void antiLag(VkAntiLagStageAMD stage, uint64_t idx) { sendAntiLag(d, stage, idx); }
 
     VkResult begin(VkCommandBuffer c) {
         VkCommandBufferBeginInfo b{ VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr };
@@ -180,6 +349,7 @@ struct Swap {
         ip.reset(new Interpolator);
         const int hm = hdrMode(ci.imageColorSpace);
         FG_VK(ip->init(f, d->h, d->mp, fmt, w, h, scale, d->families, hm, d->fp16));
+        rcas.configure(f, d->h, d->mp, fmt, w, h, (uint32_t)hm);
         hud.configure(f, d->h, d->gdpa, d->mp, fmt, w, h, (uint32_t)hm);
         virt.resize(std::max(ci.minImageCount, 3u));
         for (uint32_t i = 0; i < virt.size(); i++) {
@@ -503,14 +673,32 @@ struct Swap {
         } while (a == VK_TIMEOUT || a == VK_NOT_READY);
         if (a < 0) return a;
         FG_VK(begin(b.c));
+        const Settings cfg = settings();
         VkImage src = img;
-        if (hud.visible()) {
+        if (cfg.sharpen > 0.01f) rcas.record(b.c, img, cfg.sharpen, &src);
+        VkImage hudImg = VK_NULL_HANDLE;
+        VkRect2D hudRect{};
+        const bool drawMenu = hud.visible();
+        const bool drawMini = !drawMenu && cfg.showFps;
+        if (drawMenu || drawMini) {
             static const double envHz = number("FREEGENERATION_HZ");
             const double liveHz = realHz.load(std::memory_order_relaxed);
-            hud.record(b.c, img, hudRealFps, hudOutFps, liveHz > 0 ? liveHz : envHz, &src);
+            const fg_hud::Telemetry tel{
+                hudRealFps, hudOutFps, liveHz > 0 ? liveHz : envHz,
+                lat.load(std::memory_order_relaxed),
+                d->fp16, d->antiLag, d->presentWait, fifoRelaxed,
+                cfg.sharpen, cfg.off
+            };
+            hud.record(b.c, src, tel, drawMini, &hudImg, &hudRect);
         }
         transition(f, b.c, out[i], VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
         copy(b.c, src, VK_IMAGE_LAYOUT_GENERAL, out[i], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        if (hudImg != VK_NULL_HANDLE && hudRect.extent.width > 0 && hudRect.extent.height > 0) {
+            barrier(f, b.c);
+            VkImageSubresourceLayers l{ VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+            VkImageCopy reg{ l, { hudRect.offset.x, hudRect.offset.y, 0 }, l, { hudRect.offset.x, hudRect.offset.y, 0 }, { hudRect.extent.width, hudRect.extent.height, 1 } };
+            f.CmdCopyImage(b.c, hudImg, VK_IMAGE_LAYOUT_GENERAL, out[i], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &reg);
+        }
         transition(f, b.c, out[i], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
         FG_VK(submit(b.c, b.acquired, ready[i], b.done));
         const uint64_t pid = d->presentWait ? presentId + 1 : 0;
@@ -566,6 +754,31 @@ static bool close(Device* d, std::unique_ptr<Swap> s) {
 }
 
 static Swap* find(Device* d, VkSwapchainKHR h) { std::shared_lock l(d->m); auto i = d->swaps.find(h); return i == d->swaps.end() ? nullptr : i->second.get(); }
+static std::shared_ptr<CapState> findCap(Device* d, VkSwapchainKHR h) {
+    { std::shared_lock l(d->m); auto i = d->capSwaps.find(h); if (i != d->capSwaps.end()) return i->second; }
+    std::unique_lock l(d->m);
+    auto& p = d->capSwaps[h];
+    if (!p) p = std::make_shared<CapState>();
+    return p;
+}
+static void capAfterAcquire(Device* d, VkSwapchainKHR sc, VkResult r) {
+    if (!d || !d->capOnly || (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR)) return;
+    auto cs = findCap(d, sc);
+    std::lock_guard lk(cs->m);
+    const double cap = settings().limit;
+    if (cap > 0) {
+        const auto now = Clock::now();
+        if (cs->next.time_since_epoch().count() == 0) cs->next = now;
+        else {
+            const auto want = cs->next + span(1000.0 / cap);
+            if (want > now) { preciseSleepUntil(want); cs->next = want; }
+            else cs->next = now;
+        }
+    } else {
+        cs->next = {};
+    }
+    sendAntiLag(d, VK_ANTI_LAG_STAGE_INPUT_AMD, ++cs->antiLagFrame);
+}
 
 // ---------------------------------------------------------------- instancia
 
@@ -593,7 +806,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL CreateInstance(const VkInstanceCreateInfo*
     }
     VkInstanceCreateInfo mod = *ci;
     bool addedCaps2 = false;
-    if (hasSurface && !hasCaps2) {
+    if (!disabledByEnv() && !capOnlyMode() && hasSurface && !hasCaps2) {
         // Preguntar antes de crear la instancia rompe capas como device_select; si no la hay, se reintenta sin ella.
         exts.push_back(VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME);
         mod.enabledExtensionCount = exts.size(); mod.ppEnabledExtensionNames = exts.data();
@@ -628,6 +841,7 @@ static VKAPI_ATTR void VKAPI_CALL DestroySurfaceKHR(VkInstance h, VkSurfaceKHR s
 
 // Colas que nos guardamos: hasta 2 de cómputo. Se le ocultan al juego para que no las pida todas (vkd3d lo hace).
 static uint32_t reserved(Instance* in, VkPhysicalDevice pd, uint32_t& fam) {
+    if (disabledByEnv() || capOnlyMode()) { fam = ~0u; return 0; }
     uint32_t n = 0; in->GetPhysicalDeviceQueueFamilyProperties(pd, &n, nullptr);
     std::vector<VkQueueFamilyProperties> q(n); in->GetPhysicalDeviceQueueFamilyProperties(pd, &n, q.data());
     for (VkQueueFlags avoid : { (VkQueueFlags)VK_QUEUE_GRAPHICS_BIT, (VkQueueFlags)0 })
@@ -666,7 +880,7 @@ static bool hidden(const char* name) {
 static VKAPI_ATTR VkResult VKAPI_CALL EnumerateDeviceExtensionProperties(VkPhysicalDevice pd, const char* layer, uint32_t* n, VkExtensionProperties* p) {
     if (layer && !strcmp(layer, LAYER_NAME)) { *n = 0; return VK_SUCCESS; }
     Instance* in = inst(pd);
-    if (layer) return in->EnumerateDeviceExtensionProperties(pd, layer, n, p);
+    if (layer || disabledByEnv() || capOnlyMode()) return in->EnumerateDeviceExtensionProperties(pd, layer, n, p);
     uint32_t c = 0; FG_VK(in->EnumerateDeviceExtensionProperties(pd, nullptr, &c, nullptr));
     std::vector<VkExtensionProperties> all(c); FG_VK(in->EnumerateDeviceExtensionProperties(pd, nullptr, &c, all.data()));
     all.resize(c);
@@ -692,14 +906,19 @@ static VKAPI_ATTR VkResult VKAPI_CALL CreateDevice(VkPhysicalDevice pd, const Vk
     link->u.pLayerInfo = nextLayer;
     auto create = (PFN_vkCreateDevice)gipa(in->h, "vkCreateDevice");
 
-    uint32_t fam, r = reserved(in, pd, fam), first = 0;
+    const bool disabled = disabledByEnv();
+    const bool capOnly = capOnlyMode();
+    uint32_t fam = ~0u, r = (disabled || capOnly) ? 0u : reserved(in, pd, fam), first = 0;
     bool swapchain = false, blocked = !r || !setLoader;
     for (uint32_t i = 0; i < ci->enabledExtensionCount; i++) {
         swapchain |= !strcmp(ci->ppEnabledExtensionNames[i], VK_KHR_SWAPCHAIN_EXTENSION_NAME);
-        blocked |= hidden(ci->ppEnabledExtensionNames[i]);
+        if (!disabled && !capOnly) blocked |= hidden(ci->ppEnabledExtensionNames[i]);
     }
-    VkPhysicalDeviceFeatures have; in->GetPhysicalDeviceFeatures(pd, &have);
-    blocked |= !have.shaderStorageImageWriteWithoutFormat;
+    VkPhysicalDeviceFeatures have{};
+    if (!disabled && !capOnly) {
+        in->GetPhysicalDeviceFeatures(pd, &have);
+        blocked |= !have.shaderStorageImageWriteWithoutFormat;
+    }
 
     // Lo mismo que pide el juego, más nuestras colas y la escritura de imágenes sin formato declarado
     std::vector<VkDeviceQueueCreateInfo> qi(ci->pQueueCreateInfos, ci->pQueueCreateInfos + ci->queueCreateInfoCount);
@@ -709,8 +928,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL CreateDevice(VkPhysicalDevice pd, const Vk
         if (std::find(fams.begin(), fams.end(), qi[i].queueFamilyIndex) == fams.end()) fams.push_back(qi[i].queueFamilyIndex);
         if (qi[i].queueFamilyIndex == fam) { mineIdx = i; blocked |= qi[i].flags != 0; }
     }
-    if (!swapchain || blocked) {
-        if (swapchain) refuse("la tarjeta o el juego no dejan sitio libre para trabajar por dentro");
+    if (disabled || capOnly || !swapchain || blocked) {
+        if (!disabled && !capOnly && swapchain) refuse("la tarjeta o el juego no dejan sitio libre para trabajar por dentro");
         fam = ~0u;
     }
     VkDeviceCreateInfo mod = *ci; VkPhysicalDeviceFeatures feat{}; VkPhysicalDeviceFeatures2 f2{};
@@ -801,6 +1020,22 @@ static VKAPI_ATTR VkResult VKAPI_CALL CreateDevice(VkPhysicalDevice pd, const Vk
                 }
             }
         }
+    } else if (capOnly && swapchain && !appHasAntiLag) {
+        uint32_t c = 0;
+        if (in->EnumerateDeviceExtensionProperties(pd, nullptr, &c, nullptr) == VK_SUCCESS && c) {
+            std::vector<VkExtensionProperties> avail(c);
+            if (in->EnumerateDeviceExtensionProperties(pd, nullptr, &c, avail.data()) == VK_SUCCESS) {
+                bool hasAl = false;
+                for (uint32_t j = 0; j < c; j++) if (!strcmp(avail[j].extensionName, VK_AMD_ANTI_LAG_EXTENSION_NAME)) { hasAl = true; break; }
+                auto getF2 = in->GetPhysicalDeviceFeatures2 ? in->GetPhysicalDeviceFeatures2 : in->GetPhysicalDeviceFeatures2KHR;
+                if (hasAl && getF2) {
+                    VkPhysicalDeviceAntiLagFeaturesAMD qal{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ANTI_LAG_FEATURES_AMD };
+                    VkPhysicalDeviceFeatures2 qf2{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &qal };
+                    getF2(pd, &qf2);
+                    if (qal.antiLag) wantAntiLag = true;
+                }
+            }
+        }
     }
     auto tryCreate = [&](bool useTiming, bool usePrio, bool useAntiLag, bool usePresentWait, bool useFp16) {
         link->u.pLayerInfo = nextLayer;
@@ -877,7 +1112,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL CreateDevice(VkPhysicalDevice pd, const Vk
 
     auto d = std::make_unique<Device>();
     d->h = *out; d->pd = pd; d->in = in; d->gdpa = gdpa; d->setLoader = setLoader; d->fam = fam; d->families = fams;
-    d->timing = wantTiming; d->fp16 = wantFp16;
+    d->timing = wantTiming; d->fp16 = wantFp16; d->capOnly = capOnly && swapchain;
     d->f.load(*out, gdpa);
 #define X(n) d->n = (PFN_vk##n)gdpa(*out, "vk" #n);
     SWAP_FNS(X)
@@ -886,6 +1121,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL CreateDevice(VkPhysicalDevice pd, const Vk
     d->presentWait = wantPresentWait && d->WaitForPresentKHR != nullptr;
     if (settings().log && fam != ~0u)
         LOG("dispositivo listo%s%s%s%s", wantPrio ? ", prio alta" : "", d->antiLag ? ", Anti-Lag" : "", d->presentWait ? ", present_wait" : "", d->fp16 ? ", FP16" : "");
+    else if (settings().log && d->capOnly)
+        LOG("modo solo limitador JIT%s", d->antiLag ? ", Anti-Lag" : "");
     in->GetPhysicalDeviceMemoryProperties(pd, &d->mp);
     if (fam != ~0u) {
         d->f.GetDeviceQueue(*out, fam, first, &d->work); setLoader(*out, d->work);
@@ -963,7 +1200,14 @@ static const char* unsupported(Device* d, const VkSwapchainCreateInfoKHR& ci, co
 static VKAPI_ATTR VkResult VKAPI_CALL CreateSwapchainKHR(VkDevice h, const VkSwapchainCreateInfoKHR* ci, const VkAllocationCallbacks* al, VkSwapchainKHR* out) {
     Device* d = device(h);
     if (ci->oldSwapchain) if (Swap* s = find(d, ci->oldSwapchain)) { s->retire(); s->replaced = true; }
-    if (d->fam == ~0u) return d->CreateSwapchainKHR(h, ci, al, out);
+    if (d->fam == ~0u) {
+        const VkResult r = d->CreateSwapchainKHR(h, ci, al, out);
+        if (d->capOnly && r == VK_SUCCESS) {
+            std::unique_lock l(d->m);
+            d->capSwaps[*out] = std::make_shared<CapState>();
+        }
+        return r;
+    }
     VkSwapchainKHR old = ci->oldSwapchain;
     { // la abandonada sigue ocupando la ventana: hay que relevarla
         std::unique_lock l(d->m);
@@ -1006,6 +1250,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL CreateSwapchainKHR(VkDevice h, const VkSwa
         FG_VK(cr);
         auto s = std::make_unique<Swap>(d, *out, ci->surface, ci->imageExtent);
         s->hasTiming = useTiming;
+        s->fifoRelaxed = (mod.presentMode == VK_PRESENT_MODE_FIFO_RELAXED_KHR);
         VkResult r = s->init(*ci, fmt);
         if (r == VK_SUCCESS) {
             unlink(cache("motivo").c_str());
@@ -1025,7 +1270,11 @@ static VKAPI_ATTR VkResult VKAPI_CALL CreateSwapchainKHR(VkDevice h, const VkSwa
 
 static VKAPI_ATTR void VKAPI_CALL DestroySwapchainKHR(VkDevice h, VkSwapchainKHR sc, const VkAllocationCallbacks* al) {
     Device* d = device(h); std::unique_ptr<Swap> s;
-    { std::unique_lock l(d->m); auto it = d->swaps.find(sc); if (it != d->swaps.end()) { s = std::move(it->second); d->swaps.erase(it); } }
+    {
+        std::unique_lock l(d->m);
+        if (auto it = d->swaps.find(sc); it != d->swaps.end()) { s = std::move(it->second); d->swaps.erase(it); }
+        d->capSwaps.erase(sc);
+    }
     if (!s || close(d, std::move(s))) d->DestroySwapchainKHR(h, sc, al);
 }
 
@@ -1040,16 +1289,34 @@ static VKAPI_ATTR VkResult VKAPI_CALL GetSwapchainImagesKHR(VkDevice h, VkSwapch
 }
 
 static VKAPI_ATTR VkResult VKAPI_CALL AcquireNextImageKHR(VkDevice h, VkSwapchainKHR sc, uint64_t t, VkSemaphore sem, VkFence fence, uint32_t* i) {
-    Device* d = device(h); Swap* s = find(d, sc);
-    return s ? s->acquire(t, sem, fence, i) : d->AcquireNextImageKHR(h, sc, t, sem, fence, i);
+    Device* d = device(h);
+    if (Swap* s = find(d, sc)) return s->acquire(t, sem, fence, i);
+    const VkResult r = d->AcquireNextImageKHR(h, sc, t, sem, fence, i);
+    if (d->capOnly) capAfterAcquire(d, sc, r);
+    return r;
 }
 static VKAPI_ATTR VkResult VKAPI_CALL AcquireNextImage2KHR(VkDevice h, const VkAcquireNextImageInfoKHR* a, uint32_t* i) {
-    Device* d = device(h); Swap* s = find(d, a->swapchain);
-    return s ? s->acquire(a->timeout, a->semaphore, a->fence, i) : d->AcquireNextImage2KHR(h, a, i);
+    Device* d = device(h);
+    if (Swap* s = find(d, a->swapchain)) return s->acquire(a->timeout, a->semaphore, a->fence, i);
+    const VkResult r = d->AcquireNextImage2KHR(h, a, i);
+    if (d->capOnly) capAfterAcquire(d, a->swapchain, r);
+    return r;
 }
 
 static VKAPI_ATTR VkResult VKAPI_CALL QueuePresentKHR(VkQueue q, const VkPresentInfoKHR* pi) {
-    Device* d = device(q); bool any = false;
+    Device* d = device(q);
+    if (d->capOnly) {
+        if (d->antiLag && d->AntiLagUpdateAMD) {
+            for (uint32_t i = 0; i < pi->swapchainCount; i++) {
+                auto cs = findCap(d, pi->pSwapchains[i]);
+                uint64_t idx = 0;
+                { std::lock_guard lk(cs->m); idx = cs->antiLagFrame ? cs->antiLagFrame : ++cs->antiLagFrame; }
+                sendAntiLag(d, VK_ANTI_LAG_STAGE_PRESENT_AMD, idx);
+            }
+        }
+        return d->QueuePresentKHR(q, pi);
+    }
+    bool any = false;
     for (uint32_t i = 0; i < pi->swapchainCount; i++) any |= find(d, pi->pSwapchains[i]) != nullptr;
     if (!any) return d->QueuePresentKHR(q, pi);
     uint32_t fam; { std::shared_lock l(d->m); auto it = d->queues.find(q); fam = it == d->queues.end() ? d->families[0] : it->second; }

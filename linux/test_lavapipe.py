@@ -437,6 +437,275 @@ def run_extrap_test(video_bin: str, hdr: int) -> None:
     )
 
 
+def pack_custom_frame(render_fn, width: int, height: int, hdr: int) -> bytes:
+    """Empaqueta un cuadro sintético arbitrario en SDR (RGBA8), HDR10 (RGB10A2 PQ) o scRGB (RGBA16F)."""
+    if hdr == 0:
+        out = bytearray(width * height * 4)
+        idx = 0
+        for y in range(height):
+            for x in range(width):
+                r, g, b = render_fn(x, y)
+                out[idx] = int(round(clamp(r) * 255.0))
+                out[idx + 1] = int(round(clamp(g) * 255.0))
+                out[idx + 2] = int(round(clamp(b) * 255.0))
+                out[idx + 3] = 255
+                idx += 4
+        return bytes(out)
+
+    if hdr == 1:
+        pack_u32 = struct.Struct("<I").pack_into
+        out = bytearray(width * height * 4)
+        idx = 0
+        for y in range(height):
+            for x in range(width):
+                r, g, b = render_fn(x, y)
+                rp = int(round(linear_to_pq(srgb_to_linear(r) * 203.0) * 1023.0))
+                gp = int(round(linear_to_pq(srgb_to_linear(g) * 203.0) * 1023.0))
+                bp = int(round(linear_to_pq(srgb_to_linear(b) * 203.0) * 1023.0))
+                pack_u32(out, idx, rp | (gp << 10) | (bp << 20) | (3 << 30))
+                idx += 4
+        return bytes(out)
+
+    if hdr == 2:
+        pack_f16 = struct.Struct("<4e").pack_into
+        out = bytearray(width * height * 8)
+        idx = 0
+        for y in range(height):
+            for x in range(width):
+                r, g, b = render_fn(x, y)
+                pack_f16(
+                    out,
+                    idx,
+                    srgb_to_linear(r) * SCRGB_REF_WHITE,
+                    srgb_to_linear(g) * SCRGB_REF_WHITE,
+                    srgb_to_linear(b) * SCRGB_REF_WHITE,
+                    1.0,
+                )
+                idx += 8
+        return bytes(out)
+
+    raise ValueError(f"Modo HDR no soportado: {hdr}")
+
+
+def compute_psnr_wh(
+    ref: list[tuple[float, float, float]],
+    got: list[tuple[float, float, float]],
+    peak: float,
+    width: int,
+    region: tuple[int, int, int, int] | None = None,
+) -> float:
+    if len(ref) != len(got):
+        raise AssertionError(f"Número de píxeles distinto: esperado {len(ref)}, recibido {len(got)}")
+    se = 0.0
+    count = 0
+    if region is None:
+        for (r0, g0, b0), (r1, g1, b1) in zip(ref, got):
+            dr = r0 - r1
+            dg = g0 - g1
+            db = b0 - b1
+            se += dr * dr + dg * dg + db * db
+        count = len(ref) * 3
+    else:
+        x0, y0, x1, y1 = region
+        for y in range(y0, y1):
+            base = y * width
+            for x in range(x0, x1):
+                r0, g0, b0 = ref[base + x]
+                r1, g1, b1 = got[base + x]
+                dr = r0 - r1
+                dg = g0 - g1
+                db = b0 - b1
+                se += dr * dr + dg * dg + db * db
+                count += 3
+    if se == 0.0:
+        return math.inf
+    return 10.0 * math.log10((peak * peak) / (se / count))
+
+
+def render_menu_cursor_pixel(x: int, y: int, frame_idx: int) -> tuple[float, float, float]:
+    """Escena de menú estático con panel/botones fijos y cursor móvil de alto contraste."""
+    cx = 28 + frame_idx * 10
+    cy = 42 + frame_idx * 4
+    if cx <= x < cx + 6 and cy <= y < cy + 6:
+        if x == cx or y == cy or x == cx + 5 or y == cy + 5:
+            return (0.05, 0.05, 0.08)
+        return (0.98, 0.98, 1.0)
+    if 16 <= x < 112 and 16 <= y < 112:
+        if x in (16, 111) or y in (16, 111):
+            return (0.35, 0.45, 0.58)
+        for by in (28, 52, 76):
+            if 28 <= x < 100 and by <= y < by + 16:
+                return (0.18, 0.26, 0.38)
+        return (0.09, 0.12, 0.18)
+    return (0.04, 0.05, 0.08)
+
+
+def run_menu_static_test(video_bin: str) -> None:
+    """Valida auto-pausa en menú estático + cursor móvil: entrega T1 intacto sin ghosting en SDR/HDR10/scRGB."""
+    cases = (
+        ("SDR-M2", 0, 2, {}),
+        ("SDR-M3", 0, 3, {}),
+        ("SDR-extrap", 0, 2, {"FG_VIDEO_EXTRAP": "1"}),
+        ("HDR10-M2", 1, 2, {}),
+        ("scRGB-M2", 2, 2, {}),
+    )
+    for label, hdr, mult, extra_env in cases:
+        in_frames = [
+            pack_custom_frame(lambda x, y, k=k: render_menu_cursor_pixel(x, y, k), WIDTH, HEIGHT, hdr)
+            for k in range(NUM_INPUT_FRAMES)
+        ]
+        stdin_data = b"".join(in_frames)
+        size = frame_size_bytes(hdr)
+        peak = reference_peak(hdr)
+        in_unpacked = [unpack_rgb(f, hdr) for f in in_frames]
+
+        cmd = [video_bin, str(WIDTH), str(HEIGHT), str(FLOW_SCALE), str(mult), "0", str(UI_THRESHOLD), str(hdr)]
+        proc = subprocess.run(cmd, input=stdin_data, capture_output=True, env=dict(os.environ, **extra_env))
+        if proc.returncode != 0:
+            raise AssertionError(f"[menu/{label}] rc={proc.returncode}: {proc.stderr.decode(errors='replace').strip()}")
+        expected_frames = expected_output_frames(NUM_INPUT_FRAMES, mult)
+        if len(proc.stdout) != expected_frames * size:
+            raise AssertionError(f"[menu/{label}] tamaño inesperado {len(proc.stdout)} != {expected_frames * size}")
+        unpacked = [unpack_rgb(proc.stdout[i * size : (i + 1) * size], hdr) for i in range(expected_frames)]
+        min_psnr = math.inf
+        for k in range(1, NUM_INPUT_FRAMES):
+            if extra_env.get("FG_VIDEO_EXTRAP") == "1":
+                gen_indices = [1 + (k - 1) * mult + 1]
+            else:
+                gen_indices = [1 + (k - 1) * mult + j for j in range(mult - 1)]
+            for gi in gen_indices:
+                psnr = compute_psnr(in_unpacked[k], unpacked[gi], peak)
+                min_psnr = min(min_psnr, psnr)
+                if psnr < 55.0:
+                    raise AssertionError(
+                        f"[menu/{label}] cuadro k={k} idx={gi}: no entregó T1 limpio (PSNR vs T1 = {psnr:.2f} dB)"
+                    )
+        print(f"[lavapipe/menu-{label}] OK: auto-pausa activa, PSNR vs T1 min={min_psnr:.2f} dB (sin ghosting en cursor)")
+
+
+def render_dark_pan_pixel(x: int, y: int, frame_pos: float) -> tuple[float, float, float]:
+    """Escena oscura (brillo 0.02..0.11) con paneo suave (2 px/cuadro): NO debe disparar auto-pausa."""
+    sx = x + frame_pos * 2.0
+    sy = y + frame_pos * 0.5
+    r = clamp(0.05 + 0.03 * math.sin(sx * 0.14 + sy * 0.08) + 0.02 * math.cos(sy * 0.18))
+    g = clamp(0.05 + 0.03 * math.cos(sy * 0.15 - sx * 0.09) + 0.02 * math.sin(sx * 0.20))
+    b = clamp(0.06 + 0.025 * math.sin(sx * 0.19 - sy * 0.12) + 0.02 * math.cos(sx * 0.11 + sy * 0.11))
+    return (r, g, b)
+
+
+def run_dark_slow_pan_test(video_bin: str) -> None:
+    """Verifica que una escena oscura con paneo suave NO dispara falsamente la auto-pausa."""
+    in_frames = [
+        pack_custom_frame(lambda x, y, k=k: render_dark_pan_pixel(x, y, float(k)), WIDTH, HEIGHT, 0)
+        for k in range(NUM_INPUT_FRAMES)
+    ]
+    size = frame_size_bytes(0)
+    cmd = [video_bin, str(WIDTH), str(HEIGHT), str(FLOW_SCALE), "2", "0", str(UI_THRESHOLD), "0"]
+    proc = subprocess.run(cmd, input=b"".join(in_frames), capture_output=True)
+    if proc.returncode != 0:
+        raise AssertionError(f"[dark-pan] rc={proc.returncode}: {proc.stderr.decode(errors='replace').strip()}")
+    unpacked = [unpack_rgb(proc.stdout[i * size : (i + 1) * size], 0) for i in range(expected_output_frames(NUM_INPUT_FRAMES, 2))]
+    psnr_got: list[float] = []
+    psnr_t1: list[float] = []
+    for k in range(1, NUM_INPUT_FRAMES):
+        ref = unpack_rgb(pack_custom_frame(lambda x, y, t=k - 0.5: render_dark_pan_pixel(x, y, t), WIDTH, HEIGHT, 0), 0)
+        got = unpacked[1 + (k - 1) * 2]
+        t1 = unpack_rgb(in_frames[k], 0)
+        psnr_got.append(compute_psnr(ref, got, 1.0))
+        psnr_t1.append(compute_psnr(ref, t1, 1.0))
+    avg_got = sum(psnr_got) / len(psnr_got)
+    avg_t1 = sum(psnr_t1) / len(psnr_t1)
+    if avg_got <= avg_t1 + 4.0:
+        raise AssertionError(
+            f"[dark-pan] posible falso positivo de auto-pausa en escena oscura: interp={avg_got:.2f} dB vs T1={avg_t1:.2f} dB"
+        )
+    print(f"[lavapipe/dark-pan] OK: sin falso positivo (interp={avg_got:.2f} dB vs T1 estático={avg_t1:.2f} dB)")
+
+
+def render_fast_disocc_pixel(x: int, y: int, frame_pos: float, width: int, height: int, dx: float) -> tuple[float, float, float]:
+    """Objeto rápido de alto contraste cruzando un fondo texturizado."""
+    ox = 24.0 + frame_pos * dx
+    oy = 24.0
+    ow = 56.0
+    oh = 96.0
+    lx = x - ox
+    ly = y - oy
+    if 0.0 <= lx < ow and 0.0 <= ly < oh:
+        u = lx / (ow - 1.0)
+        v = ly / (oh - 1.0)
+        pat = 0.18 * math.sin(lx * 0.28) * math.cos(ly * 0.22) + 0.14 * math.sin(lx * 0.42 + ly * 0.14)
+        return (clamp(0.92 - 0.12 * u + pat), clamp(0.76 - 0.18 * v + pat * 0.8), clamp(0.28 + 0.15 * u - pat * 0.4))
+    fx = x / float(width)
+    fy = y / float(height)
+    wave = 0.07 * math.sin(x * 0.18 + y * 0.11) + 0.05 * math.cos(y * 0.22 - x * 0.12)
+    chk = 0.05 if ((x // 8 + y // 8) % 2 == 0) else 0.0
+    return (
+        clamp(0.08 + 0.08 * fx + wave + chk),
+        clamp(0.14 + 0.10 * fy + wave + chk),
+        clamp(0.24 + 0.12 * (fx + fy) * 0.5 - wave * 0.4 + chk),
+    )
+
+
+def run_disocclusion_test(video_bin: str) -> None:
+    """Valida desoclusiones/halos con objeto rápido (dx=16 px/cuadro) sobre fondo texturizado en t=0.5 y t=1.5 (SDR y scRGB)."""
+    w, h, dx = 256, 144, 16.0
+    for hdr, mode_name in ((0, "SDR"), (2, "scRGB")):
+        in_frames = [
+            pack_custom_frame(lambda x, y, k=k: render_fast_disocc_pixel(x, y, float(k), w, h, dx), w, h, hdr)
+            for k in range(NUM_INPUT_FRAMES)
+        ]
+        stdin_data = b"".join(in_frames)
+        size = w * h * (8 if hdr == 2 else 4)
+        peak = reference_peak(hdr)
+        cmd = [video_bin, str(w), str(h), str(FLOW_SCALE), "2", "0", str(UI_THRESHOLD), str(hdr)]
+
+        # Interpolación t=0.5
+        p_int = subprocess.run(cmd, input=stdin_data, capture_output=True)
+        if p_int.returncode != 0:
+            raise AssertionError(f"[disocc/{mode_name}/interp] rc={p_int.returncode}: {p_int.stderr.decode(errors='replace').strip()}")
+        unp_int = [unpack_rgb(p_int.stdout[i * size : (i + 1) * size], hdr) for i in range(expected_output_frames(NUM_INPUT_FRAMES, 2))]
+        int_all: list[float] = []
+        int_band: list[float] = []
+        for k in range(1, NUM_INPUT_FRAMES):
+            ref = unpack_rgb(pack_custom_frame(lambda x, y, t=k - 0.5: render_fast_disocc_pixel(x, y, t, w, h, dx), w, h, hdr), hdr)
+            got = unp_int[1 + (k - 1) * 2]
+            bx0 = int(24 + (k - 1) * dx)
+            bx1 = int(24 + (k - 0.5) * dx)
+            int_all.append(compute_psnr_wh(ref, got, peak, w))
+            int_band.append(compute_psnr_wh(ref, got, peak, w, (bx0, 24, bx1, 120)))
+        avg_int_all = sum(int_all) / len(int_all)
+        avg_int_band = sum(int_band) / len(int_band)
+        if avg_int_all < 33.0 or avg_int_band < 22.0:
+            raise AssertionError(f"[disocc/{mode_name}/interp] PSNR bajo: global={avg_int_all:.2f} dB, banda={avg_int_band:.2f} dB")
+        print(
+            f"[lavapipe/disocc-interp] {mode_name} (t=0.5, dx=16) OK: "
+            f"global={avg_int_all:.2f} dB, banda desocluida={avg_int_band:.2f} dB"
+        )
+
+        # Extrapolación t=1.5
+        p_ext = subprocess.run(cmd, input=stdin_data, capture_output=True, env=dict(os.environ, FG_VIDEO_EXTRAP="1"))
+        if p_ext.returncode != 0:
+            raise AssertionError(f"[disocc/{mode_name}/extrap] rc={p_ext.returncode}: {p_ext.stderr.decode(errors='replace').strip()}")
+        unp_ext = [unpack_rgb(p_ext.stdout[i * size : (i + 1) * size], hdr) for i in range(expected_output_frames(NUM_INPUT_FRAMES, 2))]
+        ext_all: list[float] = []
+        ext_band: list[float] = []
+        for k in range(1, NUM_INPUT_FRAMES):
+            ref = unpack_rgb(pack_custom_frame(lambda x, y, t=k + 0.5: render_fast_disocc_pixel(x, y, t, w, h, dx), w, h, hdr), hdr)
+            got = unp_ext[1 + (k - 1) * 2 + 1]
+            bx0 = int(24 + k * dx)
+            bx1 = int(24 + (k + 0.5) * dx)
+            ext_all.append(compute_psnr_wh(ref, got, peak, w))
+            ext_band.append(compute_psnr_wh(ref, got, peak, w, (bx0, 24, bx1, 120)))
+        avg_ext_all = sum(ext_all) / len(ext_all)
+        avg_ext_band = sum(ext_band) / len(ext_band)
+        if avg_ext_all < 22.5 or avg_ext_band < 18.0:
+            raise AssertionError(f"[disocc/{mode_name}/extrap] PSNR bajo: global={avg_ext_all:.2f} dB, banda={avg_ext_band:.2f} dB")
+        print(
+            f"[lavapipe/disocc-extrap] {mode_name} (t=1.5, dx=16) OK: "
+            f"global={avg_ext_all:.2f} dB, banda desocluida={avg_ext_band:.2f} dB"
+        )
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Test de regresión de fg.hlsl vía Mesa Lavapipe.")
     parser.add_argument("video_bin", nargs="?", help="Ruta al binario build-linux/video")
@@ -456,13 +725,22 @@ def main() -> int:
 
     for hdr in (0, 1, 2):
         _, avg32 = run_mode(str(video_path), hdr, label="FP32")
+        if hdr == 0 and avg32 < 51.0:
+            raise AssertionError(f"SDR PSNR demasiado bajo ({avg32:.2f} dB < 51.0 dB): posible falso positivo de auto-pausa")
         _, avg16 = run_mode(str(video_path), hdr, extra_env={"FG_VIDEO_FP16": "1"}, label="FP16")
         if avg32 - avg16 > 0.05:
             raise AssertionError(f"hdr={hdr}: regresión FP16 > 0.05 dB ({avg32:.2f} -> {avg16:.2f} dB)")
         run_split_test(str(video_path), hdr)
         run_extrap_test(str(video_path), hdr)
 
-    print("[lavapipe] Todos los modos (FP32, FP16, split M=3 y extrapolación t=1.5 en SDR/HDR10/scRGB) pasaron correctamente.")
+    run_menu_static_test(str(video_path))
+    run_dark_slow_pan_test(str(video_path))
+    run_disocclusion_test(str(video_path))
+
+    print(
+        "[lavapipe] Todos los modos (FP32, FP16, split M=3, extrap t=1.5, menú estático, "
+        "paneo oscuro y desoclusión) pasaron correctamente."
+    )
     return 0
 
 
