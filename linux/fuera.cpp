@@ -51,7 +51,7 @@ static zxdg_output_manager_v1* outMgr;
 static wp_viewporter* porter;
 static wp_presentation* presentation;
 
-struct Output { wl_output* h; int x = 0, y = 0, w = 0, hh = 0; std::string name; };
+struct Output { wl_output* h; int x = 0, y = 0, w = 0, hh = 0, physW = 0, physH = 0, rot = 0; std::string name; };
 static std::deque<Output> outputs;
 struct Window { std::string uuid, title; org_kde_plasma_window* h; uint32_t state = 0, pid = 0; int x = 0, y = 0, w = 0, hh = 0; bool ready = false, gone = false; };
 static std::deque<Window> windows;
@@ -90,6 +90,11 @@ static const org_kde_plasma_window_management_listener wmL = [] {
     return l;
 }();
 
+static const wl_output_listener wlOutL = {
+    [](void* d, wl_output*, int32_t, int32_t, int32_t, int32_t, int32_t, const char*, const char*, int32_t tr) { ((Output*)d)->rot = tr; },
+    [](void* d, wl_output*, uint32_t flags, int32_t w, int32_t h, int32_t) { if (flags & WL_OUTPUT_MODE_CURRENT) { ((Output*)d)->physW = w; ((Output*)d)->physH = h; } },
+    [](auto...) {}, [](auto...) {} };
+
 static const zxdg_output_v1_listener outL = {
     [](void* d, zxdg_output_v1*, int32_t x, int32_t y) { ((Output*)d)->x = x; ((Output*)d)->y = y; },
     [](void* d, zxdg_output_v1*, int32_t w, int32_t h) { ((Output*)d)->w = w; ((Output*)d)->hh = h; },
@@ -106,7 +111,7 @@ static const wl_registry_listener regL = {
         else if (is(zxdg_output_manager_v1_interface)) bind(outMgr, zxdg_output_manager_v1_interface, 3);
         else if (is(wp_viewporter_interface)) bind(porter, wp_viewporter_interface, 1);
         else if (is(wp_presentation_interface)) bind(presentation, wp_presentation_interface, 1);
-        else if (is(wl_output_interface)) { wl_output* o; bind(o, wl_output_interface, 1); outputs.push_back({ o }); }
+        else if (is(wl_output_interface)) { wl_output* o; bind(o, wl_output_interface, 2); outputs.push_back({ o }); wl_output_add_listener(o, &wlOutL, &outputs.back()); }
     },
     [](auto...) {} };
 
@@ -148,7 +153,6 @@ static void makeLayer() {
     scaleUsed = settings().scale;
     scaled = scaleUsed && target->w > 0 && target->hh > 0 && std::min(home->w / (double)target->w, home->hh / (double)target->hh) > 1.01;
     layerW = scaled ? home->w : homeW; layerH = scaled ? home->hh : homeH;
-    if (scaleUsed && !scaled) LOG("FG_Scale: el juego ya llena la pantalla, no hay nada que agrandar. Póngalo en una ventana sin bordes y más pequeña");
     surf = wl_compositor_create_surface(comp);
     layer = zwlr_layer_shell_v1_get_layer_surface(shell, surf, home->h, ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY, "freegeneration");
     static const zwlr_layer_surface_v1_listener l = {
@@ -275,7 +279,7 @@ static void report(int64_t t) {
     if (!st.t0) st.t0 = t;
     if (t - st.t0 < 1000000000) return;
     double s = (t - st.t0) / 1e9, n = std::max(st.shown, 1), mean = st.sum / n;
-    if (FILE* f = fopen(cache("fps").c_str(), "w")) { fprintf(f, "%.0f FPS\n", st.shown / s); fclose(f); } // lo enseña MangoHud (ver el lanzador)
+    if (FILE* f = fopen(cache("fps.tmp").c_str(), "w")) { fprintf(f, "%.0f FPS\n", st.shown / s); fclose(f); rename(cache("fps.tmp").c_str(), cache("fps").c_str()); } // lo enseña MangoHud (ver el lanzador)
     if (settings().log) LOG("%.1f -> %.1f fps en pantalla (%d descartados), intervalo %.2f +- %.2f ms, peor %.2f; captura -> pantalla %.1f ms, peor %.1f (llega %.1f, GPU %.1f, cola %.1f, KWin %.1f, entrega %.2f, corte %.2f)%s", st.in / s, st.shown / s, st.lost, mean,
         std::sqrt(std::max(0.0, st.sum2 / n - mean * mean)), st.worst, st.lat / std::max(st.nlat, 1), st.latMax,
         st.late / std::max(st.in, 1), st.gpu / std::max(st.in, 1), st.buf / std::max(st.in, 1), st.comp / std::max(st.nlat, 1), phase, cut, st.flags & WP_PRESENTATION_FEEDBACK_KIND_ZERO_COPY ? ", directo" : "");
@@ -378,15 +382,21 @@ static void build() {
     for (auto& s : slot) s = { newCmd(), newFence() };
     for (auto& b : ring) b = { newCmd(), newSem(), newFence() };
     screenW = W; screenH = H;
-    if (scaled) {
-        const double px = W / (double)homeW, fit = std::min(layerW / (double)homeW, layerH / (double)homeH); // píxeles por unidad de Wayland; cuánto cabe
-        screenW = std::lround(layerW * px); screenH = std::lround(layerH * px);
-        upW = std::min<uint32_t>(std::lround(W * fit), screenW); upH = std::min<uint32_t>(std::lround(H * fit), screenH);
-        const bool quality = scaleUsed == 2 && fit > 1.3 && float16; // la red dobla la imagen: para agrandar poco no compensa
-        if (scaleUsed == 2 && !quality) LOG("FG_Scale: va con «rapido», %s", float16 ? "agranda menos de 1,3 veces" : "la GPU no puede con «calidad»");
-        up.reset(new Escala);
-        VK(up->init(f, dev, mp, FMT, quality, W, H, upW, upH));
-        LOG("agranda %ux%u a %ux%u, %s", W, H, upW, upH, quality ? "calidad" : "rápido");
+    if (scaleUsed) {
+        // Resolución física real del monitor (rotada si procede); si falta, se estima desde el tamaño lógico de la ventana.
+        const int outW = (home->rot & 1) ? home->physH : home->physW, outH = (home->rot & 1) ? home->physW : home->physH;
+        const uint32_t tgtW = outW > 0 && home->w > 0 ? std::lround(outW * (layerW / (double)home->w)) : std::lround(layerW * (W / (double)homeW));
+        const uint32_t tgtH = outH > 0 && home->hh > 0 ? std::lround(outH * (layerH / (double)home->hh)) : std::lround(layerH * (H / (double)homeH));
+        const double fit = std::min(tgtW / (double)W, tgtH / (double)H);
+        if (fit > 1.01) {
+            screenW = std::max(W, tgtW); screenH = std::max(H, tgtH);
+            upW = std::min<uint32_t>(std::lround(W * fit), screenW); upH = std::min<uint32_t>(std::lround(H * fit), screenH);
+            const bool quality = scaleUsed == 2 && fit > 1.3 && float16; // la red dobla la imagen: para agrandar poco no compensa
+            if (scaleUsed == 2 && !quality) LOG("FG_Scale: va con «rapido», %s", float16 ? "agranda menos de 1,3 veces" : "la GPU no puede con «calidad»");
+            up.reset(new Escala);
+            VK(up->init(f, dev, mp, FMT, quality, W, H, upW, upH));
+            LOG("agranda %ux%u a %ux%u, %s", W, H, upW, upH, quality ? "calidad" : "rápido");
+        } else LOG("FG_Scale: el juego ya llena la pantalla, no hay nada que agrandar. Póngalo en una ventana sin bordes y más pequeña");
     }
     begin(slot[0].c); ip->prepare(slot[0].c); if (up) up->prepare(slot[0].c); submit(slot[0].c, VK_NULL_HANDLE, VK_NULL_HANDLE, slot[0].done); wait(slot[0].done);
 
@@ -394,11 +404,14 @@ static void build() {
     VK(vkCreateWaylandSurfaceKHR(inst, &wi, nullptr, &vs));
     VkBool32 ok; vkGetPhysicalDeviceSurfaceSupportKHR(pd, fam, vs, &ok);
     VkSurfaceCapabilitiesKHR caps; VK(vkGetPhysicalDeviceSurfaceCapabilitiesKHR(pd, vs, &caps));
+    uint32_t pmN = 0; vkGetPhysicalDeviceSurfacePresentModesKHR(pd, vs, &pmN, nullptr);
+    std::vector<VkPresentModeKHR> pms(pmN); vkGetPhysicalDeviceSurfacePresentModesKHR(pd, vs, &pmN, pms.data());
+    const bool hasMailbox = std::find(pms.begin(), pms.end(), VK_PRESENT_MODE_MAILBOX_KHR) != pms.end();
     VkSwapchainCreateInfoKHR ci{ VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR };
     ci.surface = vs; ci.minImageCount = std::max(caps.minImageCount, 4u); ci.imageFormat = FMT; ci.imageColorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
     ci.imageExtent = { screenW, screenH }; ci.imageArrayLayers = 1; ci.imageUsage = VK_IMAGE_USAGE_TRANSFER_DST_BIT; ci.preTransform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
     ci.compositeAlpha = VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR; // no se declara opaca: KWin deja de pedir cuadros a un juego totalmente tapado
-    ci.presentMode = VK_PRESENT_MODE_MAILBOX_KHR; ci.clipped = VK_TRUE;
+    ci.presentMode = hasMailbox ? VK_PRESENT_MODE_MAILBOX_KHR : VK_PRESENT_MODE_FIFO_KHR; ci.clipped = VK_TRUE;
     VK(vkCreateSwapchainKHR(dev, &ci, nullptr, &swap));
     uint32_t n = 0; vkGetSwapchainImagesKHR(dev, swap, &n, nullptr);
     screen.resize(n); vkGetSwapchainImagesKHR(dev, swap, &n, screen.data());
@@ -581,6 +594,7 @@ static const pw_stream_events streamL = [] {
     e.process = [](void*) {
         pw_buffer *b, *last = nullptr;
         while ((b = pw_stream_dequeue_buffer(stream))) {
+            if (!b->buffer->n_datas) { pw_stream_queue_buffer(stream, b); continue; }
             const spa_data& d = b->buffer->datas[0];
             if (d.type != SPA_DATA_DmaBuf || (d.chunk->flags & SPA_CHUNK_FLAG_CORRUPTED) || !d.chunk->size) { pw_stream_queue_buffer(stream, b); continue; } // solo se movió el cursor
             if (last) pw_stream_queue_buffer(stream, last);
@@ -619,8 +633,12 @@ static int policy(const std::string& output) { // -1 si no se sabe
     return v >= 0 && v <= 2 ? v : -1;
 }
 static bool setPolicy(const std::string& output, int v) {
-    if (system(("kscreen-doctor output." + output + ".vrrpolicy." + POLICY[v] + " >/dev/null 2>&1").c_str())) return false;
-    return policy(output) == v;
+    const std::string arg = "output." + output + ".vrrpolicy." + POLICY[v];
+    pid_t pid = fork();
+    if (pid < 0) return false;
+    if (!pid) { int n = open("/dev/null", O_WRONLY); if (n >= 0) { dup2(n, 1); dup2(n, 2); close(n); } execlp("kscreen-doctor", "kscreen-doctor", arg.c_str(), (char*)nullptr); _exit(127); }
+    int st = 0; while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+    return WIFEXITED(st) && !WEXITSTATUS(st) && policy(output) == v;
 }
 static void freesyncOff(const Output& o) {
     const int s = settings().freesync;
@@ -633,8 +651,8 @@ static void freesyncOff(const Output& o) {
 }
 static void freesyncRestore() {
     FILE* a = fopen(cache("freesync.antes").c_str(), "r"); if (!a) return;
-    char o[32]; int v; bool ok = true;
-    while (fscanf(a, "%31[A-Za-z0-9-] %d ", o, &v) == 2) if (v > 0 && v <= 2) ok &= setPolicy(o, v);
+    char o[64]; int v; bool ok = true;
+    while (fscanf(a, "%63[A-Za-z0-9._-] %d ", o, &v) == 2) if (v > 0 && v <= 2) ok &= setPolicy(o, v);
     fclose(a);
     if (ok) unlink(cache("freesync.antes").c_str()); else LOG("no se pudo devolver FreeSync; se reintenta en el próximo arranque");
 }
@@ -723,13 +741,14 @@ int main(int argc, char** argv) { // sin argumentos: el atajo; «--juego PID»: 
     if (!target && argc == 2) exit(0); // se cerró mientras se reiniciaba
     if (!target) die("no hay ventana activa");
     unlink(cache("fallo").c_str());
-    if (outputOf(*target) == nullptr || target->w < 64) die("la ventana no se puede capturar");
+    if (outputOf(*target) == nullptr || target->w < 64 || target->hh < 64) die("la ventana no se puede capturar");
 
     mainLoop = pw_main_loop_new(nullptr);
     pw_loop* loop = pw_main_loop_get_loop(mainLoop);
     showTimer = pw_loop_add_timer(loop, [](void*, uint64_t) { tick(); }, nullptr);
     static char** args = argv;
     restartTimer = pw_loop_add_timer(loop, [](void*, uint64_t) {
+        if (outputOf(*target) != home) freesyncRestore(); // si se mudó de pantalla, no dejar FreeSync apagado en la anterior
         char self[4096] = {}; if (readlink("/proc/self/exe", self, sizeof self - 1) < 0) exit(1);
         execl(self, args[0], target->uuid.c_str(), nullptr); exit(1);
     }, nullptr);

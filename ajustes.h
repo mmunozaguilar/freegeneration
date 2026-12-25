@@ -82,7 +82,8 @@ struct Smoother {
     int plan(double at, double lat, int M, double refresh, Out* o, double pace = 0) {
         const double gap = at - last, before = due; last = at;
         if (!live) { live = true; mean = {}; came = at; due = at + lat; next = shift = 0; o[0] = { due, 1 }; return 1; }
-        const double dt = mean.add(mean.n ? std::min(gap, mean.value * 1.5) : gap); // un tirón suelto no cambia el paso
+        const double g = std::max(gap, 1e-3);
+        const double dt = mean.add(mean.n ? std::min(g, mean.value * 1.5) : g); // un tirón suelto no cambia el paso; g > 0 evita dividir por 0
         if (pace > 0) { pace = std::max(pace, dt / (MAX - 1)); if (refresh > 0) pace = refresh * std::ceil(pace / refresh - 0.05); }
         const double step = pace > 0 ? pace : refresh > 0 ? refresh * std::max(1.0, std::floor(dt / M / refresh + 0.05)) : dt / M;
         const double want = came + dt, e = at - want;
@@ -94,9 +95,9 @@ struct Smoother {
         if (pace > 0) {} else if (refresh > 0) shift = std::remainder(shift - miss, step); else next += miss;
         while (next < at + lat - step / 2) next += step; // un parón más largo que la reserva: esas ya no llegan
         int n = 0, made = 0;
-        const double near = pace > 0 ? step / 2 : step / 4;
-        for (; next <= due + near; next += step) {
-            const bool real = pace > 0 ? next > due - near : next >= due - near;
+        const double tol = pace > 0 ? step / 2 : step / 4; // no llamar «near»: macro de windef.h en Windows
+        for (; next <= due + tol; next += step) {
+            const bool real = pace > 0 ? next > due - tol : next >= due - tol;
             if (n == MAX || (!real && made == MAX - 1)) continue; // shortcut: a 4x, tras un tirón falta alguna; con más huecos en Interpolator (VRAM) cabrían
             made += !real;
             o[n++] = { next, real ? 1.f : std::max(0.f, float((next - before) / (due - before))) };

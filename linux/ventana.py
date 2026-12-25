@@ -31,6 +31,28 @@ def read_vdf(path):
     except (OSError, IndexError, AttributeError, TypeError): return {}  # Steam lo está escribiendo, o ha cambiado el formato
 
 
+def binary_vdf(data):
+    root = {}; stack = [root]; i = 0; n = len(data)
+    while i < n:
+        t = data[i]; i += 1
+        if t == 8:
+            if len(stack) > 1: stack.pop()
+            continue
+        end = data.find(b"\0", i)
+        if end < 0: break
+        k = data[i:end].decode(errors="replace").lower(); i = end + 1
+        if t == 0: d = {}; stack[-1][k] = d; stack.append(d)
+        elif t == 1:
+            end = data.find(b"\0", i)
+            if end < 0: break
+            stack[-1][k] = data[i:end].decode(errors="replace"); i = end + 1
+        elif t == 2:
+            if i + 4 > n: break
+            stack[-1][k] = struct.unpack_from("<I", data, i)[0]; i += 4
+        else: break
+    return root
+
+
 def steam_games(steam):
     """{clave: (nombre, línea de lanzamiento, carpeta)}. La clave es el SteamGameId que recibe el lanzador."""
     games = {}
@@ -47,8 +69,9 @@ def steam_games(steam):
             if key in games and app.get("launchoptions"): games[key] = (games[key][0], app["launchoptions"], games[key][2])
         try: data = (user / "shortcuts.vdf").read_bytes()
         except OSError: continue
-        for m in re.finditer(rb"(?is)\x02appid\0(.{4}).*?\x01appname\0(.*?)\0.*?\x01launchoptions\0(.*?)\0", data):
-            games[str(struct.unpack("<I", m[1])[0] << 32 | 0x02000000)] = (m[2].decode(errors="replace"), m[3].decode(errors="replace"), "")
+        for sc in binary_vdf(data).get("shortcuts", {}).values():
+            if isinstance(sc, dict) and isinstance(sc.get("appid"), int) and sc.get("appname"):
+                games[str(sc["appid"] << 32 | 0x02000000)] = (sc["appname"], sc.get("launchoptions", ""), "")
     return games
 
 
@@ -140,7 +163,7 @@ class Backend(QObject):
 
     def __init__(self, steam=HOME / ".local/share/Steam"):
         super().__init__()
-        self.key, self.p, self._message, self._live = "", {}, "", {}
+        self.key, self.p, self._message, self._live, self._hz = "", {}, "", {}, 0
         games = steam_games(steam)
         self.lines = {k: line for k, (_, line, _) in games.items()}
         self.dirs = {k: where for k, (_, _, where) in games.items()}
@@ -186,14 +209,19 @@ class Backend(QObject):
 
     def read(self):
         p = load(self.key)
-        def number(name, default, low, high):
-            try: return min(max(float(p.get(name, default)), low), high)
+        aliases = {"true": 1, "false": 0, "solo": 1, "no": 0, "rapido": 1, "rápido": 1, "calidad": 2}
+        def number(name, default, low, high, words=()):
+            raw = p.get(name)
+            if raw is None: return default
+            s = raw.strip().lower().replace(",", ".")
+            if s in words: return aliases[s]
+            try: return min(max(float(s), low), high)
             except ValueError: return default  # escrito a mano: «auto» o una errata
-        self.p = {"FG_INSIDE": int(number("FG_INSIDE", 0, 0, 1)), "FG_MULTIPLIER": int(number("FG_MULTIPLIER", 2, 1, 4)),
-                  "FG_FPS_LIMIT": int(number("FG_FPS_LIMIT", 0, 0, 1000)), "FG_ADAPTIVE": int(number("FG_ADAPTIVE", 0, 0, 2)),
-                  "FG_TARGET_FPS": int(number("FG_TARGET_FPS", 0, 0, 1000)), "FG_PERFORMANCE": int(number("FG_PERFORMANCE", 0, 0, 1)), "FG_SMOOTH": int(number("FG_SMOOTH", 0, 0, 1)),
+        self.p = {"FG_INSIDE": int(number("FG_INSIDE", 0, 0, 1, ("true", "false", "solo"))), "FG_MULTIPLIER": int(number("FG_MULTIPLIER", 2, 1, 4)),
+                  "FG_FPS_LIMIT": int(number("FG_FPS_LIMIT", 0, 0, 1000)), "FG_ADAPTIVE": int(number("FG_ADAPTIVE", 0, 0, 2, ("true", "false"))),
+                  "FG_TARGET_FPS": int(number("FG_TARGET_FPS", 0, 0, 1000)), "FG_PERFORMANCE": int(number("FG_PERFORMANCE", 0, 0, 1, ("true", "false"))), "FG_SMOOTH": int(number("FG_SMOOTH", 0, 0, 1, ("true", "false"))),
                   "FG_FLOW_SCALE": number("FG_FLOW_SCALE", 0.5, 0.25, 1), "FG_UI_THRESHOLD": number("FG_UI_THRESHOLD", 0.5, 0, 1),
-                  "FG_SCALE": int(number("FG_SCALE", 0, 0, 2)), "FG_MANGOHUD": int(number("FG_MANGOHUD", 0, 0, 1)), "FG_FREESYNC": int(number("FG_FREESYNC", freesync(), 0, 1))}
+                  "FG_SCALE": int(number("FG_SCALE", 0, 0, 2, ("no", "rapido", "rápido", "calidad"))), "FG_MANGOHUD": int(number("FG_MANGOHUD", 0, 0, 1, ("true", "false"))), "FG_FREESYNC": int(number("FG_FREESYNC", freesync(), 0, 1, ("true", "false")))}
         self.changed.emit()
 
     @pyqtSlot(str, float)
@@ -210,6 +238,7 @@ class Backend(QObject):
 
     def store(self):
         old, new = load(self.key), self.values()
+        if old.get("FG_INSIDE", "").strip().lower() == "solo" and self.p["FG_INSIDE"] == 1: new["FG_INSIDE"] = "solo"  # conserva «solo» salvo si se apaga
         if "FG_FREESYNC" not in old and self.p["FG_FREESYNC"] == freesync(): del new["FG_FREESYNC"]  # sin tocarlo, sigue al ajuste general
         try: save(self.key, old | new)  # conserva lo que la ventana no enseña, como FG_LOG
         except OSError as e: self.say(f"No se pudo guardar: {e}"); return
@@ -260,13 +289,20 @@ class Backend(QObject):
     @pyqtProperty(str, notify=told)
     def message(self): return self._message
 
+    @pyqtSlot(float)
+    def setScreenHz(self, hz):
+        hz = round(hz) if hz > 0 else 0
+        if hz and hz != self._hz: self._hz = hz; self.changed.emit()
+
     @pyqtProperty("QVariantMap", notify=changed)
     def rate(self):
         """Fps del juego y en pantalla. real = 0 si no se pueden saber de antemano."""
         if not self.p: return {"real": 0, "shown": 0, "text": "", "advice": 0, "free": False, "note": ""}
         inside, m, real = self.p["FG_INSIDE"], 2 if self.p["FG_ADAPTIVE"] else self.p["FG_MULTIPLIER"], self.p["FG_FPS_LIMIT"]
         free = not real and (m == 1 or not inside and (not self.p["FG_MANGOHUD"] or self.p["FG_ADAPTIVE"] == 2))  # nadie pone el límite automático
-        hz = round(QGuiApplication.primaryScreen().refreshRate()); text = note = ""; advice = 0
+        scr = QGuiApplication.primaryScreen()
+        hz = self._hz or (round(scr.refreshRate()) if scr else 0)
+        text = note = ""; advice = 0
         if self.p["FG_ADAPTIVE"]: real, text = 0, f"Usted ve hasta {min(self.p['FG_TARGET_FPS'] or hz, hz)}"
         elif not real and m == 1: text = "Sin generar cuadros"
         elif not real and inside: real = int(hz * 0.98 / m)  # como layer.cpp
@@ -291,6 +327,10 @@ def show(backend):
     engine = QQmlApplicationEngine()
     engine.rootContext().setContextProperty("backend", backend)
     engine.load(QUrl.fromLocalFile(str(Path(__file__).resolve().with_name("ventana.qml"))))
+    if engine.rootObjects():
+        win = engine.rootObjects()[0]
+        sync = lambda s=None: backend.setScreenHz((s or win.screen()).refreshRate() if (s or win.screen()) else 0)
+        win.screenChanged.connect(sync); sync()
     return engine
 
 

@@ -68,8 +68,24 @@ esac
 juego=; a=
 if [ $# -gt 0 ]; then
   juego=1; clave=$SteamGameId # vale también para los juegos añadidos a mano a Steam
-  case $clave in ''|0) # sin Steam: el .exe o, si no hay, el programa. El perfil vacío hace que salga en la ventana
-    clave=$1; for k; do case $k in *.[eE][xX][eE]) clave=$k ;; esac; done; clave=${clave##*[/\\]}
+  case $clave in ''|0) # sin Steam: el .exe o, si no hay, el primer programa tras envoltorios comunes. El perfil vacío hace que salga en la ventana
+    clave=; saltar=
+    for k; do
+      case $k in *.[eE][xX][eE]) clave=$k ;; esac
+    done
+    if [ -z "$clave" ]; then
+      for k; do
+        if [ "$saltar" = gs ]; then [ "$k" = -- ] && saltar=; continue; fi
+        case ${k##*/} in
+          gamescope) saltar=gs; continue ;;
+          env|gamemoderun|game-performance|mangohud|prime-run|nice|taskset|--) continue ;;
+          *=*|-*) continue ;;
+        esac
+        clave=$k; break
+      done
+      [ "$clave" ] || clave=$1
+    fi
+    clave=${clave##*[/\\]}
     mkdir -p "$perfiles" && : >> "$perfiles/$clave" ;;
   esac
   if [ -f "$perfiles/$clave" ]; then while IFS= read -r l || [ "$l" ]; do [ "$l" ] && ajuste "${l%%=*}" "${l#*=}"; done < "$perfiles/$clave"; fi
@@ -123,7 +139,8 @@ if [ "$dentro" ]; then export FREEGENERATION=1 FREEGENERATION_HZ="${FREEGENERATI
 else unset FREEGENERATION; fi
 fuera=$HOME/.local/lib/freegeneration/fuera
 if [ -x "$fuera" ] && [ ! "$sinfuera" ]; then # se enciende solo cuando sale la ventana del juego (dentro, solo si la capa no puede con él); con el entorno limpio, para que no se le enganche nada de Steam
+  log=; [ -S /run/systemd/journal/stdout ] && command -v systemd-cat >/dev/null 2>&1 && log="systemd-cat -t freegeneration"
   env -i HOME="$HOME" PATH="$PATH" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" WAYLAND_DISPLAY="$WAYLAND_DISPLAY" DBUS_SESSION_BUS_ADDRESS="$DBUS_SESSION_BUS_ADDRESS" \
-    ${XDG_CACHE_HOME:+XDG_CACHE_HOME="$XDG_CACHE_HOME"} setsid -f systemd-cat -t freegeneration "$fuera" --juego $$ </dev/null >/dev/null 2>&1
+    ${XDG_CACHE_HOME:+XDG_CACHE_HOME="$XDG_CACHE_HOME"} setsid -f $log "$fuera" --juego $$ </dev/null >/dev/null 2>&1
 fi
 exec "$@"

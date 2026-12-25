@@ -46,10 +46,12 @@ static const float CELL = 4; // píxeles de luma por celda de flujo
 float luma(float3 c) { return dot(c, float3(0.299, 0.587, 0.114)); }
 
 [numthreads(8, 8, 1)] void Luma(uint3 id : SV_DispatchThreadID) {
+    if (any(id.xy >= uint2(size))) return;
     OutL[id.xy] = luma(enc(T0.SampleLevel(S, (id.xy + 0.5) / size, 0).rgb));
 }
 
 [numthreads(8, 8, 1)] void Down(uint3 id : SV_DispatchThreadID) {
+    if (any(id.xy >= uint2(size))) return;
     float2 uv = (id.xy + 0.5) / size, d = 0.5 / size;
     OutL[id.xy] = 0.25 * (T0.SampleLevel(S, uv + d * float2(-1, -1), 0).r + T0.SampleLevel(S, uv + d * float2(1, -1), 0).r
                         + T0.SampleLevel(S, uv + d * float2(-1, 1), 0).r + T0.SampleLevel(S, uv + d * float2(1, 1), 0).r);
@@ -80,6 +82,7 @@ float self(float2 c, float2 v) {
 }
 
 [numthreads(8, 8, 1)] void Search(uint3 id : SV_DispatchThreadID) {
+    if (any(id.xy >= uint2(size))) return;
     float2 c = (id.xy + 0.5) * CELL; // centro de la celda en píxeles de luma
     static const float2 N[9] = { {0,0}, {-1,-1}, {1,-1}, {-1,1}, {1,1}, {0,-1}, {0,1}, {-1,0}, {1,0} };
     uint i; float2 R[16];
@@ -174,6 +177,7 @@ float self(float2 c, float2 v) {
 
 // Mediana vectorial 3x3: quita vectores sueltos sin promediar los bordes de los objetos
 [numthreads(8, 8, 1)] void Median(uint3 id : SV_DispatchThreadID) {
+    if (any(id.xy >= uint2(size))) return;
     float2 v[9]; uint i, j;
     [unroll] for (i = 0; i < 9; i++) v[i] = F0[clamp(int2(id.xy) + int2(i % 3, i / 3) - 1, 0, int2(size) - 1)];
     float bd = 1e9; float2 best = v[4];
@@ -245,6 +249,7 @@ float3 sharp(Texture2D T, float2 p) {
 // no cambia de un cuadro a otro y el movimiento del flujo no lo explica mejor que estar quieto.
 float far(float3 a, float3 b) { float3 d = abs(a - b); return max(d.r, max(d.g, d.b)); }
 [numthreads(8, 8, 1)] void Hud(uint3 id : SV_DispatchThreadID) {
+    if (any(id.xy >= uint2(size))) return;
     float2 p = id.xy + 0.5;
     static const float2 R[8] = { {-2,0}, {2,0}, {0,-2}, {0,2}, {-12,-12}, {12,-12}, {-12,12}, {12,12} };
     float3 a = enc(T0[id.xy].rgb), z = enc(T1[id.xy].rgb);
@@ -271,6 +276,7 @@ float far(float3 a, float3 b) { float3 d = abs(a - b); return max(d.r, max(d.g, 
 // T0/T1 = luma anterior/nueva, F0/F1 = flujo adelante/atrás. Todo en píxeles de luma.
 // Los [unroll] son para que V quede en registros: en bucle va a memoria y cuesta 0,4 ms más (RX 9070 XT, 1440p).
 [numthreads(8, 8, 1)] void Layers(uint3 id : SV_DispatchThreadID) {
+    if (any(id.xy >= uint2(size))) return;
     float2 V[98], bg = 0, alt = 0; float far = 0; int top = 0, area = 0, cnt; uint i, n;
     [unroll] for (i = 0; i < 98; i++) {
         int2 q = clamp(int2(id.xy) * 2 + 1 + (int2(i % 49 % 7, i % 49 / 7) - 3) * 4, 0, int2(lumaSize / CELL + 0.75) - 1);
@@ -291,6 +297,7 @@ float far(float3 a, float3 b) { float3 d = abs(a - b); return max(d.r, max(d.g, 
 }
 
 [numthreads(8, 8, 1)] void Render(uint3 id : SV_DispatchThreadID) {
+    if (any(id.xy >= uint2(size))) return;
     float2 p = id.xy + 0.5;
     if (t >= 1) { OutC[id.xy] = float4(T1[id.xy].rgb, 1); return; }
     if (F0[uint2(0, 0)].x >= CUT * 0.99) { OutC[id.xy] = float4(t < 0.5 ? T0[id.xy].rgb : T1[id.xy].rgb, 1); return; }

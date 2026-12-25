@@ -468,46 +468,53 @@ ApplicationWindow {
         leftPadding: 32 * win.u; rightPadding: leftPadding; topPadding: leftPadding; bottomPadding: leftPadding // «padding» a secas lo pisa el estilo
         background: Rectangle { color: win.base; Rectangle { width: win.u; height: parent.height; color: win.line } }
         Overlay.modal: Rectangle { color: Qt.alpha("black", 0.55) }
-        Column {
-            width: parent.width; spacing: 24 * win.u
-            Item {
-                width: parent.width; height: 40 * win.u
-                Text { anchors.verticalCenter: parent.verticalCenter; text: "Más ajustes"; color: win.ink; font.family: win.display; font.italic: true; font.pixelSize: 30 * win.u }
-                PlainButton { anchors.right: parent.right; text: "Cerrar"; focus: true; onClicked: more.close() }
-            }
-            Percent { width: parent.width; key: "FG_FLOW_SCALE"; name: "Detalle del movimiento"; from: 0.25; note: "Más detalle sigue mejor lo fino y gasta más GPU." }
-            Percent { width: parent.width; key: "FG_UI_THRESHOLD"; name: "Protección del HUD"; note: "Súbala si los marcadores del juego tiemblan." }
+        Flickable {
+            anchors.fill: parent; clip: true
+            contentWidth: width; contentHeight: moreCol.implicitHeight
+            boundsBehavior: Flickable.StopAtBounds
+            ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
             Column {
-                width: parent.width; spacing: 8 * win.u; opacity: win.p.FG_ADAPTIVE ? 1 : 0.45; enabled: win.p.FG_ADAPTIVE > 0
-                Text { text: "Fps que busca Auto"; color: win.ink; font: win.font }
-                Amount { width: parent.width; key: "FG_TARGET_FPS"; name: "Fps que busca Auto" }
-                Toggle { width: parent.width; key: "FG_ADAPTIVE"; on: 2; off: 1; text: "Generar solo los que falten"; note: "El juego va a todo lo que pueda y Auto completa el resto." }
-            }
-            Column {
-                width: parent.width; spacing: 8 * win.u; opacity: win.p.FG_INSIDE ? 0.45 : 1; enabled: !win.p.FG_INSIDE
-                Text { text: "Agrandar hasta llenar la pantalla"; color: win.ink; font: win.font }
-                Row {
-                    spacing: 10 * win.u
-                    Repeater {
-                        model: ["No", "Rápido", "Calidad"]
-                        PlainButton {
-                            required property int index
-                            required property string modelData
-                            readonly property bool chosen: win.p.FG_SCALE === index
-                            text: modelData; onClicked: backend.set("FG_SCALE", index)
-                            strong: chosen; checkable: true; autoExclusive: true; checked: chosen
-                            Accessible.role: Accessible.RadioButton; Accessible.name: "Agrandar: " + modelData
+                id: moreCol
+                width: parent.width; spacing: 24 * win.u
+                Item {
+                    width: parent.width; height: 40 * win.u
+                    Text { anchors.verticalCenter: parent.verticalCenter; text: "Más ajustes"; color: win.ink; font.family: win.display; font.italic: true; font.pixelSize: 30 * win.u }
+                    PlainButton { anchors.right: parent.right; text: "Cerrar"; focus: true; onClicked: more.close() }
+                }
+                Percent { width: parent.width; key: "FG_FLOW_SCALE"; name: "Detalle del movimiento"; from: 0.25; note: "Más detalle sigue mejor lo fino y gasta más GPU." }
+                Percent { width: parent.width; key: "FG_UI_THRESHOLD"; name: "Protección del HUD"; note: "Súbala si los marcadores del juego tiemblan." }
+                Column {
+                    width: parent.width; spacing: 8 * win.u; opacity: win.p.FG_ADAPTIVE ? 1 : 0.45; enabled: win.p.FG_ADAPTIVE > 0
+                    Text { text: "Fps que busca Auto"; color: win.ink; font: win.font }
+                    Amount { width: parent.width; key: "FG_TARGET_FPS"; name: "Fps que busca Auto" }
+                    Toggle { width: parent.width; key: "FG_ADAPTIVE"; on: 2; off: 1; text: "Generar solo los que falten"; note: "El juego va a todo lo que pueda y Auto completa el resto." }
+                }
+                Column {
+                    width: parent.width; spacing: 8 * win.u; opacity: win.p.FG_INSIDE ? 0.45 : 1; enabled: !win.p.FG_INSIDE
+                    Text { text: "Agrandar hasta llenar la pantalla"; color: win.ink; font: win.font }
+                    Row {
+                        spacing: 10 * win.u
+                        Repeater {
+                            model: ["No", "Rápido", "Calidad"]
+                            PlainButton {
+                                required property int index
+                                required property string modelData
+                                readonly property bool chosen: win.p.FG_SCALE === index
+                                text: modelData; onClicked: backend.set("FG_SCALE", index)
+                                strong: chosen; checkable: true; autoExclusive: true; checked: chosen
+                                Accessible.role: Accessible.RadioButton; Accessible.name: "Agrandar: " + modelData
+                            }
                         }
                     }
+                    Text { width: parent.width; wrapMode: Text.Wrap; color: win.soft; font.family: win.font.family; font.pixelSize: 13 * win.u; text: "Ponga el juego sin bordes y a menos resolución que la pantalla. Calidad gasta bastante más GPU. Solo por fuera, mejor con mando: el cursor no coincide." }
                 }
-                Text { width: parent.width; wrapMode: Text.Wrap; color: win.soft; font.family: win.font.family; font.pixelSize: 13 * win.u; text: "Ponga el juego sin bordes y a menos resolución que la pantalla. Calidad gasta bastante más GPU. Solo por fuera, mejor con mando: el cursor no coincide." }
-            }
-            Toggle { width: parent.width; key: "FG_MANGOHUD"; text: "Abrir con MangoHud" }
-            Toggle { width: parent.width; key: "FG_FREESYNC"; inverted: true; enabled: !win.p.FG_INSIDE; text: "Apagar FreeSync al interpolar"; note: "Solo por fuera." }
-            Row {
-                spacing: 10 * win.u
-                PlainButton { text: "Copiar línea para Steam"; onClicked: backend.copy() }
-                PlainButton { text: "Valores de serie"; enabled: win.game.saved; onClicked: backend.forget() }
+                Toggle { width: parent.width; key: "FG_MANGOHUD"; text: "Abrir con MangoHud" }
+                Toggle { width: parent.width; key: "FG_FREESYNC"; inverted: true; enabled: !win.p.FG_INSIDE; text: "Apagar FreeSync al interpolar"; note: "Solo por fuera." }
+                Row {
+                    spacing: 10 * win.u
+                    PlainButton { text: "Copiar línea para Steam"; onClicked: backend.copy() }
+                    PlainButton { text: "Valores de serie"; enabled: win.game.saved; onClicked: backend.forget() }
+                }
             }
         }
     }

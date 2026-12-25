@@ -75,6 +75,8 @@ printf 'FG_INSIDE=1\nFG_FPS_LIMIT=80\nFG_MANGOHUD=1\nFG_NADA=1\n' > "$R/44"; rm 
 l SteamGameId=44 ./freegeneration sh -c 'echo "$FREEGENERATION $MANGOHUD ${MANGOHUD_CONFIG##*fps_limit=}"; cat "$HOME/.cache/freegeneration/juego"; echo $$' > "$t/o"
 es "perfil por dentro" "$(head -n1 "$t/o" | cut -d, -f1) $(ahora)" "1 1 0 FG_FPS_LIMIT=80 FG_INSIDE=1 FG_MANGOHUD=1"; es "juego abierto" "$(sed -n 2p "$t/o")" "$(sed -n 3p "$t/o") 44"; sleep 0.2; es "perfil con errata avisa" "$(grep -c FG_NADA "$t/avisos")" 1
 l SteamGameId=0 ./freegeneration echo 'C:\Mis juegos\Uno.EXE' > "$t/o"; es "sin Steam, por el .exe" "$(ls "$R" | grep Uno)" Uno.EXE
+l SteamGameId=0 ./freegeneration game-performance gamemoderun true; es "salta envoltorios nativos" "$(ls "$R" | grep -x true)" true
+l SteamGameId=0 ./freegeneration gamescope -W 2560 -H 1440 -- env FOO=1 /usr/bin/true; es "salta gamescope y env" "$(cut -d' ' -f2 "$t/.cache/freegeneration/juego")" true
 l FG_MangoHud=1 ./freegeneration; es "FG_MangoHud solo al abrir" "$r" 2
 
 if python3 -c 'import PyQt6.QtQuick' 2>/dev/null; then # la ventana, sin mostrarla, contra un Steam de mentira
@@ -83,7 +85,7 @@ if python3 -c 'import PyQt6.QtQuick' 2>/dev/null; then # la ventana, sin mostrar
   printf '"AppState"\n{\n"appid" "42"\n"name" "El \\"cuarenta\\" y dos"\n"installdir" "Cuarenta y dos"\n}' > "$st/steamapps/appmanifest_42.acf"; mkdir -p "$st/steamapps/common/Cuarenta y dos"
   printf '"AppState"\n{\n"appid" "7"\n"name" "Proton 11.0"\n}' > "$st/steamapps/appmanifest_7.acf"
   printf '"UserLocalConfigStore"{"Software"{"Valve"{"Steam"{"apps"{"42"{"x"{"y" ""}"LaunchOptions" "FG_Performance=1 ~/.local/bin/freegeneration %%command%%"}}}}}}' > "$st/userdata/1/config/localconfig.vdf"
-  printf '\0shortcuts\0\0000\0\2appid\0\1\2\3\4\1AppName\0Mío\0\1Exe\0x\0\1LaunchOptions\0\0\b\b\b' > "$st/userdata/1/config/shortcuts.vdf"
+  printf '\0shortcuts\0\0000\0\2appid\0\1\2\3\4\1AppName\0Mío\0\1Exe\0x\0\1LaunchOptions\0\0\b\0001\0\1AppName\0Otro\0\2appid\0\5\6\7\10\b\b\b' > "$st/userdata/1/config/shortcuts.vdf"
   l SteamGameId=42 ./freegeneration sleep 30 & sleep 0.5
   cat > "$t/v.py" <<'PY'
 import sys; sys.path.insert(0, "."); sys.dont_write_bytecode = True
@@ -93,8 +95,8 @@ from PyQt6.QtQuick import QQuickItem
 from PyQt6.QtTest import QTest
 app = v.QGuiApplication([]); b = v.Backend(); engine = v.show(b); assert engine.rootObjects(), "no carga ventana.qml"
 names = [g["name"] for g in b.games]
-assert names[0] == 'El "cuarenta" y dos' and b.live["key"] == "42" and "Mío" in names and not any("Proton" in n for n in names), names
-assert str(0x04030201 << 32 | 0x02000000) in b.lines
+assert names[0] == 'El "cuarenta" y dos' and b.live["key"] == "42" and "Mío" in names and "Otro" in names and not any("Proton" in n for n in names), names
+assert str(0x04030201 << 32 | 0x02000000) in b.lines and str(0x08070605 << 32 | 0x02000000) in b.lines
 assert b.p["FG_MULTIPLIER"] == 3 and b.p["FG_FPS_LIMIT"] == 50 and b.p["FG_PERFORMANCE"] == 1 and "FG_Performance" in b.steam["text"]
 before = v.load("42"); b.pick(0); QTest.qWait(400); assert not b.timer.isActive() and v.load("42") == before  # mirar no cambia nada
 v.save("42", before | {"FG_LOG": "1"})
@@ -133,9 +135,15 @@ b.set("FG_ADAPTIVE", 2); assert not b.rate["free"] and "Usted ve hasta" in b.rat
 b.forget(); assert not (v.PROFILES / "42").exists() and b.p["FG_MULTIPLIER"] == 2 and b.p["FG_INSIDE"] == 0
 assert b.rate["free"]
 b.set("FG_INSIDE", 1); hz = round(app.primaryScreen().refreshRate()); assert b.rate["real"] == int(hz * 0.98 / 2) and b.rate["shown"] == 2 * b.rate["real"], b.rate
+b.setScreenHz(144); assert b.rate["real"] == int(144 * 0.98 / 2) and b.rate["shown"] == 2 * b.rate["real"], b.rate; b.setScreenHz(hz)
 b.set("FG_MULTIPLIER", 4); b.set("FG_FPS_LIMIT", hz // 2); r = b.rate; assert (r["real"], r["shown"]) == (hz // 4, hz // 4 * 4) and "frena" in r["note"], r  # nunca promete más que la pantalla
 b.set("FG_SMOOTH", 1); r = b.rate; assert (r["real"], r["shown"]) == (hz // 2, hz) and r["note"] and "frena" not in r["note"], r
 b.forget(); (v.PROFILES / "42").write_text("FG_MULTIPLIER=dos\nFG_FPS_LIMIT=auto\n\nbasura\n"); b.pick(0); assert b.p["FG_MULTIPLIER"] == 2 and b.p["FG_FPS_LIMIT"] == 0
+(v.PROFILES / "42").write_text("FG_INSIDE=solo\nFG_SCALE=calidad\nFG_PERFORMANCE=true\nFG_FLOW_SCALE=0,75\n"); b.pick(0)
+assert b.p["FG_INSIDE"] == 1 and b.p["FG_SCALE"] == 2 and b.p["FG_PERFORMANCE"] == 1 and b.p["FG_FLOW_SCALE"] == 0.75, b.p
+b.set("FG_SMOOTH", 1); b.store(); assert v.load("42")["FG_INSIDE"] == "solo" and v.load("42")["FG_SCALE"] == "2"  # preserva «solo»
+b.set("FG_INSIDE", 0); b.store(); assert v.load("42")["FG_INSIDE"] == "0"
+b.forget()
 (v.HOME / ".local/share/Steam/steamapps/common/Cuarenta y dos/EasyAntiCheat").mkdir(); b2 = v.Backend(); assert b2.p["FG_INSIDE"] == 0 and "apagado" in b2.why; b2.set("FG_INSIDE", 1); assert "Cuidado" in b2.why; b2.timer.stop()
 mine = next(i for i, g in enumerate(b2.games) if g["name"] == "Mío"); b2.pick(mine); assert b2.p["FG_INSIDE"] == 0 and "en línea" in b2.why
 for h in range(0, 360, 5):  # cualquier arte da colores que se leen
@@ -208,6 +216,7 @@ int main() {
     const double r = 1000 / 180.0;
     for (double fps : { 60, 80, 90 }) { const double st = r * std::max(1.0, std::floor(1000 / fps / 2 / r + 0.05)); assert(smooth(1000 / fps, 0, 0, 2, r) < st * 1.01); }
     for (int M = 2; M <= 4; M++) for (double lat = 0.5; lat < 6; lat += 0.5) { int n = 0; assert(smooth(M * r, 0, 0, M, r, lat, &n) < r * 1.01 && n > 1850); } // cada cuadro real se ve, caiga donde caiga
+    { Smoother z; Smoother::Out o[Smoother::MAX]; z.plan(100, 1, 2, 0, o); z.plan(100, 1, 2, 0, o); assert(z.plan(116.6, 1, 2, 0, o) > 0 && z.next == z.next); } // gap 0 no envenena con NaN
     Settings a = settings();
     assert(a.mult == 3 && a.flow == 0.25f && a.perf && a.ui == 0 && a.adaptive && a.target == 141 && a.freesync == 0 && a.limit == 72 && a.log && a.smooth && !a.inside && !a.off);
     assert(!a.set("FG_MULTIPLIER", "5") && !a.set("FG_MULTIPLIER", "2x") && !a.set("FG_MULTIPLIER", "nan") && !a.set("FG_NADA", "1") && !a.set("FG_FLOW_SCALE", "") && a.mult == 3);
