@@ -213,6 +213,31 @@ for on in (0, 1):  # gris y bloqueado van siempre juntos
     QTest.qWait(200); hud = hud_engine.rootObjects()[0]; found = {i.property("key"): i for i in items(hud.contentItem()) if i.metaObject().indexOfProperty("checked") >= 0 and i.property("key")}
     assert len(found) > 5 and not lying(hud), lying(hud); assert found["FG_SMOOTH"].isEnabled() == (not on) and found["FG_LOW_LATENCY"].isEnabled()
     assert not [i for i in items(win.contentItem()) if i.property("key") == "FG_SMOOTH" and i.isEnabled() == bool(on)], "ventana"
+def own(i): return next((c for c in i.children() if c.metaObject().indexOfProperty("of") >= 0 and c.metaObject().indexOfProperty("box") >= 0), None)
+def explained(root, top=None):  # todo lo que se toca tiene explicación, y sale al pasar el ratón, también en gris
+    lost, seen = [], set()
+    for i in [i for i in items(top or root.contentItem()) if i.isVisible() and i.width() > 0]:
+        up = i
+        while up and not (own(up) and own(up).property("box").property("text")): up = up.parentItem()
+        if not up and (i.metaObject().indexOfProperty("checkable") >= 0 or i.metaObject().indexOfProperty("live") >= 0) and i.property("text") not in ("Minimizar", "Maximizar", "Cerrar", "Cerrar (Esc / Insert)", ""): lost.append((i.property("text"), "sin explicación"))
+        tip = own(i)
+        if not tip or not i.metaObject().indexOfProperty("of") < 0 and not i.property("of"): continue
+        box = i.parentItem()
+        while box and box.metaObject().indexOfProperty("contentY") < 0: box = box.parentItem()
+        if box: box.setProperty("contentY", max(0, min(box.property("contentHeight") - box.height(), i.mapToItem(box.property("contentItem"), QPointF(0, 0)).y() - 90)))
+        of, tip = tip.property("of"), tip.property("box"); tip.setProperty("delay", 0); QTest.mouseMove(root, v_point(2, 2)); QTest.qWait(30)
+        at = i.mapToScene(QPointF(i.width() / 2, i.height() / 2)); QTest.mouseMove(root, at.toPoint()); QTest.qWait(150)
+        body = tip.property("contentItem").parentItem(); r = body.mapRectToScene(QRectF(0, 0, body.width(), body.height()))
+        if not (tip.property("visible") and tip.property("text")) or r.contains(at) or r.left() < 0 or r.top() < 0 or r.right() > root.width() or r.bottom() > root.height(): lost.append((of, tip.property("visible"), i.isEnabled(), r, at))
+        seen.add(of)
+    QTest.mouseMove(root, v_point(2, 2)); return lost, seen
+from PyQt6.QtCore import QPoint as v_point, QRectF
+b.set("FG_EXTRAPOLATE", 1); b.set("FG_INSIDE", 1); b.set("FG_ADAPTIVE", 0); QTest.qWait(200)
+lost, seen = explained(hud); assert not lost, lost
+b.set("FG_ADAPTIVE", 2); QTest.qWait(200); lost, more_seen = explained(hud); assert not lost, lost; seen |= more_seen
+lost, more_seen = explained(win); assert not lost, lost; seen |= more_seen
+more.open(); QTest.qWait(400); lost, more_seen = explained(win, more.property("contentItem")); more.close(); QTest.qWait(400)
+seen |= more_seen; assert not lost, lost; assert set(v.TIPS) - seen <= {"limitar", "pantalla"}, set(v.TIPS) - seen  # solo salen a veces: con un límite que no cuadra y con varias pantallas
 del hud_engine, hud, found
 b.forget()
 (v.HOME / ".local/share/Steam/steamapps/common/Cuarenta y dos/EasyAntiCheat").mkdir(); b2 = v.Backend(); assert b2.p["FG_INSIDE"] == 0 and "apagado" in b2.why; b2.set("FG_INSIDE", 1); assert "Cuidado" in b2.why; b2.timer.stop()

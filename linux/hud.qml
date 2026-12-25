@@ -53,9 +53,26 @@ Window {
 
     // ------------------------------------------------------------ controles
 
+    component Tip: HoverHandler { // la explicación al pasar el ratón, también sobre lo que está en gris
+        id: over
+        property string of
+        property ToolTip box: ToolTip {
+            parent: over.parent; text: tips[over.of] ?? ""
+            delay: 400; visible: over.hovered && text !== ""
+            // encima; si no cabe, debajo: nunca bajo el puntero, que parpadearía
+            onAboutToShow: y = parent.mapToItem(null, 0, 0).y > implicitHeight + 12 ? -implicitHeight - 4 : parent.height + 4
+            padding: 10; contentWidth: Math.min(290, words.implicitWidth)
+            contentItem: Text { id: words; text: over.box.text; color: win.ink; font.pixelSize: 12; wrapMode: Text.Wrap }
+            background: Rectangle { color: win.raised; radius: 6; border.width: 1; border.color: win.line }
+        }
+    }
+
     component Chip: AbstractButton {
         id: chip
         property bool active
+        property string of
+        Tip { of: chip.of }
+        Accessible.description: tips[of] ?? ""
         implicitHeight: 30
         padding: 0
         focusPolicy: Qt.TabFocus
@@ -79,14 +96,11 @@ Window {
         id: sw
         property string key
         property string note: ""
-        property string tip: ""
         property bool inverted
         checked: ((win.p[key] ?? 0) === 1) !== inverted
         onToggled: backend.set(key, checked !== inverted ? 1 : 0)
-        hoverEnabled: true
-        ToolTip.visible: sw.hovered && sw.tip !== ""
-        ToolTip.text: sw.tip
-        ToolTip.delay: 350
+        Tip { of: sw.key }
+        Accessible.description: tips[key] ?? ""
         leftPadding: 0
         rightPadding: 0
         topPadding: 2
@@ -138,6 +152,7 @@ Window {
         property string key
         property string label
         property real from: 0
+        Tip { of: hs.key }
         spacing: 3
         width: parent ? parent.width : 300
         Item {
@@ -169,6 +184,7 @@ Window {
             from: hs.from
             to: 1
             stepSize: 0.05
+            Accessible.name: hs.label; Accessible.description: tips[hs.key] ?? ""
             value: win.p[hs.key] ?? 0.5
             onMoved: backend.set(hs.key, value)
             background: Rectangle {
@@ -204,6 +220,7 @@ Window {
         property string empty: "Auto"
         property int first: 60 // el primer «+»
         readonly property int value: win.p[key] ?? 0
+        Tip { of: amount.key }
         width: parent ? parent.width : 300
         height: 30
         Text {
@@ -224,6 +241,7 @@ Window {
             }
             TextField {
                 id: targetField
+                Accessible.name: amount.label; Accessible.description: tips[amount.key] ?? ""
                 width: 76; height: 26
                 leftPadding: 4; rightPadding: 4; topPadding: 0; bottomPadding: 0
                 horizontalAlignment: TextInput.AlignHCenter
@@ -375,6 +393,7 @@ Window {
                     width: parent.width
                     height: 38
                     onClicked: backend.togglePause()
+                    Tip { of: "pausa" }
                     background: Rectangle {
                         radius: 8
                         color: win.isPaused ? win.accent : (pauseBtn.hovered || pauseBtn.down ? Qt.lighter(win.raised, 1.25) : win.raised)
@@ -412,6 +431,7 @@ Window {
                                 required property var modelData
                                 width: Math.floor((multRow.width - 24) / 5)
                                 text: modelData.label
+                                of: "FG_MULTIPLIER:" + (modelData.auto ? "auto" : modelData.m)
                                 active: modelData.auto
                                     ? (win.p.FG_ADAPTIVE ?? 0) > 0
                                     : (win.p.FG_ADAPTIVE ?? 0) === 0 && (win.p.FG_MULTIPLIER ?? 2) === modelData.m
@@ -444,6 +464,7 @@ Window {
                                 required property string modelData
                                 width: Math.floor((adaptRow.width - 12) / 3)
                                 text: modelData
+                                of: "FG_ADAPTIVE:" + index
                                 active: (win.p.FG_ADAPTIVE ?? 0) === index
                                 onClicked: backend.set("FG_ADAPTIVE", index)
                             }
@@ -467,14 +488,12 @@ Window {
                     HudSwitch {
                         key: "FG_LOW_LATENCY"
                         text: "Baja latencia (VRR)"
-                        note: "Suelta antes el cuadro real / tearing por fuera (ideal VRR)"
-                        tip: "Reduce la retención del cuadro real (y usa tearing/menos cola por fuera). Ideal en pantallas VRR/FreeSync. Por dentro hace menos con Suavizar, Rellenar o Extrapolación."
+                        note: "El mando responde antes. Ideal con VRR"
                     }
                     HudSwitch {
                         key: "FG_EXTRAPOLATE"
                         text: "Extrapolación (experimental)"
-                        note: "Latencia mínima; más artefactos en bordes y giros rápidos"
-                        tip: "Muestra el cuadro real al instante y proyecta hacia adelante (t > 1). Menor latencia posible a cambio de más artefactos en bordes y desoclusiones."
+                        note: "El menor retraso; más fallos en bordes y giros rápidos"
                     }
                 }
 
@@ -504,6 +523,7 @@ Window {
                                 required property string modelData
                                 width: Math.floor((scaleRow.width - 12) / 3)
                                 text: modelData
+                                of: "FG_SCALE:" + index
                                 active: (win.p.FG_SCALE ?? 0) === index
                                 onClicked: backend.set("FG_SCALE", index)
                             }
@@ -554,6 +574,7 @@ Window {
                         anchors.verticalCenter: parent.verticalCenter
                         leftPadding: 0; rightPadding: 0; topPadding: 0; bottomPadding: 0
                         onClicked: backend.openFull()
+                        Tip { of: "completa" }
                         contentItem: Text {
                             text: "Abrir ventana completa"
                             color: fullLink.hovered ? win.ink : win.accent

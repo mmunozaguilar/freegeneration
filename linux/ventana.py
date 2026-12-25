@@ -12,6 +12,40 @@ CACHE = HOME / ".cache/freegeneration"
 COMMAND = HOME / ".local/bin/freegeneration"
 LINE = "~/.local/bin/freegeneration %command%"
 ONLY_AT_START = ("FG_INSIDE", "FG_MANGOHUD")
+# Lo que explica cada opción al pasar el ratón, en las dos ventanas. «clave:valor» si cada botón hace algo distinto.
+TIPS = {
+    "FG_MULTIPLIER:1": "No genera nada: se ven solo los cuadros del juego.",
+    "FG_MULTIPLIER:2": "Genera 1 cuadro por cada uno del juego: a 60 fps se ven 120. Es el que menos GPU gasta al generar.",
+    "FG_MULTIPLIER:3": "Genera 2 cuadros por cada uno del juego: a 60 fps se ven 180. Gasta más GPU que 2x y se notan más los fallos.",
+    "FG_MULTIPLIER:4": "Genera 3 cuadros por cada uno del juego: a 45 fps se ven 180. Es el que más GPU gasta y en el que más se notan los fallos.",
+    "FG_MULTIPLIER:auto": "Decide solo cuántos cuadros generar para acercarse a los fps que se buscan.",
+    "FG_ADAPTIVE:0": "Usa siempre el multiplicador elegido, vaya como vaya el juego.",
+    "FG_ADAPTIVE:1": "Cambia solo entre 1x, 2x, 3x y 4x según los fps del juego, para acercarse al objetivo sin pasarlo.",
+    "FG_ADAPTIVE:2": "El juego va a todo lo que pueda y solo se generan los cuadros que falten para llegar al objetivo. Más cuadros reales, pero el juego usa más la GPU.",
+    "FG_TARGET_FPS": "Los fps que se quieren ver en pantalla con Adaptativo o Rellenar. En automático, los Hz de la pantalla.",
+    "FG_FPS_LIMIT": "Tope de fps del juego, sin contar los generados. Dejarle aire a la GPU da un ritmo más parejo. En automático, con MangoHud se calcula solo según los Hz y el multiplicador. Vale al volver a abrir el juego.",
+    "FG_PERFORMANCE": "Generar cuesta cerca de una cuarta parte menos de GPU. No baja lo que gasta el juego. A cambio pierde un poco de calidad, sobre todo en rejas y barandas.",
+    "FG_SMOOTH": "Guarda medio cuadro más para repartirlos a un paso parejo: los tirones se notan menos y el mando responde un poco más tarde. Extrapolación la anula.",
+    "FG_LOW_LATENCY": "Enseña antes el cuadro real, así el mando responde antes. A cambio la imagen puede salir cortada en horizontal, salvo en pantallas con VRR o FreeSync. Por dentro hace menos con Suavizar, Rellenar o Extrapolación.",
+    "FG_EXTRAPOLATE": "Adivina el cuadro siguiente en vez de esperarlo: es lo que menos retraso añade, pero deja más fallos en los bordes y al girar rápido. Anula Suavizar.",
+    "FG_FLOW_SCALE": "Con cuánto detalle se mira el movimiento. Más alto sigue mejor lo fino y gasta más GPU; más bajo ahorra. Al cambiarlo se reinicia un instante.",
+    "FG_UI_THRESHOLD": "Deja quietos los marcadores, el mapa y los textos del juego. Súbala si tiemblan o se deforman; en 0 % no los protege.",
+    "FG_SCALE:0": "Deja la imagen al tamaño que la da el juego.",
+    "FG_SCALE:1": "Agranda la imagen hasta llenar la pantalla con FSR 1, que gasta poco. El juego debe ir sin bordes y a menos resolución que la pantalla. Solo por fuera.",
+    "FG_SCALE:2": "Agranda la imagen con CuNNy, una red neuronal: más nítida, pero gasta bastante más GPU. El juego debe ir sin bordes y a menos resolución que la pantalla. Solo por fuera.",
+    "FG_FREESYNC": "Apaga FreeSync en la pantalla mientras se generan cuadros y lo devuelve al acabar. Pruébelo si la pantalla parpadea. Vale desde la próxima vez que se encienda. Solo por fuera.",
+    "FG_SHOW_FPS": "Pone arriba a la derecha los fps que salen al monitor, con los generados incluidos. Solo por fuera.",
+    "FG_LOG": "Apunta medidas cada segundo en el registro del sistema, para buscar fallos. Déjelo apagado para jugar.",
+    "FG_MANGOHUD": "Abre el juego con MangoHud, que solo cuenta los cuadros del juego y no los generados. Vale al volver a abrir el juego.",
+    "FG_INSIDE": "Genera dentro del propio juego: menos retraso. No lo use en juegos en línea o con antitrampas: podrían expulsarlo. Apagado, trabaja por fuera y no toca el juego. Vale al volver a abrir el juego.",
+    "limitar": "Pone este límite de fps al juego para que cada cuadro dure lo mismo en pantalla. Vale al volver a abrir el juego.",
+    "pausa": "Deja de generar o vuelve a hacerlo sin cerrar el juego. También con Ctrl+Alt+S.",
+    "completa": "Abre la ventana con todos los juegos y sus ajustes. El juego sigue abierto.",
+    "mas": "Calidad, retraso, escalado y lo demás de este juego.",
+    "pantalla": "En qué pantalla juega: sus Hz se usan para calcular los fps que se ven y el límite aconsejado.",
+    "steam": "Copia lo que hay que pegar en Steam: Propiedades del juego, Opciones de lanzamiento.",
+    "serie": "Borra los ajustes guardados de este juego y vuelve a los de serie.",
+}
 
 
 # ---------------------------------------------------------------- Steam (solo se lee)
@@ -559,6 +593,7 @@ def single(name, replace=False):
 def show(backend, hud=False):
     engine = QQmlApplicationEngine()
     engine.rootContext().setContextProperty("backend", backend)
+    engine.rootContext().setContextProperty("tips", TIPS)
     engine.rootContext().setContextProperty("kde", "KDE" in os.environ.get("XDG_CURRENT_DESKTOP", "").upper())
     qml = "hud.qml" if hud else "ventana.qml"
     engine.load(QUrl.fromLocalFile(str(Path(__file__).resolve().with_name(qml))))

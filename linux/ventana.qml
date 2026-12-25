@@ -53,9 +53,26 @@ ApplicationWindow {
         visible: on; color: "transparent"; border.color: win.ink; border.width: 2 * win.u; radius: 6 * win.u
     }
 
+    component Tip: HoverHandler { // la explicación al pasar el ratón, también sobre lo que está en gris
+        id: over
+        property string of
+        property ToolTip box: ToolTip {
+            parent: over.parent; text: tips[over.of] ?? ""
+            delay: 400; visible: over.hovered && text !== ""
+            // encima; si no cabe, debajo: nunca bajo el puntero, que parpadearía
+            onAboutToShow: y = parent.mapToItem(null, 0, 0).y > implicitHeight + 12 ? -implicitHeight - 4 : parent.height + 4
+            padding: 10 * win.u; contentWidth: Math.min(290 * win.u, words.implicitWidth)
+            contentItem: Text { id: words; text: over.box.text; color: win.ink; font.family: win.font.family; font.pixelSize: 13 * win.u; wrapMode: Text.Wrap }
+            background: Rectangle { color: win.raised; radius: 6 * win.u; border.width: 1; border.color: win.line }
+        }
+    }
+
     component PlainButton: AbstractButton {
         id: plain
         property bool strong
+        property string of
+        Tip { of: plain.of }
+        Accessible.description: tips[of] ?? ""
         implicitHeight: 38 * win.u; implicitWidth: label.implicitWidth + 32 * win.u
         font.weight: Font.DemiBold
         background: Rectangle {
@@ -76,18 +93,15 @@ ApplicationWindow {
         id: toggle
         property string key
         property string note
-        property string tip: ""
+        property string of: key
         property bool inverted
         property int on: 1
         property int off: 0
         checked: (win.p[key] === on) !== inverted
         onToggled: backend.set(key, checked !== inverted ? on : off)
-        hoverEnabled: true
-        ToolTip.visible: toggle.hovered && toggle.tip !== ""
-        ToolTip.text: toggle.tip
-        ToolTip.delay: 400
+        Tip { of: toggle.of }
         padding: 0; spacing: 12 * win.u
-        Accessible.name: text; Accessible.description: note
+        Accessible.name: text; Accessible.description: tips[of] ?? ""
         indicator: Rectangle {
             width: 42 * win.u; height: 22 * win.u; radius: height / 2
             color: toggle.checked ? win.accent : win.raised; border.width: toggle.checked ? 0 : win.u; border.color: win.line
@@ -130,13 +144,14 @@ ApplicationWindow {
         property string empty: "Automático"
         readonly property int value: win.p[key] ?? 0
         implicitHeight: 44 * win.u
+        Tip { of: amount.key }
         function put(v) { backend.set(key, Math.max(0, Math.min(1000, v))) }
         Rectangle { anchors.fill: parent; radius: 4 * win.u; color: win.raised; border.width: field.activeFocus ? 2 * win.u : 0; border.color: win.ink }
         Step { text: "−"; Accessible.name: "Menos fps"; enabled: amount.value > 0; opacity: enabled ? 1 : 0.35; onClicked: amount.put(amount.value - 1) }
         TextField {
             id: field
             anchors.fill: parent; anchors.leftMargin: 42 * win.u; anchors.rightMargin: 42 * win.u
-            Accessible.name: amount.name
+            Accessible.name: amount.name; Accessible.description: tips[amount.key] ?? ""
             horizontalAlignment: TextInput.AlignHCenter; verticalAlignment: TextInput.AlignVCenter
             background: null; color: win.ink; selectionColor: win.accent; selectedTextColor: win.base; selectByMouse: true
             font.weight: Font.DemiBold; font.pixelSize: 16 * win.u
@@ -154,6 +169,7 @@ ApplicationWindow {
         property string name
         property string note
         property real from: 0
+        Tip { of: percent.key }
         spacing: 4 * win.u
         Item {
             width: parent.width; height: title.height
@@ -164,7 +180,7 @@ ApplicationWindow {
             id: slider
             width: parent.width; height: 26 * win.u; padding: 0
             from: percent.from; to: 1; stepSize: 0.05; value: win.p[percent.key] ?? 0.5
-            Accessible.name: percent.name
+            Accessible.name: percent.name; Accessible.description: tips[percent.key] ?? ""
             onMoved: backend.set(percent.key, value)
             background: Rectangle {
                 y: (slider.height - height) / 2; width: slider.width; height: 4 * win.u; radius: height / 2; color: win.raised
@@ -316,7 +332,7 @@ ApplicationWindow {
                 }
                 PlainButton {
                     visible: win.rate.advice > 0; strong: true; anchors.verticalCenter: parent.verticalCenter
-                    text: "Limitar a " + win.rate.advice + " para ir suave"; onClicked: backend.set("FG_FPS_LIMIT", win.rate.advice)
+                    of: "limitar"; text: "Limitar a " + win.rate.advice + " para ir suave"; onClicked: backend.set("FG_FPS_LIMIT", win.rate.advice)
                 }
                 Text {
                     visible: win.rate.note !== ""; anchors.verticalCenter: parent.verticalCenter
@@ -344,6 +360,9 @@ ApplicationWindow {
                     required property int index
                     readonly property bool automatic: index === 4
                     readonly property int m: index + 1
+                    readonly property string of: "FG_MULTIPLIER:" + (automatic ? "auto" : m)
+                    Tip { of: speed.of }
+                    Accessible.description: tips[of] ?? ""
                     width: (automatic ? 92 : 78) * win.u; height: multipliers.height
                     checkable: true; autoExclusive: true
                     checked: automatic ? win.p.FG_ADAPTIVE > 0 : !win.p.FG_ADAPTIVE && win.p.FG_MULTIPLIER === m
@@ -444,9 +463,9 @@ ApplicationWindow {
             id: buttons
             anchors { right: parent.right; verticalCenter: parent.verticalCenter }
             spacing: 10 * win.u
-            PlainButton { visible: !backend.steam.ok; strong: true; text: "Copiar línea para Steam"; onClicked: backend.copy() }
-            PlainButton { visible: win.any && backend.live.key === win.game.key; text: backend.paused ? "Reanudar" : "Pausar"; onClicked: backend.togglePause() }
-            PlainButton { text: "Más ajustes"; onClicked: more.open() }
+            PlainButton { visible: !backend.steam.ok; strong: true; of: "steam"; text: "Copiar línea para Steam"; onClicked: backend.copy() }
+            PlainButton { visible: win.any && backend.live.key === win.game.key; of: "pausa"; text: backend.paused ? "Reanudar" : "Pausar"; onClicked: backend.togglePause() }
+            PlainButton { of: "mas"; text: "Más ajustes"; onClicked: more.open() }
         }
     }
 
@@ -493,7 +512,7 @@ ApplicationWindow {
                     width: parent.width; spacing: 8 * win.u; opacity: win.p.FG_ADAPTIVE ? 1 : 0.45; enabled: win.p.FG_ADAPTIVE > 0
                     Text { text: "Fps que busca Auto"; color: win.ink; font: win.font }
                     Amount { width: parent.width; key: "FG_TARGET_FPS"; name: "Fps que busca Auto" }
-                    Toggle { width: parent.width; key: "FG_ADAPTIVE"; on: 2; off: 1; text: "Generar solo los que falten"; note: "El juego va a todo lo que pueda y Auto completa el resto." }
+                    Toggle { width: parent.width; key: "FG_ADAPTIVE"; of: "FG_ADAPTIVE:2"; on: 2; off: 1; text: "Generar solo los que falten"; note: "El juego va a todo lo que pueda y Auto completa el resto." }
                 }
                 Column {
                     width: parent.width; spacing: 8 * win.u; opacity: win.p.FG_INSIDE ? 0.45 : 1; enabled: !win.p.FG_INSIDE
@@ -506,7 +525,7 @@ ApplicationWindow {
                                 required property int index
                                 required property string modelData
                                 readonly property bool chosen: win.p.FG_SCALE === index
-                                text: modelData; onClicked: backend.set("FG_SCALE", index)
+                                of: "FG_SCALE:" + index; text: modelData; onClicked: backend.set("FG_SCALE", index)
                                 strong: chosen; checkable: true; autoExclusive: true; checked: chosen
                                 Accessible.role: Accessible.RadioButton; Accessible.name: "Agrandar: " + modelData
                             }
@@ -525,7 +544,7 @@ ApplicationWindow {
                                 required property int index
                                 required property var modelData
                                 readonly property bool chosen: backend.selectedScreen === index
-                                text: modelData.label; onClicked: backend.selectScreen(index)
+                                of: "pantalla"; text: modelData.label; onClicked: backend.selectScreen(index)
                                 strong: chosen; checkable: true; autoExclusive: true; checked: chosen
                                 Accessible.role: Accessible.RadioButton; Accessible.name: "Pantalla: " + modelData.label
                             }
@@ -535,14 +554,12 @@ ApplicationWindow {
                 Toggle {
                     width: parent.width; key: "FG_LOW_LATENCY"
                     text: "Baja latencia (VRR)"
-                    note: "Suelta antes el cuadro real (y usa tearing/menos cola por fuera). Ideal en monitores con VRR/FreeSync. Por dentro hace menos con Suavizar, Rellenar o Extrapolación."
-                    tip: "Reduce la retención del cuadro real y solicita presentación asíncrona por fuera (wp_tearing_control_v1). Recomendado en monitores VRR."
+                    note: "El mando responde antes. Ideal en pantallas con VRR o FreeSync."
                 }
                 Toggle {
                     width: parent.width; key: "FG_EXTRAPOLATE"
                     text: "Extrapolación (experimental)"
-                    note: "Muestra el cuadro real al instante y proyecta hacia adelante (t > 1). Latencia mínima, pero con más artefactos en bordes, desoclusiones y giros rápidos."
-                    tip: "No espera al siguiente cuadro del juego. Tiene prioridad sobre Suavizar y Baja latencia, a cambio de más artefactos visuales que la interpolación normal."
+                    note: "El menor retraso; más fallos en bordes y giros rápidos."
                 }
                 Toggle { width: parent.width; key: "FG_MANGOHUD"; text: "Abrir con MangoHud" }
                 Toggle { width: parent.width; key: "FG_SHOW_FPS"; enabled: !win.p.FG_INSIDE; text: "Ver FPS en pantalla"; note: "Los que salen al monitor, generados incluidos, arriba a la derecha. Solo por fuera." }
@@ -550,8 +567,8 @@ ApplicationWindow {
                 Toggle { width: parent.width; key: "FG_LOG"; text: "Guardar registro"; note: "Para buscar fallos. Déjelo apagado para jugar." }
                 Row {
                     spacing: 10 * win.u
-                    PlainButton { text: "Copiar línea para Steam"; onClicked: backend.copy() }
-                    PlainButton { text: "Valores de serie"; enabled: win.game.saved; onClicked: backend.forget() }
+                    PlainButton { of: "steam"; text: "Copiar línea para Steam"; onClicked: backend.copy() }
+                    PlainButton { of: "serie"; text: "Valores de serie"; enabled: win.game.saved; onClicked: backend.forget() }
                 }
             }
         }
