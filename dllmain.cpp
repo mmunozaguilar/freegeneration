@@ -6,6 +6,7 @@
 #include "ajustes.h"
 #include "windows/scaler.h"
 #include "windows/cunny.h"
+#include "windows/hud.h"
 #include <dwmapi.h>
 #include <dxgi1_4.h>
 #include <dxgi1_5.h>
@@ -52,6 +53,12 @@ static std::atomic<int>   g_adaptive{ g_env.adaptive };
 static std::atomic<int>   g_targetFps{ g_env.target };
 static std::atomic<int>   g_smooth{ g_env.smooth ? 1 : 0 };
 static std::atomic<int>   g_scaleMode{ std::clamp(g_env.scale, 0, 2) };
+static std::atomic<int>   g_paused{ 0 };
+static std::atomic<int>   g_hdrActive{ 0 };
+static std::atomic<HWND>  g_overlayWnd{ nullptr };
+
+static constexpr int  ID_HOTKEY_HUD    = 1;
+static constexpr UINT WM_FG_TOGGLE_HUD = WM_APP + 10;
 
 // Estadísticas expuestas vía GetStats.
 static std::atomic<int>   g_statActive{ 0 };
@@ -146,6 +153,8 @@ struct Engine {
     FastScaler scaler;
     CunnyScaler cunny;
     Capture cap;
+    InGameHud hud;
+    bool hotkeyReg = false;
     HANDLE arrived = nullptr, timer = nullptr;
 
     SIZE capSize{};       // tamaño de la textura capturada por WGC
@@ -254,6 +263,7 @@ struct Engine {
             if (FAILED(hr) && hdrActive) {
                 // Si el swapchain HDR falla, volver a SDR sin romper el arranque.
                 hdrActive = false;
+                g_hdrActive = 0;
                 d.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
                 hr = fac->CreateSwapChainForHwnd(dev.Get(), wnd, &d, nullptr, nullptr, &swap);
             }
@@ -335,13 +345,65 @@ struct Engine {
         return buildFlow();
     }
 
+    void toggleHud(bool fromApi) {
+        if (hud.isVisible()) {
+            hud.hide(true);
+            return;
+        }
+        if (!IsWindow(g_target) || IsIconic(g_target)) return;
+        if (!fromApi) {
+            HWND fg = GetForegroundWindow();
+            if (fg && fg != g_target && fg != wnd && !hud.ownsWindow(fg)) return;
+        }
+        hud.show(g_target);
+    }
+
+    static LRESULT CALLBACK overlayWndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
+        if (msg == WM_NCCREATE) {
+            auto* cs = reinterpret_cast<CREATESTRUCTW*>(lp);
+            SetWindowLongPtrW(h, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(cs->lpCreateParams));
+        }
+        auto* self = reinterpret_cast<Engine*>(GetWindowLongPtrW(h, GWLP_USERDATA));
+        if (self) {
+            if (msg == WM_HOTKEY && wp == ID_HOTKEY_HUD) {
+                self->toggleHud(false);
+                return 0;
+            }
+            if (msg == WM_FG_TOGGLE_HUD) {
+                self->toggleHud(true);
+                return 0;
+            }
+        }
+        return DefWindowProcW(h, msg, wp, lp);
+    }
+
     HRESULT init() {
-        WNDCLASSW wc{}; wc.lpfnWndProc = DefWindowProcW; wc.hInstance = g_dll; wc.lpszClassName = L"FreegenerationOverlay";
+        WNDCLASSW wc{}; wc.lpfnWndProc = overlayWndProc; wc.hInstance = g_dll; wc.lpszClassName = L"FreegenerationOverlay";
         RegisterClassW(&wc);
         wnd = CreateWindowExW(WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
-                              wc.lpszClassName, L"", WS_POPUP, 0, 0, 64, 64, nullptr, nullptr, g_dll, nullptr);
+                              wc.lpszClassName, L"", WS_POPUP, 0, 0, 64, 64, nullptr, nullptr, g_dll, this);
         if (!wnd) return HRESULT_FROM_WIN32(GetLastError());
         SetLayeredWindowAttributes(wnd, 0, 255, LWA_ALPHA); // opaca, pero los clics pasan al juego
+        g_overlayWnd.store(wnd, std::memory_order_release);
+        hotkeyReg = RegisterHotKey(wnd, ID_HOTKEY_HUD, MOD_NOREPEAT, VK_INSERT) != FALSE;
+
+        HudCallbacks hcb{};
+        hcb.mult        = &g_mult;
+        hcb.flowScale   = &g_flowScale;
+        hcb.perf        = &g_perf;
+        hcb.ui          = &g_ui;
+        hcb.adaptive    = &g_adaptive;
+        hcb.targetFps   = &g_targetFps;
+        hcb.smooth      = &g_smooth;
+        hcb.scaleMode   = &g_scaleMode;
+        hcb.paused      = &g_paused;
+        hcb.statActive  = &g_statActive;
+        hcb.statRealFps = &g_statRealFps;
+        hcb.statOutFps  = &g_statOutFps;
+        hcb.statMult    = &g_statMult;
+        hcb.hdrActive   = &g_hdrActive;
+        hud.create(g_dll, hcb);
+
         arrived = CreateEventW(nullptr, FALSE, FALSE, nullptr);
         timer = CreateWaitableTimerExW(nullptr, nullptr, 2 /* CREATE_WAITABLE_TIMER_HIGH_RESOLUTION */, TIMER_ALL_ACCESS);
         if (!timer) timer = CreateWaitableTimerW(nullptr, FALSE, nullptr);
@@ -371,12 +433,15 @@ struct Engine {
         SIZE s{};
         FG_TRY(cap.start(dev.Get(), g_target, arrived, s, wantHdr));
         hdrActive = (cap.dxgiFormat() == Capture::DXGI_HDR);
+        g_hdrActive = hdrActive ? 1 : 0;
         statStart = now();
         HRESULT hr = buildSize(s);
         if (SUCCEEDED(hr) && !hdrActive && cap.dxgiFormat() == Capture::DXGI_HDR) {
             // El swapchain HDR hizo fallback a SDR: alinear captura e interpolador a SDR para no mezclar formatos.
             cap.stop();
             FG_TRY(cap.start(dev.Get(), g_target, arrived, s, false));
+            hdrActive = false;
+            g_hdrActive = 0;
             hr = buildSize(s);
         }
         return hr;
@@ -386,14 +451,21 @@ struct Engine {
         if (v == visible) return;
         visible = v;
         ShowWindow(wnd, v ? SW_SHOWNOACTIVATE : SW_HIDE);
-        if (!v) g_statActive = 0;
+        if (v) hud.ensureTopmost();
+        else g_statActive = 0;
     }
 
     // Sigue al área cliente del juego (o al monitor completo cuando escala).
-    // Devuelve false si no es la ventana activa: entonces no se dibuja nada encima.
+    // Devuelve false si no es la ventana activa o está pausado: entonces no se dibuja nada encima.
     bool follow() {
+        if (g_paused.load() != 0) {
+            setVisible(false);
+            resetPacing();
+            return false;
+        }
         HWND fg = GetForegroundWindow(); // NULL un instante mientras Windows cambia de ventana: no cuenta
-        if ((fg && fg != g_target && fg != wnd) || IsIconic(g_target)) {
+        const bool ownFocus = (fg == g_target || fg == wnd || hud.ownsWindow(fg));
+        if ((fg && !ownFocus) || IsIconic(g_target)) {
             setVisible(false);
             resetPacing();
             return false;
@@ -411,6 +483,7 @@ struct Engine {
         GetWindowRect(wnd, &own);
         if (!EqualRect(&r, &own)) {
             SetWindowPos(wnd, HWND_TOPMOST, r.left, r.top, outSize.cx, outSize.cy, SWP_NOACTIVATE);
+            hud.ensureTopmost();
         }
         return true;
     }
@@ -421,10 +494,11 @@ struct Engine {
         INT64 tNow = now();
         double elapsedSec = (tNow - statStart) / 1e7;
         if (elapsedSec >= 0.5) {
+            const bool paused = g_paused.load() != 0;
             g_statRealFps = (float)(statReal / elapsedSec);
-            g_statOutFps = (float)(statOut / elapsedSec);
-            g_statMult = chosen;
-            g_statActive = visible ? 1 : 0;
+            g_statOutFps = paused ? 0.0f : (float)(statOut / elapsedSec);
+            g_statMult = paused ? 1 : chosen;
+            g_statActive = (!paused && visible) ? 1 : 0;
             statReal = 0;
             statOut = 0;
             statStart = tNow;
@@ -447,6 +521,14 @@ struct Engine {
             if (s.cx < 64 || s.cy < 64) return S_FALSE;
             FG_TRY(cap.resize(s));
             return buildSize(s);
+        }
+
+        if (g_paused.load() != 0) {
+            tex.Reset(); cap.release();
+            setVisible(false);
+            resetPacing();
+            updateStats(true, false);
+            return S_FALSE;
         }
 
         // Cambios en vivo desde la GUI / API externa
@@ -583,12 +665,24 @@ struct Engine {
                 updateStats(false, false);
             }
             else if (w == WAIT_FAILED) return HRESULT_FROM_WIN32(GetLastError());
-            for (MSG m; PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE);) DispatchMessageW(&m);
+            for (MSG m; PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE);) {
+                if (hud.translateMessage(&m)) continue;
+                TranslateMessage(&m);
+                DispatchMessageW(&m);
+            }
             if (FAILED(hr)) return hr; // p. ej. controlador reiniciado: se quita el overlay y el juego sigue
         }
     }
 
     ~Engine() {
+        g_overlayWnd.store(nullptr, std::memory_order_release);
+        if (wnd && hotkeyReg) {
+            UnregisterHotKey(wnd, ID_HOTKEY_HUD);
+            hotkeyReg = false;
+        }
+        hud.destroy();
+        g_paused = 0;
+        g_hdrActive = 0;
         g_statActive = 0;
         g_statRealFps = 0.0f;
         g_statOutFps = 0.0f;
@@ -680,6 +774,29 @@ FG_API void SetSmooth(int s) { g_smooth = s ? 1 : 0; }
 
 // Escalado (FG_Scale): 0 no, 1 rápido (Lanczos3 + RCAS), 2 calidad (CuNNy 3x12 DS).
 FG_API void SetScale(int s) { g_scaleMode = std::clamp(s, 0, 2); }
+
+// Pausa o reanuda la interpolación sin detener el Engine ni el atajo Insert.
+FG_API void SetPaused(int p) { g_paused = p ? 1 : 0; }
+
+// Muestra u oculta el menú HUD in-game (equivalente a pulsar Insert).
+FG_API void ToggleHud() {
+    HWND w = g_overlayWnd.load(std::memory_order_acquire);
+    if (w && IsWindow(w)) PostMessageW(w, WM_FG_TOGGLE_HUD, 0, 0);
+}
+
+// Lee los ajustes actuales en vivo (incluyendo cambios hechos desde el HUD in-game).
+FG_API void GetSettings(int* mult, float* flow, int* perf, float* ui, int* adaptive,
+                        int* targetFps, int* smooth, int* scale, int* paused) {
+    if (mult)      *mult      = g_mult.load();
+    if (flow)      *flow      = g_flowScale.load();
+    if (perf)      *perf      = g_perf.load();
+    if (ui)        *ui        = g_ui.load();
+    if (adaptive)  *adaptive  = g_adaptive.load();
+    if (targetFps) *targetFps = g_targetFps.load();
+    if (smooth)    *smooth    = g_smooth.load();
+    if (scale)     *scale     = g_scaleMode.load();
+    if (paused)    *paused    = g_paused.load();
+}
 
 // Estado y métricas actuales del motor en vivo.
 FG_API void GetStats(int* active, float* realFps, float* outFps, int* mult) {

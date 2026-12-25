@@ -64,21 +64,26 @@ using FnShutdown         = void    (WINAPI*)();
 using FnSetInt           = void    (WINAPI*)(int);
 using FnSetFloat         = void    (WINAPI*)(float);
 using FnGetStats         = void    (WINAPI*)(int*, float*, float*, int*);
+using FnToggleHud        = void    (WINAPI*)();
+using FnGetSettings      = void    (WINAPI*)(int*, float*, int*, float*, int*, int*, int*, int*, int*);
 using FnGetOpenFileNameW = BOOL    (WINAPI*)(LPOPENFILENAMEW);
 
 struct DllApi {
     HMODULE mod = nullptr;
-    FnInit     Init = nullptr;
-    FnShutdown Shutdown = nullptr;
-    FnSetInt   SetMultiplier = nullptr;
-    FnSetFloat SetFlowScale = nullptr;
-    FnSetInt   SetPerformance = nullptr;
-    FnSetFloat SetUiThreshold = nullptr;
-    FnSetInt   SetAdaptive = nullptr;
-    FnSetInt   SetTargetFps = nullptr;
-    FnSetInt   SetSmooth = nullptr;
-    FnSetInt   SetScale = nullptr;
-    FnGetStats GetStats = nullptr;
+    FnInit        Init = nullptr;
+    FnShutdown    Shutdown = nullptr;
+    FnSetInt      SetMultiplier = nullptr;
+    FnSetFloat    SetFlowScale = nullptr;
+    FnSetInt      SetPerformance = nullptr;
+    FnSetFloat    SetUiThreshold = nullptr;
+    FnSetInt      SetAdaptive = nullptr;
+    FnSetInt      SetTargetFps = nullptr;
+    FnSetInt      SetSmooth = nullptr;
+    FnSetInt      SetScale = nullptr;
+    FnSetInt      SetPaused = nullptr;
+    FnToggleHud   ToggleHud = nullptr;
+    FnGetSettings GetSettings = nullptr;
+    FnGetStats    GetStats = nullptr;
 
     bool load() {
         if (mod) return true;
@@ -107,6 +112,9 @@ struct DllApi {
         bind("SetTargetFps", SetTargetFps);
         bind("SetSmooth", SetSmooth);
         bind("SetScale", SetScale);
+        bind("SetPaused", SetPaused);
+        bind("ToggleHud", ToggleHud);
+        bind("GetSettings", GetSettings);
         bind("GetStats", GetStats);
         return Init && Shutdown;
     }
@@ -158,6 +166,7 @@ static std::wstring g_selfExe;
 
 // Estado de ejecución y auto-activación
 static bool g_running = false;
+static bool g_enginePaused = false;
 static bool g_autoStarted = false;
 static HWND g_activeHwnd = nullptr;
 static std::wstring g_activeExe;
@@ -487,6 +496,16 @@ static void refreshStatusUi() {
             wcsncpy_s(status, L"En espera  ·  Pulse Ctrl+Alt+S sobre el juego", _TRUNCATE);
             wcsncpy_s(tip, L"freegeneration — En espera", _TRUNCATE);
         }
+    } else if (g_enginePaused) {
+        if (!g_activeExe.empty()) {
+            std::wstring s = L"Pausado · " + g_activeExe + L"  (Insert para reanudar)";
+            std::wstring t = L"freegeneration — Pausado (" + g_activeExe + L")";
+            wcsncpy_s(status, s.c_str(), _TRUNCATE);
+            wcsncpy_s(tip, t.c_str(), _TRUNCATE);
+        } else {
+            wcsncpy_s(status, L"Pausado  ·  Pulse Insert en el juego para reanudar", _TRUNCATE);
+            wcsncpy_s(tip, L"freegeneration — Pausado", _TRUNCATE);
+        }
     } else if (active && realFps > 0.5f) {
         if (g_activeIsProfile && !g_activeExe.empty()) {
             wchar_t tail[64]{};
@@ -524,6 +543,7 @@ static void stopEngine(bool markManualPause) {
     }
     if (g_dll.mod && g_dll.Shutdown) g_dll.Shutdown();
     g_running = false;
+    g_enginePaused = false;
     g_autoStarted = false;
     g_activeHwnd = nullptr;
     g_activeExe.clear();
@@ -539,6 +559,7 @@ static HRESULT startEngineForForeground(HWND expectedFg, const std::wstring& exe
     bool useProfile = (pIdx >= 0);
     const ProfileSettings& targetCfg = useProfile ? g_profiles[static_cast<size_t>(pIdx)].s : g_globalCfg;
     applySettingsToDll(targetCfg);
+    if (g_dll.SetPaused) g_dll.SetPaused(0);
 
     if (expectedFg && GetForegroundWindow() != expectedFg) {
         return S_FALSE;
@@ -547,6 +568,7 @@ static HRESULT startEngineForForeground(HWND expectedFg, const std::wstring& exe
     HRESULT hr = g_dll.Init();
     if (SUCCEEDED(hr)) {
         g_running = true;
+        g_enginePaused = false;
         g_autoStarted = fromAuto;
         g_activeHwnd = expectedFg;
         g_activeExe = exeLower;
@@ -594,11 +616,68 @@ static void toggleEngine(bool fromHotkey) {
     refreshStatusUi();
 }
 
+static void syncControlsFromConfig();
+
+// Si el usuario cambió ajustes desde el menú HUD in-game (tecla Insert),
+// sincroniza el perfil activo en la GUI y lo persiste en config.ini.
+static void syncConfigFromDll() {
+    if (!g_running || !g_dll.GetSettings) return;
+
+    int mult = 2, perf = 0, adaptive = 0, targetFps = 0, smooth = 0, scale = 0, paused = 0;
+    float flow = 0.50f, ui = 0.50f;
+    g_dll.GetSettings(&mult, &flow, &perf, &ui, &adaptive, &targetFps, &smooth, &scale, &paused);
+    g_enginePaused = (paused != 0);
+
+    ProfileSettings next{};
+    next.mult = std::clamp(mult, 1, 4);
+    next.adaptive = std::clamp(adaptive, 0, 2);
+    next.targetFps = std::clamp(targetFps, 0, 1000);
+    next.flow = std::clamp(flow, 0.25f, 1.0f);
+    next.ui = std::clamp(ui, 0.0f, 1.0f);
+    next.perf = perf ? 1 : 0;
+    next.smooth = smooth ? 1 : 0;
+    next.scale = std::clamp(scale, 0, 2);
+
+    int activeIdx = -1;
+    if (g_activeIsProfile && !g_activeExe.empty()) {
+        activeIdx = findProfileIndex(g_activeExe);
+    }
+    ProfileSettings& cur = (activeIdx >= 0) ? g_profiles[static_cast<size_t>(activeIdx)].s : g_globalCfg;
+
+    const bool changed =
+        cur.mult != next.mult ||
+        cur.adaptive != next.adaptive ||
+        cur.targetFps != next.targetFps ||
+        std::fabs(cur.flow - next.flow) > 0.005f ||
+        std::fabs(cur.ui - next.ui) > 0.005f ||
+        cur.perf != next.perf ||
+        cur.smooth != next.smooth ||
+        cur.scale != next.scale;
+
+    if (!changed) return;
+
+    cur = next;
+    std::wstring p = configPath();
+    if (!p.empty()) {
+        if (activeIdx >= 0) saveOneProfile(p, g_profiles[static_cast<size_t>(activeIdx)]);
+        else saveGlobalConfig(p);
+    }
+
+    const bool viewingActive = (activeIdx >= 0)
+        ? (g_selectedProfileIdx == activeIdx + 1)
+        : (g_selectedProfileIdx == 0);
+    if (viewingActive) {
+        syncControlsFromConfig();
+    }
+}
+
 static void onAutoTimerTick() {
     // 1. Si el motor estaba corriendo y la ventana del juego se cerró, detener limpiamente.
     if (g_running) {
         if (g_activeHwnd && !IsWindow(g_activeHwnd)) {
             stopEngine(false);
+        } else {
+            syncConfigFromDll();
         }
         refreshStatusUi();
         return;
@@ -725,12 +804,14 @@ static void syncControlsFromConfig() {
 
     SendMessageW(g_cbMult, CB_SETCURSEL, s.mult - 1, 0);
     SendMessageW(g_cbAdapt, CB_SETCURSEL, s.adaptive, 0);
-    if (s.targetFps > 0) {
-        wchar_t b[16];
-        swprintf_s(b, L"%d", s.targetFps);
-        SetWindowTextW(g_edTarget, b);
-    } else {
-        SetWindowTextW(g_edTarget, L"auto");
+    if (GetFocus() != g_edTarget) {
+        if (s.targetFps > 0) {
+            wchar_t b[16];
+            swprintf_s(b, L"%d", s.targetFps);
+            SetWindowTextW(g_edTarget, b);
+        } else {
+            SetWindowTextW(g_edTarget, L"auto");
+        }
     }
     int fPos = (int)std::lround(s.flow * 100.0f);
     int uPos = (int)std::lround(s.ui * 100.0f);
@@ -1060,6 +1141,8 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         g_chkAutoGlob = addCtrl(L"BUTTON", L"Activar automáticamente en juegos con perfil", BS_AUTOCHECKBOX | WS_TABSTOP, 0, 16, y, 368, 20, IDC_AUTO_GLOB_CHK);
         y += 24;
         g_chkHide = addCtrl(L"BUTTON", L"Ocultar a la bandeja al cerrar/minimizar", BS_AUTOCHECKBOX | WS_TABSTOP, 0, 16, y, 368, 20, IDC_HIDE_CHK);
+        y += 28;
+        addCtrl(L"STATIC", L"Menú HUD dentro del juego: pulse Insert (Esc o Insert para cerrar)", SS_LEFT, 0, 16, y, 368, 18, 0);
 
         loadConfig();
         rebuildProfileCombo();
