@@ -102,9 +102,22 @@ float self(float2 c, float2 v) {
     float2 best = 0;
     float bc = cost(c, 0) + 0.001; // el vector nulo siempre compite (HUD, fondos quietos) pero pierde los empates en zonas lisas
     if (coarsest) {
-        [loop] for (int y = -5; y <= 5; y++) [loop] for (int x = -5; x <= 5; x++) {
+        // Búsqueda en 2 etapas: rejilla paso 2 en -4..4 y refinamiento 3x3 alrededor de los 2 mejores (cubre -5..5 en ~41 pasos en vez de 121)
+        float2 best2 = 0; float bc2 = 1e9;
+        [loop] for (int y = -4; y <= 4; y += 2) [loop] for (int x = -4; x <= 4; x += 2) {
             float k = cost(c, float2(x, y)) + 0.0005 * length(float2(x, y));
-            if (k < bc) { bc = k; best = float2(x, y); }
+            if (k < bc) { bc2 = bc; best2 = best; bc = k; best = float2(x, y); }
+            else if (k < bc2) { bc2 = k; best2 = float2(x, y); }
+        }
+        float2 c1 = best, c2 = best2;
+        [loop] for (int dy = -1; dy <= 1; dy++) [loop] for (int dx = -1; dx <= 1; dx++) {
+            if (dx == 0 && dy == 0) continue;
+            float2 v = c1 + float2(dx, dy);
+            float k = cost(c, v) + 0.0005 * length(v);
+            if (k < bc) { bc = k; best = v; }
+            v = c2 + float2(dx, dy);
+            k = cost(c, v) + 0.0005 * length(v);
+            if (k < bc) { bc = k; best = v; }
         }
     } else {
         int2 lim; F0.GetDimensions(lim.x, lim.y);

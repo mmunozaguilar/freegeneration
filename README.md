@@ -62,6 +62,12 @@ No lo use a la vez que `lsfg-vk`: poner `freegeneration` en la línea de Steam l
 KWin solo deja capturar a programas declarados en un `.desktop`; el instalador crea el suyo en `~/.local/share`.
 Para quitarlo todo: `fish linux/instalar.fish quitar`.
 
+**AppImage (Linux):** para generar un paquete único (`dist/freegeneration-x86_64.AppImage`, necesita `appimagetool`):
+
+    bash linux/build-appimage.sh
+
+Al abrir la AppImage se sincroniza en `~/.local` (necesario para la captura de KWin y la capa Vulkan) y abre la ventana de ajustes; admite `--instalar`, `--quitar` y `--solo-ventana`.
+
 Para comparar calidad con un vídeo: `fish probar.fish video.mp4 2` (mitad izquierda original, derecha interpolada).
 
 ## Ajustes
@@ -104,6 +110,10 @@ Windows 10 1903 o posterior, Visual Studio 2022 con «Desarrollo para el escrito
     build\Release\host.exe 2 0.5
 
 Tiene 5 s para enfocar el juego, en ventana o sin bordes. Enter en la consola para salir.
+
+**Instalador de Windows desde Linux (mingw-w64):** genera `dist/freegeneration-setup-x64.exe` (instalador/desinstalador nativo Win32 sin permisos de administrador, con modo silencioso `/S` y desinstalación `/U`) y `dist/freegeneration-windows-x64.zip`:
+
+    bash windows/build-installer.sh
 
 | Función | Qué hace |
 |---|---|
@@ -361,11 +371,11 @@ A cambio, cada cuadro real puede salir hasta medio turno antes o después de su 
 |---|---|---|---|---|---|
 | Bilineal (lo que hace el escritorio) | casi 0 | 42,02 | 96,22 | 32,03 | 27,82 |
 | `rapido` | 0,32 | 42,68 | 97,59 | 33,05 | 26,68 |
-| `calidad` | 1,60–1,76 (antes 2,98) | 43,32 | 97,67 | 35,47 | 26,09 |
+| `calidad` | 1,57–1,70 (antes 2,98) | 43,32 | 97,67 | 35,47 | 26,09 |
 | LS1 (Lossless Scaling) | 0,59 | 43,33 | 97,54 | 34,11 | 25,49 |
 | FSR 4 sin datos del juego | 1,5 | 42,44 | 97,09 | 33,14 | 30,30 |
 
-- `calidad` corre en cada cuadro mostrado: a 144 Hz son unos 240 ms de GPU por segundo (~24 %, antes 43 % gracias al Lanczos separable + Catmull-Rom de croma). Si el juego ya usa toda la tarjeta, bajará sus fps. `rapido` gasta un 5 %.
+- `calidad` corre en cada cuadro mostrado: a 144 Hz son unos 235 ms de GPU por segundo (~23 %, antes 43 % gracias al Lanczos separable + `R16F` en luma + Catmull-Rom de croma). Si el juego ya usa toda la tarjeta, bajará sus fps. `rapido` gasta un 5 %.
 - Ninguno arregla dientes de sierra: conviene dejar puesto el antialias del juego. Solo FSR 4 los suaviza, pero pierde en imagen limpia; no está incluido.
 - Si hay que agrandar 1,3 veces o menos, o la tarjeta no admite cálculo de 16 bits, `calidad` usa `rapido`.
 - Con ratón, el cursor no coincide con la imagen agrandada: mejor con mando. A pantalla completa no hace nada: ahí ya agrandan KDE o Proton.

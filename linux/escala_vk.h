@@ -50,7 +50,7 @@ public:
         const VkFormat half = VK_FORMAT_R16G16B16A16_SFLOAT;
 #define P(n) spv##n, sizeof spv##n
         if (quality) pass = {
-            { P(CunnyLuma), { SRC, NONE }, w, h, w, h, half },
+            { P(CunnyLuma), { SRC, NONE }, w, h, w, h, VK_FORMAT_R16_SFLOAT },
             { P(Cunny0), { 0, NONE }, 3 * w, h, w, h, half },
             { P(Cunny1), { 1, 0 }, 3 * w, h, w, h, half },
             { P(Cunny2), { 2, 0 }, 3 * w, h, w, h, half },
