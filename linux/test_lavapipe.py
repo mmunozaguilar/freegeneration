@@ -276,7 +276,7 @@ def run_self_test() -> int:
     return 0
 
 
-def run_mode(video_bin: str, hdr: int) -> None:
+def run_mode(video_bin: str, hdr: int, extra_env: dict[str, str] | None = None, label: str = "FP32") -> tuple[bytes, float]:
     size = frame_size_bytes(hdr)
     in_frames = [pack_frame(float(k), hdr) for k in range(NUM_INPUT_FRAMES)]
     stdin_data = b"".join(in_frames)
@@ -293,14 +293,15 @@ def run_mode(video_bin: str, hdr: int) -> None:
         str(UI_THRESHOLD),
         str(hdr),
     ]
-    proc = subprocess.run(cmd, input=stdin_data, capture_output=True)
+    env = dict(os.environ, **(extra_env or {}))
+    proc = subprocess.run(cmd, input=stdin_data, capture_output=True, env=env)
     if proc.returncode != 0:
         err = proc.stderr.decode(errors="replace").strip()
-        raise AssertionError(f"hdr={hdr}: código de salida {proc.returncode}: {err}")
+        raise AssertionError(f"[{label}] hdr={hdr}: código de salida {proc.returncode}: {err}")
 
     if len(proc.stdout) != expected_bytes:
         raise AssertionError(
-            f"hdr={hdr}: tamaño de salida inesperado: {len(proc.stdout)} bytes "
+            f"[{label}] hdr={hdr}: tamaño de salida inesperado: {len(proc.stdout)} bytes "
             f"(esperado {expected_bytes} bytes = {expected_frames} cuadros)"
         )
 
@@ -324,17 +325,115 @@ def run_mode(video_bin: str, hdr: int) -> None:
         hud_psnrs.append(psnr_hud)
         if psnr_all <= MIN_PSNR_DB:
             raise AssertionError(
-                f"{mode_name} (hdr={hdr}) cuadro interpolado {k - 0.5:.1f}: "
+                f"[{label}] {mode_name} (hdr={hdr}) cuadro interpolado {k - 0.5:.1f}: "
                 f"PSNR {psnr_all:.2f} dB <= {MIN_PSNR_DB:.1f} dB (HUD {psnr_hud:.2f} dB)"
             )
 
+    avg_psnr = sum(interp_psnrs) / len(interp_psnrs)
     stderr_txt = proc.stderr.decode(errors="replace").strip()
     extra = f" | {stderr_txt}" if stderr_txt else ""
     print(
-        f"[lavapipe] {mode_name} (hdr={hdr}) OK: "
+        f"[lavapipe/{label}] {mode_name} (hdr={hdr}) OK: "
         f"{len(proc.stdout)} B, "
-        f"PSNR min/avg={min(interp_psnrs):.2f}/{sum(interp_psnrs)/len(interp_psnrs):.2f} dB, "
+        f"PSNR min/avg={min(interp_psnrs):.2f}/{avg_psnr:.2f} dB, "
         f"HUD min={min(hud_psnrs):.2f} dB{extra}"
+    )
+    return proc.stdout, avg_psnr
+
+
+def run_split_test(video_bin: str, hdr: int) -> None:
+    """Valida que recordFlow + recordGen en command buffers separados (M=3) coincide bit a bit con record()."""
+    mult = 3
+    size = frame_size_bytes(hdr)
+    stdin_data = b"".join(pack_frame(float(k), hdr) for k in range(NUM_INPUT_FRAMES))
+    expected_frames = expected_output_frames(NUM_INPUT_FRAMES, mult)
+    expected_bytes = expected_frames * size
+    cmd = [
+        video_bin,
+        str(WIDTH),
+        str(HEIGHT),
+        str(FLOW_SCALE),
+        str(mult),
+        str(PERFORMANCE),
+        str(UI_THRESHOLD),
+        str(hdr),
+    ]
+    p_ref = subprocess.run(cmd, input=stdin_data, capture_output=True)
+    p_split = subprocess.run(cmd, input=stdin_data, capture_output=True, env=dict(os.environ, FG_VIDEO_SPLIT="1"))
+    if p_ref.returncode != 0 or p_split.returncode != 0:
+        raise AssertionError(
+            f"[split] hdr={hdr}: fallo rc ref={p_ref.returncode} split={p_split.returncode}: "
+            f"{p_split.stderr.decode(errors='replace').strip()}"
+        )
+    if len(p_split.stdout) != expected_bytes:
+        raise AssertionError(f"[split] hdr={hdr}: tamaño inesperado {len(p_split.stdout)} != {expected_bytes}")
+    # Validar finitud en scRGB
+    for i in range(expected_frames):
+        unpack_rgb(p_split.stdout[i * size : (i + 1) * size], hdr)
+    if p_ref.stdout != p_split.stdout:
+        raise AssertionError(f"[split] hdr={hdr}: salida de recordFlow+recordGen difiere de record()")
+    mode_name = {0: "SDR", 1: "HDR10", 2: "scRGB"}[hdr]
+    print(f"[lavapipe/split] {mode_name} (hdr={hdr}, M={mult}) OK: bit-exacto ({expected_bytes} B)")
+
+
+def run_extrap_test(video_bin: str, hdr: int) -> None:
+    """Valida extrapolación t=1.5 (M=2): 0 NaNs, movimiento coherente hacia adelante y HUD estable."""
+    mult = 2
+    size = frame_size_bytes(hdr)
+    peak = reference_peak(hdr)
+    hud_box = (6, 6, 54, 20)
+    stdin_data = b"".join(pack_frame(float(k), hdr) for k in range(NUM_INPUT_FRAMES))
+    expected_frames = expected_output_frames(NUM_INPUT_FRAMES, mult)
+    expected_bytes = expected_frames * size
+    cmd = [
+        video_bin,
+        str(WIDTH),
+        str(HEIGHT),
+        str(FLOW_SCALE),
+        str(mult),
+        str(PERFORMANCE),
+        str(UI_THRESHOLD),
+        str(hdr),
+    ]
+    proc = subprocess.run(cmd, input=stdin_data, capture_output=True, env=dict(os.environ, FG_VIDEO_EXTRAP="1"))
+    if proc.returncode != 0:
+        raise AssertionError(f"[extrap] hdr={hdr}: rc={proc.returncode}: {proc.stderr.decode(errors='replace').strip()}")
+    if len(proc.stdout) != expected_bytes:
+        raise AssertionError(f"[extrap] hdr={hdr}: tamaño inesperado {len(proc.stdout)} != {expected_bytes}")
+
+    unpacked = [unpack_rgb(proc.stdout[i * size : (i + 1) * size], hdr) for i in range(expected_frames)]
+    mode_name = {0: "SDR", 1: "HDR10", 2: "scRGB"}[hdr]
+    psnrs: list[float] = []
+    base_psnrs: list[float] = []
+    hud_psnrs: list[float] = []
+
+    # Con FG_VIDEO_EXTRAP=1 y M=2: [r0, r1, e1.5, r2, e2.5, r3, e3.5]
+    for k in range(1, NUM_INPUT_FRAMES):
+        real_idx = 1 + (k - 1) * mult
+        extrap_idx = real_idx + 1
+        ref_fut = unpack_rgb(pack_frame(k + 0.5, hdr), hdr)
+        got_fut = unpacked[extrap_idx]
+        real_cur = unpacked[real_idx]
+        psnr_extrap = compute_psnr(ref_fut, got_fut, peak)
+        psnr_static = compute_psnr(ref_fut, real_cur, peak)
+        psnr_hud = compute_psnr(ref_fut, got_fut, peak, hud_box)
+        psnrs.append(psnr_extrap)
+        base_psnrs.append(psnr_static)
+        hud_psnrs.append(psnr_hud)
+        if psnr_extrap <= psnr_static + 4.0 or psnr_extrap <= 24.0:
+            raise AssertionError(
+                f"[extrap] {mode_name} (hdr={hdr}) cuadro {k + 0.5:.1f}: "
+                f"PSNR {psnr_extrap:.2f} dB (estático {psnr_static:.2f} dB, HUD {psnr_hud:.2f} dB)"
+            )
+        if psnr_hud < 45.0:
+            raise AssertionError(
+                f"[extrap] {mode_name} (hdr={hdr}) HUD inestable en cuadro {k + 0.5:.1f}: {psnr_hud:.2f} dB"
+            )
+
+    print(
+        f"[lavapipe/extrap] {mode_name} (hdr={hdr}, t=1.5) OK: "
+        f"PSNR min/avg={min(psnrs):.2f}/{sum(psnrs)/len(psnrs):.2f} dB "
+        f"(estático {sum(base_psnrs)/len(base_psnrs):.2f} dB), HUD min={min(hud_psnrs):.2f} dB"
     )
 
 
@@ -356,9 +455,14 @@ def main() -> int:
         return 2
 
     for hdr in (0, 1, 2):
-        run_mode(str(video_path), hdr)
+        _, avg32 = run_mode(str(video_path), hdr, label="FP32")
+        _, avg16 = run_mode(str(video_path), hdr, extra_env={"FG_VIDEO_FP16": "1"}, label="FP16")
+        if avg32 - avg16 > 0.05:
+            raise AssertionError(f"hdr={hdr}: regresión FP16 > 0.05 dB ({avg32:.2f} -> {avg16:.2f} dB)")
+        run_split_test(str(video_path), hdr)
+        run_extrap_test(str(video_path), hdr)
 
-    print("[lavapipe] Todos los modos (SDR, HDR10, scRGB) pasaron correctamente.")
+    print("[lavapipe] Todos los modos (FP32, FP16, split M=3 y extrapolación t=1.5 en SDR/HDR10/scRGB) pasaron correctamente.")
     return 0
 
 

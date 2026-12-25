@@ -144,6 +144,8 @@ enum CtrlId : int {
     ID_SCALE_2    = 3052,
     ID_CHK_PERF   = 3060,
     ID_CHK_SMOOTH = 3061,
+    ID_CHK_LOWLAT = 3062,
+    ID_CHK_EXTRAP = 3063,
     ID_BTN_CLOSE  = 3070
 };
 
@@ -409,9 +411,11 @@ struct HudCallbacks {
     std::atomic<float>* ui        = nullptr; // 0.00..1.00
     std::atomic<int>*   adaptive  = nullptr; // 0=Fijo, 1=Adaptativo, 2=Rellenar
     std::atomic<int>*   targetFps = nullptr; // 0=auto, 1..1000
-    std::atomic<int>*   smooth    = nullptr; // 0/1
-    std::atomic<int>*   scaleMode = nullptr; // 0=No, 1=Rápido (Lanczos3), 2=Calidad (CuNNy)
-    std::atomic<int>*   paused    = nullptr; // 0/1
+    std::atomic<int>*   smooth      = nullptr; // 0/1
+    std::atomic<int>*   scaleMode   = nullptr; // 0=No, 1=Rápido (Lanczos3), 2=Calidad (CuNNy)
+    std::atomic<int>*   lowLatency  = nullptr; // 0/1 (FG_LOW_LATENCY)
+    std::atomic<int>*   extrapolate = nullptr; // 0/1 (FG_EXTRAPOLATE)
+    std::atomic<int>*   paused      = nullptr; // 0/1
 
     // Telemetría de solo lectura para la cabecera en vivo.
     std::atomic<int>*   statActive  = nullptr;
@@ -461,7 +465,7 @@ public:
         if (!dpi_) dpi_ = 96;
 
         width_ = S(340);
-        height_ = S(402);
+        height_ = S(450);
 
         hwnd_ = CreateWindowExW(
             WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_TOOLWINDOW,
@@ -570,7 +574,7 @@ private:
     fg_hud::GdiApi gdi_{};
     UINT dpi_ = 96;
     int width_ = 340;
-    int height_ = 402;
+    int height_ = 450;
     int posX_ = 24;
     int posY_ = 24;
     bool visible_ = false;
@@ -601,6 +605,8 @@ private:
     HWND btnScale_[3]{};
     HWND chkPerf_ = nullptr;
     HWND chkSmooth_ = nullptr;
+    HWND chkLowLatency_ = nullptr;
+    HWND chkExtrapolate_ = nullptr;
     HWND btnClose_ = nullptr;
 
     int S(int px) const { return fg_hud::scaleDpi(px, dpi_); }
@@ -735,6 +741,12 @@ private:
         y += 24;
         chkSmooth_ = addCtrl(L"BUTTON", L"Suavizar ritmo de salida (FG_SMOOTH)",
                              BS_OWNERDRAW | WS_TABSTOP, 0, 14, y, 312, 20, fg_hud::ID_CHK_SMOOTH);
+        y += 24;
+        chkLowLatency_ = addCtrl(L"BUTTON", L"Baja latencia (VRR)",
+                                 BS_OWNERDRAW | WS_TABSTOP, 0, 14, y, 312, 20, fg_hud::ID_CHK_LOWLAT);
+        y += 24;
+        chkExtrapolate_ = addCtrl(L"BUTTON", L"Extrapolar (exp.)",
+                                  BS_OWNERDRAW | WS_TABSTOP, 0, 14, y, 312, 20, fg_hud::ID_CHK_EXTRAP);
 
         // Botón Cerrar
         y += 36;
@@ -804,6 +816,8 @@ private:
         if (btnTgtAuto_) InvalidateRect(btnTgtAuto_, nullptr, FALSE);
         if (chkPerf_) InvalidateRect(chkPerf_, nullptr, FALSE);
         if (chkSmooth_) InvalidateRect(chkSmooth_, nullptr, FALSE);
+        if (chkLowLatency_) InvalidateRect(chkLowLatency_, nullptr, FALSE);
+        if (chkExtrapolate_) InvalidateRect(chkExtrapolate_, nullptr, FALSE);
     }
 
     void paintBackgroundAndHeader() {
@@ -817,7 +831,7 @@ private:
         // Separadores sutiles
         HBRUSH brSep = gdi_.CreateSolidBrush(fg_hud::kColSep);
         RECT sep1{ S(14), S(105), width_ - S(14), S(106) };
-        RECT sep2{ S(14), S(358), width_ - S(14), S(359) };
+        RECT sep2{ S(14), S(406), width_ - S(14), S(407) };
         FillRect(hdc, &sep1, brSep);
         FillRect(hdc, &sep2, brSep);
         gdi_.DeleteObject(brSep);
@@ -921,10 +935,14 @@ private:
         const bool hot = (hotCtrl_ == id);
 
         // Checkbox custom oscuro
-        if (id == fg_hud::ID_CHK_PERF || id == fg_hud::ID_CHK_SMOOTH) {
-            const bool checked = (id == fg_hud::ID_CHK_PERF)
-                ? (loadInt(cb_.perf, 0) != 0)
-                : (loadInt(cb_.smooth, 0) != 0);
+        if (id == fg_hud::ID_CHK_PERF || id == fg_hud::ID_CHK_SMOOTH ||
+            id == fg_hud::ID_CHK_LOWLAT || id == fg_hud::ID_CHK_EXTRAP) {
+            bool checked = false;
+            const bool showStateBadge = (id == fg_hud::ID_CHK_LOWLAT || id == fg_hud::ID_CHK_EXTRAP);
+            if (id == fg_hud::ID_CHK_PERF)        checked = (loadInt(cb_.perf, 0) != 0);
+            else if (id == fg_hud::ID_CHK_SMOOTH) checked = (loadInt(cb_.smooth, 0) != 0);
+            else if (id == fg_hud::ID_CHK_LOWLAT) checked = (loadInt(cb_.lowLatency, 0) != 0);
+            else if (id == fg_hud::ID_CHK_EXTRAP) checked = (loadInt(cb_.extrapolate, 0) != 0);
 
             FillRect(hdc, &rc, brBg_);
             const int boxSz = S(14);
@@ -934,7 +952,7 @@ private:
 
             HBRUSH brBox = gdi_.CreateSolidBrush(checked ? fg_hud::kColAccent : fg_hud::kColPanel);
             HPEN penBox = gdi_.CreatePen(PS_SOLID, 1,
-                focused ? fg_hud::kColAccentHov : (checked ? fg_hud::kColAccent : fg_hud::kColBorder));
+                focused ? fg_hud::kColAccentHov : (checked ? fg_hud::kColAccent : (hot ? fg_hud::kColAccentHov : fg_hud::kColBorder)));
             HGDIOBJ oldBr = gdi_.SelectObject(hdc, brBox);
             HGDIOBJ oldPen = gdi_.SelectObject(hdc, penBox);
             gdi_.RoundRect(hdc, rBox.left, rBox.top, rBox.right, rBox.bottom, S(3), S(3));
@@ -958,8 +976,15 @@ private:
             gdi_.SetBkMode(hdc, TRANSPARENT);
             gdi_.SetTextColor(hdc, fg_hud::kColText);
             HGDIOBJ oldFont = gdi_.SelectObject(hdc, font_);
-            RECT rTxt{ bx + boxSz + S(8), rc.top, rc.right, rc.bottom };
+            const int badgeW = showStateBadge ? S(36) : 0;
+            RECT rTxt{ bx + boxSz + S(8), rc.top, rc.right - badgeW, rc.bottom };
             DrawTextW(hdc, txt, -1, &rTxt, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            if (showStateBadge) {
+                gdi_.SelectObject(hdc, fontBold_);
+                gdi_.SetTextColor(hdc, checked ? fg_hud::kColOk : fg_hud::kColMuted);
+                RECT rBadge{ rc.right - badgeW, rc.top, rc.right, rc.bottom };
+                DrawTextW(hdc, checked ? L"ON" : L"OFF", -1, &rBadge, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+            }
             gdi_.SelectObject(hdc, oldFont);
             return;
         }
@@ -1109,6 +1134,18 @@ private:
             if (code == BN_CLICKED) {
                 storeInt(cb_.smooth, loadInt(cb_.smooth, 0) ? 0 : 1);
                 InvalidateRect(chkSmooth_, nullptr, FALSE);
+            }
+            break;
+        case fg_hud::ID_CHK_LOWLAT:
+            if (code == BN_CLICKED) {
+                storeInt(cb_.lowLatency, loadInt(cb_.lowLatency, 0) ? 0 : 1);
+                InvalidateRect(chkLowLatency_, nullptr, FALSE);
+            }
+            break;
+        case fg_hud::ID_CHK_EXTRAP:
+            if (code == BN_CLICKED) {
+                storeInt(cb_.extrapolate, loadInt(cb_.extrapolate, 0) ? 0 : 1);
+                InvalidateRect(chkExtrapolate_, nullptr, FALSE);
             }
             break;
         case fg_hud::ID_BTN_CLOSE:

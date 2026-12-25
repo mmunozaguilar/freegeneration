@@ -9,8 +9,10 @@ layout(constant_id = 0) const uint HDR = 0u; // 0 = SDR, 1 = HDR10 (PQ), 2 = scR
 layout(set = 0, binding = 0) uniform writeonly image2D dst;
 layout(set = 0, binding = 1) uniform sampler2D src;
 
+const uint ROW_COUNT = 16u;
+
 layout(std140, set = 0, binding = 2) uniform HudUbo {
-    uvec4 meta;     // x = imgW, y = imgH, z = scale, w = numRows (<= 16)
+    uvec4 meta;     // x = imgW, y = imgH, z = scale, w = numRows (<= ROW_COUNT)
     uvec4 box;      // x = panelX, y = panelY, z = panelW, w = panelH
     uvec4 state;    // x = selectedRow, y = active (1=ACTIVO, 0=PAUSADO), z = valueCol, w = dimMask
     uvec4 text[48]; // 16 filas * 3 uvec4 = 48 caracteres ASCII por fila
@@ -119,7 +121,7 @@ void main() {
 
     int lx = int(floor(lp.x));
     int ly = int(floor(lp.y));
-    uint numRows = min(u.meta.w, 16u);
+    uint numRows = min(u.meta.w, ROW_COUNT);
     uint itemCount = (numRows > 3u) ? (numRows - 3u) : 0u;
     int itemsStartY = 60;
     int rowH = 24;

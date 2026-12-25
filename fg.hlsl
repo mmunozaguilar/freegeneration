@@ -52,6 +52,14 @@ float3 encHud(float3 c) {
 }
 float3 dec(float3 c) { return HDR == 1 ? c / PQ : HDR == 2 ? c * abs(c) * (203.0 / 80) : c; }
 
+#if defined(VULKAN) && defined(FG_FP16)
+#define H1 half
+#define H2 half2
+#else
+#define H1 float
+#define H2 float2
+#endif
+
 static const float CELL = 4; // píxeles de luma por celda de flujo
 
 float luma(float3 c) { return dot(c, float3(0.299, 0.587, 0.114)); }
@@ -227,15 +235,15 @@ float self(float2 c, float2 v) {
 // Mediana vectorial 3x3: quita vectores sueltos sin promediar los bordes de los objetos
 [numthreads(8, 8, 1)] void Median(uint3 id : SV_DispatchThreadID) {
     if (any(id.xy >= uint2(size))) return;
-    float2 v[9]; uint i, j;
-    [unroll] for (i = 0; i < 9; i++) v[i] = F0[clamp(int2(id.xy) + int2(i % 3, i / 3) - 1, 0, int2(size) - 1)];
-    float bd = 1e9; float2 best = v[4];
+    H2 v[9]; uint i, j;
+    [unroll] for (i = 0; i < 9; i++) v[i] = H2(F0[clamp(int2(id.xy) + int2(i % 3, i / 3) - 1, 0, int2(size) - 1)]);
+    float bd = 1e9; H2 best = v[4];
     [unroll] for (i = 0; i < 9; i++) {
         float d = i == 4 ? -0.25 : 0;
-        [unroll] for (j = 0; j < 9; j++) d += length(v[i] - v[j]);
+        [unroll] for (j = 0; j < 9; j++) { float2 dv = float2(v[i] - v[j]); d += length(dv); }
         if (d < bd) { bd = d; best = v[i]; }
     }
-    OutF[id.xy] = best;
+    OutF[id.xy] = float2(best);
 }
 
 // Cambio de plano, como en LSFG: compara los cuadros en una rejilla de 64x36.
@@ -338,15 +346,30 @@ float far(float3 a, float3 b) { float3 d = abs(a - b); return max(d.r, max(d.g, 
 // Los [unroll] son para que V quede en registros: en bucle va a memoria y cuesta 0,4 ms más (RX 9070 XT, 1440p).
 [numthreads(8, 8, 1)] void Layers(uint3 id : SV_DispatchThreadID) {
     if (any(id.xy >= uint2(size))) return;
-    float2 V[98], bg = 0, alt = 0; float far = 0; int top = 0, area = 0, cnt; uint i, n;
+    H2 V[98]; float2 bg = 0, alt = 0; float far = 0; int top = 0, area = 0, cnt; uint i, n;
     [unroll] for (i = 0; i < 98; i++) {
         int2 q = clamp(int2(id.xy) * 2 + 1 + (int2(i % 49 % 7, i % 49 / 7) - 3) * 4, 0, int2(lumaSize / CELL + 0.75) - 1);
-        V[i] = i < 49 ? F0[q] : -F1[q]; far = max(far, distance(V[i], V[0]));
+        float2 fv = i < 49 ? F0[q] : -F1[q];
+        V[i] = H2(fv); far = max(far, distance(fv, float2(V[0])));
     }
     if (far < 8) { OutV[id.xy] = 0; return; } // nadie puede estar a 16 de nadie
-    [loop] for (i = 0; i < 98; i += 3) { cnt = 0; [unroll] for (n = 0; n < 98; n += 2) cnt += distance(V[i], V[n]) < 2; if (cnt > top) { top = cnt; bg = V[i]; } }
+    [loop] for (i = 0; i < 98; i += 3) {
+        cnt = 0;
+        [unroll] for (n = 0; n < 98; n += 2) {
+            H2 d = V[i] - V[n];
+            cnt += (d.x * d.x + d.y * d.y) < H1(4.0);
+        }
+        if (cnt > top) { top = cnt; bg = float2(V[i]); }
+    }
     top = 1;
-    [loop] for (i = 0; i < 98; i += 3) if (distance(V[i], bg) > 4) { cnt = 0; [unroll] for (n = 0; n < 98; n += 2) cnt += distance(V[i], V[n]) < 2; if (cnt > top) { top = cnt; alt = V[i]; } }
+    [loop] for (i = 0; i < 98; i += 3) if (distance(float2(V[i]), bg) > 4) {
+        cnt = 0;
+        [unroll] for (n = 0; n < 98; n += 2) {
+            H2 d = V[i] - V[n];
+            cnt += (d.x * d.x + d.y * d.y) < H1(4.0);
+        }
+        if (cnt > top) { top = cnt; alt = float2(V[i]); }
+    }
     if (top < 2) { OutV[id.xy] = 0; return; }
     [loop] for (i = 0; i < 49; i++) { // quién explica más superficie, punto a punto: en los huecos lisos el flujo copia al objeto
         float2 q = (id.xy * 2 + 1 + (float2(i % 7, i / 7) - 3) * 4.0) * CELL + float2(i % 3, i % 5); float a = T0.SampleLevel(S, q / lumaSize, 0).r;
@@ -360,6 +383,66 @@ float far(float3 a, float3 b) { float3 d = abs(a - b); return max(d.r, max(d.g, 
 [numthreads(8, 8, 1)] void Render(uint3 id : SV_DispatchThreadID) {
     if (any(id.xy >= uint2(size))) return;
     float2 p = id.xy + 0.5;
+    if (t > 1.0001) {
+        if (F0[uint2(0, 0)].x >= CUT * 0.99) { OutC[id.xy] = float4(T1[id.xy].rgb, 1); return; }
+        float e = clamp(t - 1.0, 0.0, 1.0);
+        float hud = M.SampleLevel(S, p / size, 0);
+        if (hud > 0.99) { OutC[id.xy] = float4(T1[id.xy].rgb, 1); return; }
+        float3 curC = enc(T1[id.xy].rgb);
+        static const float2 D[5] = { {-1.5,-1.5}, {1.5,-1.5}, {-1.5,1.5}, {1.5,1.5}, {0,0} };
+        float4 lay = L[uint2(p * cells()) / 2] * (size / lumaSize).xyxy;
+        bool hasLay = any(lay != 0);
+        float4 acc = 0, sum[3]; float2 done[3]; uint i, j;
+        [unroll] for (i = 0; i < 3; i++) { done[i] = 1e9; sum[i] = 0; }
+        float2 baseV = -flowLin(F1, p);
+        float2 vIter = baseV;
+        [unroll] for (j = 0; j < 2; j++) vIter = -flowLin(F1, clamp(p - e * vIter, 0.5, size - 0.5));
+        float neighDiff = 0;
+        [unroll] for (j = 0; j < 4; j++) neighDiff = max(neighDiff, length(-flowNear(F1, p + 3 * D[j]) - vIter));
+        bool uniformFlow = !hasLay && neighDiff < 1.0;
+        bool good = false;
+        [loop] for (i = 0; i < 11; i++) {
+            if (good) break;
+            if (opt && i > 1 && i < 10) continue;
+            float2 v = 0;
+            if (i == 0) v = vIter;
+            else if (i == 1) {
+                float2 vf = flowLin(F0, clamp(p - (1.0 + e) * baseV, 0.5, size - 0.5));
+                v = flowLin(F0, clamp(p - (1.0 + e) * vf, 0.5, size - 0.5));
+            }
+            else if (i < 6) {
+                v = -flowNear(F1, p + 3 * D[i - 2]);
+                v = -flowLin(F1, clamp(p - e * v, 0.5, size - 0.5));
+            }
+            else if (i == 6) { if (!hasLay) continue; v = lay.zw; }
+            else if (i == 7) { if (!hasLay) continue; v = lay.xy; }
+            else if (i < 10) v = flowNear(F0, p + 3 * D[i - 8]);
+            bool dup = false;
+            [unroll] for (j = 0; j < 3; j++) if (!dup && distance(v, done[j]) < (i == 10 ? 0.1 : 0.75)) { acc += sum[j]; dup = true; }
+            if (dup) continue;
+            float2 z = p - e * v, a = z - v;
+            bool inZ = inside(z), inA = inside(a);
+            float2 zc = clamp(z, 0.5, size - 0.5), ac = clamp(a, 0.5, size - 0.5);
+            float tol = 8 + 0.05 * length(v);
+            float2 c = saturate(2 - float2(length(flowLin(F0, ac) - v), length(flowLin(F1, zc) + v)) / tol) * float2(inA, inZ);
+            float2 seen = i < 10 ? 1 - float2(M.SampleLevel(S, ac / size, 0), M.SampleLevel(S, zc / size, 0)) : 1;
+            c *= seen;
+            float err = 0;
+            if (c.x * c.y > 0) [unroll] for (j = 0; j < 5; j++)
+                err += dot(abs(enc(T0.SampleLevel(S, clamp(a + D[j], 0.5, size - 0.5) / size, 0).rgb) - enc(T1.SampleLevel(S, clamp(z + D[j], 0.5, size - 0.5) / size, 0).rgb)), 1.0 / 15);
+            float bias = (i == 10) ? 0.012 : (dot(v, v) > 0.25 && c.x * c.y > 0.85 ? 0.0 : 0.004);
+            float k = 0.01 / (lerp(0.3 + 0.5 * (1 - c.y), err, c.x * c.y) + bias + 0.01);
+            k *= k;
+            j = min(i, 2); done[j] = v; sum[j] = 0;
+            if (k < 0.02 * acc.a) continue;
+            if (i == 0 && uniformFlow) good = err < 0.012 && c.x * c.y > 0.99;
+            float3 col = (c.y >= 0.25 || c.x <= c.y + 0.3) ? sharp(T1, zc) : sharp(T0, ac);
+            acc += sum[j] = float4(col, 1) * k;
+        }
+        float3 res = acc.a > 1e-6 ? acc.rgb / acc.a : curC;
+        OutC[id.xy] = float4(dec(hud > 0 ? lerp(res, curC, hud) : res), 1);
+        return;
+    }
     if (t >= 1) { OutC[id.xy] = float4(T1[id.xy].rgb, 1); return; }
     if (F0[uint2(0, 0)].x >= CUT * 0.99) { OutC[id.xy] = float4(t < 0.5 ? T0[id.xy].rgb : T1[id.xy].rgb, 1); return; }
 

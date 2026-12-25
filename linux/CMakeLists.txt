@@ -18,6 +18,12 @@ foreach(e Luma Down Search Median Cut Hud Layers Render)
     COMMAND ${GLSLANG} --quiet -D -V -S comp -e ${e} --shift-texture-binding 1 --shift-sampler-binding 7 --shift-image-binding 8 --shift-UAV-binding 8 --nsf --vn spv${e} ${hlsl} -o ${o})
   list(APPEND spv ${o})
 endforeach()
+foreach(e Median Layers)
+  set(o ${CMAKE_CURRENT_BINARY_DIR}/${e}16.h)
+  add_custom_command(OUTPUT ${o} DEPENDS ${hlsl} VERBATIM
+    COMMAND ${GLSLANG} --quiet --target-env vulkan1.2 --hlsl-enable-16bit-types -DFG_FP16 -D -V -S comp -e ${e} --shift-texture-binding 1 --shift-sampler-binding 7 --shift-image-binding 8 --shift-UAV-binding 8 --nsf --vn spv${e}16 ${hlsl} -o ${o})
+  list(APPEND spv ${o})
+endforeach()
 include_directories(${CMAKE_CURRENT_BINARY_DIR})
 foreach(e Easu Rcas CunnyLuma Cunny0 Cunny1 Cunny2 Cunny3 Cunny4 CunnyUneH CunnyUneV) # escaladores, solo por fuera
   set(o ${CMAKE_CURRENT_BINARY_DIR}/${e}.h)
@@ -43,7 +49,7 @@ pkg_check_modules(PW REQUIRED IMPORTED_TARGET libpipewire-0.3 wayland-client lib
 pkg_get_variable(WP wayland-protocols pkgdatadir)
 set(P ${CMAKE_CURRENT_SOURCE_DIR}/protocolos)
 foreach(x zkde-screencast=${P}/zkde-screencast-unstable-v1.xml plasma-window=${P}/plasma-window-management.xml layer-shell=${P}/wlr-layer-shell-unstable-v1.xml
-          color-management=${P}/color-management-v1.xml
+          color-management=${P}/color-management-v1.xml tearing-control=${P}/tearing-control-v1.xml
           xdg-shell=${WP}/stable/xdg-shell/xdg-shell.xml xdg-output=${WP}/unstable/xdg-output/xdg-output-unstable-v1.xml
           viewporter=${WP}/stable/viewporter/viewporter.xml presentation-time=${WP}/stable/presentation-time/presentation-time.xml)
   string(REPLACE "=" ";" x ${x})
