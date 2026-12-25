@@ -1,4 +1,5 @@
 # freegeneration: generación de cuadros para Windows y Linux
+[![CI](https://github.com/mmunozaguilar/freegeneration/actions/workflows/ci.yml/badge.svg)](https://github.com/mmunozaguilar/freegeneration/actions/workflows/ci.yml) [![Release](https://img.shields.io/github/v/release/mmunozaguilar/freegeneration)](https://github.com/mmunozaguilar/freegeneration/releases) [![Licencia MIT](https://img.shields.io/github/license/mmunozaguilar/freegeneration)](LICENSE)
 
 Prototipo tipo Lossless Scaling: calcula flujo óptico en la GPU y presenta cuadros generados entre los reales.
 No lee memoria ni vectores del juego, no toca sus archivos y no elude anticheats.
@@ -110,7 +111,7 @@ Windows 10 1903 o posterior, Visual Studio 2022 con «Desarrollo para el escrito
     build\Release\freegeneration-gui.exe
 
 La ventana nativa (`freegeneration-gui.exe`) se queda en la bandeja del sistema, guarda los ajustes en `%LOCALAPPDATA%\freegeneration\config.ini` y activa/desactiva sobre el juego en foco con **Ctrl+Alt+S**. También sigue disponible el cargador de consola (`build\Release\host.exe 2 0.5`).
-En Windows ya funcionan `FG_Smooth`, `FG_Adaptive=2`, selección automática de la GPU del monitor del juego, recorte del área cliente (sin barra de título ni bordes), escalado rápido (`FG_Scale=rapido`, Lanczos3 + RCAS) y HDR scRGB opcional (`FG_HDR=0|1`, autodetección por defecto).
+En Windows ya funcionan `FG_Smooth`, `FG_Adaptive=2`, selección automática de la GPU del monitor del juego, recorte del área cliente (sin barra de título ni bordes), escalado rápido (`FG_Scale=rapido`, Lanczos3 + RCAS) y de calidad (`FG_Scale=calidad`, CuNNy 3×12 DS), y HDR scRGB opcional (`FG_HDR=0|1`, autodetección por defecto).
 
 **Instalador de Windows desde Linux (mingw-w64):** genera `dist/freegeneration-setup-x64.exe` (instalador/desinstalador nativo Win32 sin permisos de administrador, con `freegeneration-gui.exe` en el menú Inicio, modo silencioso `/S` y desinstalación `/U`) y `dist/freegeneration-windows-x64.zip`:
 
@@ -397,7 +398,7 @@ A cambio, cada cuadro real puede salir hasta medio turno antes o después de su 
 - Fallan más las partículas, transparencias, niebla oscura junto al borde y líneas finas repetidas.
 - Si la tarjeta tarda más de 5 segundos en responder, freegeneration se apaga y el juego sigue sin interpolar hasta reiniciarlo; la ventana de ajustes dice el motivo.
   Probado con vkcube y atascos provocados en la gráfica integrada, no con un cuelgue real. Si el atasco cae dentro del controlador al presentar, manda el controlador.
-- HDR en Linux por dentro (HDR10 y scRGB) y opcional en Windows (scRGB); por fuera en Linux sigue siendo SDR. HLG y Dolby Vision no se admiten y la ventana de ajustes lo dice.
+- HDR en Linux (dentro y por fuera vía `wp_color_management_v1` + `VK_EXT_swapchain_colorspace`: HDR10 y scRGB) y opcional en Windows (scRGB). HLG y Dolby Vision no se admiten y la ventana de ajustes lo dice.
   Probado con un programa mínimo en un KDE virtual de 60 Hz (gráfica integrada, 640x360): HDR10 y scRGB pasan de 27 a 54 fps. Sin probar con un juego ni con una pantalla HDR.
   En 12 escenas (actualizado 24-dic-2026 tras corregir el manejo de canales negativos BT.2020 en `Hud` y mover el parche 8×8 de `Search` a memoria compartida LDS sin *spills*): SDR `27,43 / 41,89 dB`, HDR10 `27,12 / 41,88 dB`, scRGB `29,47 / 42,20 dB` (líneas finas sobre fondo quieto en scRGB pasó de `24,74` a **`32,29 dB`**, +7,55 dB).
   Coste en la RX 9070 XT: **−6 % a −14 %** en 1440p SDR (`0,72–1,18 ms` en vídeos), **−13 % a −14 %** en 1440p scRGB (`1,06–1,38 ms`) y **−8 % a −15 %** en 4K (`1,65–2,30 ms` SDR; `1,88–2,50 ms` scRGB).

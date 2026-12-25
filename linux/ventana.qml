@@ -508,6 +508,24 @@ ApplicationWindow {
                     }
                     Text { width: parent.width; wrapMode: Text.Wrap; color: win.soft; font.family: win.font.family; font.pixelSize: 13 * win.u; text: "Ponga el juego sin bordes y a menos resolución que la pantalla. Calidad gasta bastante más GPU. Solo por fuera, mejor con mando: el cursor no coincide." }
                 }
+                Column {
+                    width: parent.width; spacing: 8 * win.u; visible: backend.screens.length > 2
+                    Text { text: "Pantalla para calcular Hz"; color: win.ink; font: win.font }
+                    Flow {
+                        width: parent.width; spacing: 10 * win.u
+                        Repeater {
+                            model: backend.screens
+                            PlainButton {
+                                required property int index
+                                required property var modelData
+                                readonly property bool chosen: backend.selectedScreen === index
+                                text: modelData.label; onClicked: backend.selectScreen(index)
+                                strong: chosen; checkable: true; autoExclusive: true; checked: chosen
+                                Accessible.role: Accessible.RadioButton; Accessible.name: "Pantalla: " + modelData.label
+                            }
+                        }
+                    }
+                }
                 Toggle { width: parent.width; key: "FG_MANGOHUD"; text: "Abrir con MangoHud" }
                 Toggle { width: parent.width; key: "FG_FREESYNC"; inverted: true; enabled: !win.p.FG_INSIDE; text: "Apagar FreeSync al interpolar"; note: "Solo por fuera." }
                 Row {

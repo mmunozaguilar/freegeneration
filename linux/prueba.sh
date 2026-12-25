@@ -189,6 +189,59 @@ PY
   kill "$(cut -d' ' -f1 "$t/.cache/freegeneration/juego")"
 else echo "Ventana sin probar: falta PyQt6 con QtQuick"; fi
 
+# Punto 4: fuentes no-Steam (Heroic, Lutris, emuladores), selector de pantalla y recálculo de Hz
+if python3 -c 'import PyQt6.QtQuick' 2>/dev/null; then
+  cat > "$t/n.py" <<'PY'
+import sys; sys.path.insert(0, "."); sys.dont_write_bytecode = True
+import sqlite3
+import ventana as v
+app = v.QGuiApplication([])
+
+h = v.HOME / "heroic"; (h / "gog_store").mkdir(parents=True)
+(h / "gog_store/installed.json").write_text('{"installed": [{"appName": "witcher3", "install_path": "/games/witcher", "title": "Witcher 3"}]}')
+(h / "legendaryConfig/legendary").mkdir(parents=True)
+(h / "legendaryConfig/legendary/installed.json").write_text('{"fortnite": {"title": "Fortnite", "install_path": "/games/fortnite", "executable": "/games/fortnite/Fortnite.exe"}}')
+(h / "sideload_apps").mkdir(parents=True)
+(h / "sideload_apps/library.json").write_text('{"games": [{"app_name": "mi-juego", "title": "Mi Juego", "install": {"executable": "/games/mi/mi.bin", "platform": "linux"}}]}')
+(h / "nile_config/nile").mkdir(parents=True)
+(h / "nile_config/nile/installed.json").write_text("{roto")  # roto: no debe tumba la lectura
+(h / "images-cache").mkdir()
+(h / "images-cache/witcher3.png").write_bytes(b"")
+games = v.heroic_games(config_dirs=[h])
+assert games["witcher3"] == ("Witcher 3", "", "/games/witcher", str(h / "images-cache/witcher3.png")), games
+assert games["Fortnite"][0] == "Fortnite" and games["Fortnite"][2] == "/games/fortnite", games
+assert games["mi"][0] == "Mi Juego", games
+
+ld = v.HOME / "lutris"; (ld / "coverart").mkdir(parents=True)
+(ld / "coverart/witcher.jpg").write_bytes(b"")
+con = sqlite3.connect(ld / "pga.db")
+con.execute("CREATE TABLE games (slug TEXT, name TEXT, directory TEXT, runner TEXT, installed INT)")
+con.execute("INSERT INTO games VALUES ('witcher', 'Witcher 3', '/games/w', 'wine', 1)")
+con.execute("INSERT INTO games VALUES ('dying', 'Dying Light', '/games/d', 'wine', 0)")
+con.commit(); con.close()
+games = v.lutris_games(lutris_dir=ld)
+assert set(games) == {"witcher"} and games["witcher"] == ("Witcher 3", "", "/games/w", str(ld / "coverart/witcher.jpg")), games
+
+eb = v.HOME / "emb"; eb.mkdir()
+(eb / "cemu").write_text("#!/bin/sh\n"); (eb / "cemu").chmod(0o755)
+assert v.emulator_games(path_env=str(eb)) == {"cemu": ("Cemu", "", "", "")}
+assert v.emulator_games(path_env=str(v.HOME / "ausente")) == {}
+
+v.PROFILES = v.HOME / "nperfiles"  # sin perfiles_previos, para que la lista sea solo el Steam de mentira
+ns = v.HOME / "nsteam"; (ns / "steamapps").mkdir(parents=True)
+(ns / "steamapps/appmanifest_9.acf").write_text('"AppState"\n{\n"appid" "9"\n"name" "Nueve"\n"installdir" "Nueve"\n}')
+b = v.Backend(steam=ns, screens=[{"name": "", "hz": 0, "label": "Automática (ventana)"}, {"name": "A", "hz": 180, "label": "A · 180 Hz"}, {"name": "B", "hz": 144, "label": "B · 144 Hz"}])
+assert b.games[0]["name"] == "Nueve" and b.games[0]["source"] == "steam", b.games
+b.pick(0); b.set("FG_INSIDE", 1)
+b.selectScreen(1); assert b.selectedScreen == 1 and b._hz == 180 and b.rate["real"] == int(180 * 0.98 / 2), b.rate
+b.selectScreen(2); assert b._hz == 144 and b.rate["real"] == int(144 * 0.98 / 2), b.rate
+b.selectScreen(0); assert b.selectedScreen == 0 and b._hz == b._window_hz
+b.setScreenHz(120); assert b._hz == 120 and b._window_hz == 120, b.rate
+b.timer.stop(); del b
+PY
+  env -i HOME="$t" PATH="$t/bin:$PATH" QT_QPA_PLATFORM=offscreen QT_QUICK_BACKEND=software python3 "$t/n.py" || { mal=1; echo "MAL punto 4"; }
+else echo "Punto 4 sin probar: falta PyQt6 con QtQuick"; fi
+
 cat > "$t/p.cpp" <<'C'
 #include "ajustes.h"
 #include <cassert>

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # Ventana de ajustes (el aspecto está en ventana.qml): un perfil por juego en ~/.config/freegeneration/perfiles, que lee el lanzador «freegeneration».
-import os, re, struct, subprocess, sys, zlib
+import json, os, re, shutil, sqlite3, struct, subprocess, sys, tempfile, zlib
 from pathlib import Path
 from PyQt6.QtCore import QObject, QTimer, QUrl, pyqtProperty, pyqtSignal, pyqtSlot
 from PyQt6.QtGui import QColor, QGuiApplication, QIcon, QImage, QSurfaceFormat
@@ -88,6 +88,102 @@ def art(steam, key):
     return found
 
 
+def sanitize(text):
+    """Clave legible: sin barras ni espacios sobrantes."""
+    return re.sub(r"\s+", " ", str(text).replace("/", " ")).strip()
+
+
+def exe_key(executable, fallback):
+    """El basename del ejecutable si no es genérico; si no, el nombre sanitizado."""
+    stem = Path(executable).stem.strip() if executable else ""
+    return stem if stem and stem.lower() not in ("unknown", "game", "launch", "start", "default") else sanitize(fallback)
+
+
+def read_json(path):
+    try: return json.loads(path.read_text(errors="replace"))
+    except (OSError, ValueError): return None  # no está, o Heroic lo está escribiendo
+
+
+def entries(data, key="installed"):
+    """Las filas de un JSON de Heroic, sea dict o lista, o [] si viene roto."""
+    if isinstance(data, dict): return data.get(key) or []
+    return data if isinstance(data, list) else []
+
+
+def cover_in(directory, *words):
+    """Carátula local cuyo nombre contiene alguna de las palabras, o ""."""
+    if not directory.is_dir(): return ""
+    for f in directory.rglob("*"):
+        if f.suffix.lower() in (".png", ".jpg", ".jpeg", ".webp") and any(w and w.lower() in f.stem.lower() for w in words): return str(f)
+    return ""
+
+
+def heroic_games(config_dirs=None):
+    """Juegos de Heroic (GOG, Legendary/Epic y sideload). {clave: (nombre, "", carpeta, carátula)}."""
+    dirs = config_dirs if config_dirs is not None else [HOME / ".config/heroic", HOME / ".var/app/com.heroicgameslauncher.hgl/config/heroic"]
+    games = {}
+
+    def add(base, key, name, where, exe=""):
+        if key: games.setdefault(exe_key(exe, key), (name or key, "", where, cover_in(base / "images-cache", key, name)))
+
+    for base in dirs:
+        if not base.is_dir(): continue
+        for entry in entries(read_json(base / "gog_store/installed.json")):
+            if isinstance(entry, dict): add(base, entry.get("appName") or entry.get("title") or "", entry.get("title") or entry.get("appName") or "", str(entry.get("install_path") or ""))
+        legendary = read_json(base / "legendaryConfig/legendary/installed.json")
+        if isinstance(legendary, dict):
+            for app_id, entry in legendary.items():
+                if isinstance(entry, dict): add(base, entry.get("title") or app_id, entry.get("title") or app_id, str(entry.get("install_path") or ""), str(entry.get("executable") or ""))
+        for entry in entries(read_json(base / "nile_config/nile/installed.json")):
+            if isinstance(entry, dict): add(base, entry.get("appName") or entry.get("title") or "", entry.get("title") or entry.get("appName") or "", str(entry.get("install_path") or ""), str(entry.get("executable") or ""))
+        for entry in entries(read_json(base / "sideload_apps/library.json"), "games"):
+            if isinstance(entry, dict):
+                install = entry.get("install") if isinstance(entry.get("install"), dict) else {}
+                add(base, entry.get("app_name") or entry.get("title") or "", entry.get("title") or entry.get("app_name") or "", str(install.get("install_path") or entry.get("install_path") or ""), str(install.get("executable") or ""))
+    return games
+
+
+def coverart(base, slug):
+    """Carátula local de Lutris en coverart/ o en la caché de banners."""
+    for directory in (base / "coverart", HOME / ".cache/lutris/banners"):
+        for ext in (".jpg", ".png", ".webp"):
+            f = directory / f"{slug}{ext}"
+            if f.is_file(): return str(f)
+    return ""
+
+
+def lutris_games(lutris_dir=None):
+    """Juegos instalados de Lutris. {slug: (nombre, "", carpeta, carátula)}."""
+    base = lutris_dir if lutris_dir is not None else HOME / ".local/share/lutris"
+    db = base / "pga.db"
+    games = {}
+    if not db.is_file(): return games
+    try:
+        con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+    except sqlite3.Error:
+        return games  # bloqueada o corrupta
+    rows = []
+    for sql in ("SELECT slug, name, directory, runner FROM games WHERE installed = 1",
+                "SELECT slug, name, directory FROM games WHERE installed = 1"):
+        try:
+            rows = con.execute(sql).fetchall(); break
+        except sqlite3.Error: continue  # alguna columna no está en esta versión
+    con.close()
+    for slug, name, directory, *resto in rows:
+        games[str(slug)] = (name or str(slug), "", directory or "", coverart(base, str(slug)))
+    return games
+
+
+EMULADORES = (("cemu", "Cemu"), ("ryujinx", "Ryujinx"), ("eden", "Eden"), ("citron", "Citron"), ("yuzu", "Yuzu"),
+              ("dolphin-emu", "Dolphin"), ("retroarch", "RetroArch"), ("rpcs3", "RPCS3"), ("pcsx2-qt", "PCSX2"))
+
+
+def emulator_games(path_env=None):
+    """Emuladores presentes en PATH. {binario: (nombre, "", "", "")}."""
+    path = path_env if path_env is not None else os.environ.get("PATH", "")
+    return {exe: (name, "", "", "") for exe, name in EMULADORES if shutil.which(exe, path=path)}
+
+
 def contrast(a, b):
     def light(c): return sum(w * (v / 12.92 if v <= 0.04045 else ((v + 0.055) / 1.055) ** 2.4) for w, v in zip((0.2126, 0.7152, 0.0722), c.getRgbF()))
     x, y = sorted((light(a), light(b))); return (y + 0.05) / (x + 0.05)
@@ -161,22 +257,37 @@ class Backend(QObject):
     listed = pyqtSignal()
     told = pyqtSignal()     # mensaje y estado del juego abierto
 
-    def __init__(self, steam=HOME / ".local/share/Steam"):
+    def __init__(self, steam=HOME / ".local/share/Steam", extra=True, screens=None):
         super().__init__()
-        self.key, self.p, self._message, self._live, self._hz = "", {}, "", {}, 0
+        self.key, self.p, self._message, self._live, self._hz, self._window_hz, self._selected_screen = "", {}, "", {}, 0, 0, 0
         games = steam_games(steam)
         self.lines = {k: line for k, (_, line, _) in games.items()}
         self.dirs = {k: where for k, (_, _, where) in games.items()}
+        self.sources = {k: "steam" for k in games}
         names = {k: name for k, (name, _, _) in games.items()}
+        covers = {}
+        if extra and not Path(steam).resolve().is_relative_to(tempfile.gettempdir()):  # en una carpeta temporal de pruebas no se listan los emuladores del host
+            for source, found in (("heroic", heroic_games()), ("lutris", lutris_games()), ("emulador", emulator_games())):
+                for k, (name, _, where, cover) in found.items():
+                    if k in names: continue  # ya está, como en un perfil
+                    names[k] = name; self.sources[k] = source
+                    if where: self.dirs[k] = where
+                    if cover: covers[k] = cover
         if PROFILES.is_dir():
             for f in PROFILES.iterdir():
-                if not f.name.startswith("."): names.setdefault(f.name, f.name)
+                if not f.name.startswith("."): names.setdefault(f.name, f.name); self.sources.setdefault(f.name, "perfil")
         now = running()
         self._games = []
         for key, name in sorted(names.items(), key=lambda g: (g[0] != now, g[1].lower())):
-            files = art(steam, key); name = re.sub(r"(?i)\.exe$", "", name)
+            files = art(steam, key)
+            if key in covers and "cover" not in files: files["cover"] = covers[key]
+            name = re.sub(r"(?i)\.exe$", "", name)
             urls = {k: QUrl.fromLocalFile(files[k]).toString() if k in files else "" for k in ("cover", "hero", "logo")}
-            self._games.append({"key": key, "name": name, "file": files.get("hero") or files.get("cover"), **urls})
+            self._games.append({"key": key, "name": name, "file": files.get("hero") or files.get("cover"), "source": self.sources.get(key, "steam"), **urls})
+        self._screens = [{"name": "", "hz": 0, "label": "Automática (ventana)"}] if screens is None else [dict(s) for s in screens]
+        if screens is None:
+            for scr in QGuiApplication.screens():
+                self._screens.append({"name": scr.name(), "hz": round(scr.refreshRate()), "label": f"{scr.name()} · {round(scr.refreshRate())} Hz"})
         self.timer = QTimer(self, singleShot=True, interval=300); self.timer.timeout.connect(self.store)
         self.watch = QTimer(self, interval=1000); self.watch.timeout.connect(self.look); self.watch.start()
         self.quiet = QTimer(self, singleShot=True, interval=7000); self.quiet.timeout.connect(lambda: self.say(""))
@@ -265,13 +376,13 @@ class Backend(QObject):
         self.say("Línea copiada. Péguela en Steam: Propiedades del juego, Opciones de lanzamiento.")
 
     @pyqtProperty("QVariantList", notify=listed)
-    def games(self): return [{k: g[k] for k in ("key", "name", "cover")} for g in self._games]
+    def games(self): return [{k: g[k] for k in ("key", "name", "cover", "source")} for g in self._games]
 
     @pyqtProperty("QVariantMap", notify=changed)
     def game(self):
-        if not self._games: return {"key": "", "name": "", "cover": "", "hero": "", "logo": "", "colors": palette(None, "freegeneration"), "saved": False}
+        if not self._games: return {"key": "", "name": "", "cover": "", "hero": "", "logo": "", "source": "", "colors": palette(None, "freegeneration"), "saved": False}
         g = self._games[self.index]
-        return {k: g[k] for k in ("key", "name", "cover", "hero", "logo", "colors")} | {"saved": (PROFILES / self.key).is_file()}
+        return {k: g[k] for k in ("key", "name", "cover", "hero", "logo", "colors", "source")} | {"saved": (PROFILES / self.key).is_file()}
 
     @pyqtProperty("QVariantMap", notify=changed)
     def profile(self): return self.p
@@ -289,10 +400,23 @@ class Backend(QObject):
     @pyqtProperty(str, notify=told)
     def message(self): return self._message
 
+    @pyqtProperty("QVariantList", notify=changed)
+    def screens(self): return self._screens
+
+    @pyqtProperty(int, notify=changed)
+    def selectedScreen(self): return self._selected_screen
+
+    @pyqtSlot(int)
+    def selectScreen(self, index):
+        self._selected_screen = index
+        hz = self._screens[index]["hz"] if 0 < index < len(self._screens) else self._window_hz
+        self._hz = hz; self.changed.emit()  # la pantalla elegida manda sobre el Hz de la ventana
+
     @pyqtSlot(float)
     def setScreenHz(self, hz):
         hz = round(hz) if hz > 0 else 0
-        if hz and hz != self._hz: self._hz = hz; self.changed.emit()
+        self._window_hz = hz
+        if self._selected_screen == 0 and hz != self._hz: self._hz = hz; self.changed.emit()
 
     @pyqtProperty("QVariantMap", notify=changed)
     def rate(self):
@@ -316,8 +440,14 @@ class Backend(QObject):
 
     @pyqtProperty("QVariantMap", notify=changed)
     def steam(self):
-        line = self.lines.get(self.key); own = re.findall(r"(?i)\b(FG_\w+|MANGOHUD(?:_CONFIG)?)=", line or "")
-        if line is None: return {"ok": True, "text": "No es de Steam: ábralo con «freegeneration» delante."}
+        line = self.lines.get(self.key)
+        if line is None:
+            source = self.sources.get(self.key, "")
+            if source == "heroic": return {"ok": True, "text": "Heroic: ajuste del juego → Avanzado → Wrapper, y ponga ~/.local/bin/freegeneration."}
+            if source == "lutris": return {"ok": True, "text": "Lutris: prefijo de comando, y ponga ~/.local/bin/freegeneration."}
+            if source == "emulador": return {"ok": True, "text": f"Emulador: ábralo con ~/.local/bin/freegeneration {self.key}."}
+            return {"ok": True, "text": "No es de Steam: ábralo con «freegeneration» delante."}
+        own = re.findall(r"(?i)\b(FG_\w+|MANGOHUD(?:_CONFIG)?)=", line)
         if not re.search(r"(freegeneration|interpolador)\b", line): return {"ok": False, "text": "Falta la línea de freegeneration en las opciones de lanzamiento de Steam."}
         if own: return {"ok": False, "text": f"Su línea de Steam ya fija {', '.join(own)}, y eso manda sobre esta ventana."}
         return {"ok": True, "text": "Steam ya abre este juego con freegeneration."}
