@@ -30,7 +30,7 @@ l MANGOHUD=1 FG_Multiplier=3 ./freegeneration $P > "$t/o"; es "tope 180/3" "$(gr
 l MANGOHUD=1 ./freegeneration $P > "$t/o"; es "tope 180/2" "$(grep -o 'fps_limit=[0-9]*' "$t/o")" fps_limit=90
 l MANGOHUD=1 FG_Adaptive=1 FG_Target_FPS=120 ./freegeneration $P > "$t/o"; es "tope 120/2" "$(grep -o 'fps_limit=[0-9]*' "$t/o")" fps_limit=60
 for m in 1 4; do l MANGOHUD=1 FG_Adaptive=1 FG_Multiplier=$m ./freegeneration $P > "$t/o"; es "Auto olvida el x$m" "$(grep -o 'fps_limit=[0-9]*' "$t/o")" fps_limit=90; done
-l MANGOHUD=1 FG_Adaptive=2 ./freegeneration $P > "$t/o"; es "relleno sin tope" "$(grep -c fps_limit "$t/o")" 0; es "relleno guardado" "$(ahora)" "FG_ADAPTIVE=2"
+l MANGOHUD=1 FG_Adaptive=2 ./freegeneration $P > "$t/o"; es "relleno sin tope" "$(grep -c fps_limit "$t/o")" 0; es "relleno guardado" "$(ahora)" "FG_ADAPTIVE=2 FG_SHOW_FPS=1"
 l MANGOHUD=1 FG_Adaptive=3 ./freegeneration $P > "$t/o"; es "FG_Adaptive=3 no vale" "$(ahora | grep -c ADAPTIVE)" 0
 l MANGOHUD=1 MANGOHUD_CONFIG=fps_limit=77 ./freegeneration $P > "$t/o"; es "tope ajeno" "$(grep -o 'fps_limit=[0-9]*' "$t/o")" fps_limit=77
 l MANGOHUD=1 FG_Multiplier=1 ./freegeneration $P > "$t/o"; es "x1 sin tope" "$(grep -c fps_limit "$t/o")" 0
@@ -53,17 +53,12 @@ l FG_Inside=1 MANGOHUD=1 ./freegeneration $P > "$t/o"; es "vsync=3 dentro pasa a
 l FG_Inside=1 MANGOHUD=1 MANGOHUD_CONFIG=read_cfg,vsync=2 ./freegeneration $P > "$t/o"; es "vsync explícito se respeta" "$(grep -o 'vsync=[0-9]*' "$t/o")" vsync=2
 rm -f "$t/.config/MangoHud/MangoHud.conf"
 l FG_Inside=1 MANGOHUD=1 ./freegeneration $P > "$t/o"; es "sin vsync=3 no añade vsync" "$(grep -c 'vsync=' "$t/o")" 0
-M='echo "${MANGOHUD_CONFIGFILE#$HOME/} $(printf %s "$MANGOHUD_CONFIG" | grep -c "En pantalla")"'; mh=$t/.config/MangoHud/MangoHud.conf
-printf 'legacy_layout=false\ngpu_stats\nfps\nfps_metrics=avg\nframe_timing\n' > "$mh"; antes=$(cat "$mh")
-l MANGOHUD=1 ./freegeneration sh -c "$M" > "$t/o"; es "la línea va en la copia" "$(cat "$t/o")" ".cache/freegeneration/MangoHud.conf 0"
-es "justo bajo fps" "$(sed -n '3,6s/=.*//;3,6p' "$t/.cache/freegeneration/MangoHud.conf" | paste -sd ' ')" "fps custom_text exec fps_metrics"; es "el original no se toca" "$(cat "$mh")" "$antes"
-: > "$t/.config/MangoHud/juego.conf"; l MANGOHUD=1 ./freegeneration sh -c "$M" > "$t/o"; es "con .conf por juego, al final" "$(cat "$t/o")" " 1"; rm "$t/.config/MangoHud/juego.conf"
-l MANGOHUD=1 MANGOHUD_CONFIG=gpu_stats ./freegeneration sh -c "$M" > "$t/o"; es "sin read_cfg, al final" "$(cat "$t/o")" " 1"
-printf 'fps\n' > "$mh"; l MANGOHUD=1 ./freegeneration sh -c "$M" > "$t/o"; es "sin orden propio, al final" "$(cat "$t/o")" " 1"
-cp "$mh" "$t/otro.conf"; printf 'legacy_layout=false\n' >> "$t/otro.conf"; l MANGOHUD=1 MANGOHUD_CONFIGFILE="$t/otro.conf" ./freegeneration sh -c "$M" > "$t/o"; es "parte del archivo que diga MANGOHUD_CONFIGFILE" "$(cat "$t/o")" ".cache/freegeneration/MangoHud.conf 0"; rm "$mh"
-es "sin restos" "$(ls "$t/.cache/freegeneration" | grep -c 'conf\.')" 0
+mh=$t/.config/MangoHud/MangoHud.conf; printf 'legacy_layout=false\nfps\nfps_limit=70\n' > "$mh"
+l MANGOHUD=1 ./freegeneration sh -c 'echo "[$MANGOHUD_CONFIGFILE] $MANGOHUD_CONFIG"' > "$t/o"; es "MangoHud sin exec ni copia de su archivo" "$(cat "$t/o") $(ahora)" "[] read_cfg FG_SHOW_FPS=1"; rm "$mh"
+l MANGOHUD=1 FG_Show_FPS=0 ./freegeneration true; es "FG_Show_FPS=0 manda" "$(ahora)" FG_SHOW_FPS=0
+l MANGOHUD=0 FG_MangoHud=1 ./freegeneration true; es "MANGOHUD=0, sin número" "$(ahora)" FG_MANGOHUD=1
 l FREEGENERATION=1 ./freegeneration sh -c "$Q" > "$t/o"; es "por fuera la capa duerme" "$(cat "$t/o")" "[] [] "
-l FG_Inside=0 MANGOHUD=1 ./freegeneration sh -c "$Q" > "$t/o"; es "FG_Inside=0" "$(cut -c1-5 "$t/o") $(grep -o 'fps_limit=[0-9]*' "$t/o") $(ahora)" "[] [] fps_limit=90 "
+l FG_Inside=0 MANGOHUD=1 ./freegeneration sh -c "$Q" > "$t/o"; es "FG_Inside=0" "$(cut -c1-5 "$t/o") $(grep -o 'fps_limit=[0-9]*' "$t/o") $(ahora)" "[] [] fps_limit=90 FG_SHOW_FPS=1"
 
 # Fuera de KDE: fallbacks de Hz (GAMESCOPE_REFRESH, wlr-randr, xrandr, default 60) y ausencia de errores de kscreen-doctor
 mkdir "$t/bin-nokde"; ln -s "$t/bin/notify-send" "$t/bin-nokde/"
@@ -115,7 +110,7 @@ l MANGOHUD=1 MANGOHUD_CONFIG=no_display ./freegeneration sh -c "$H" > "$t/o"; es
 l SteamGameId=43 ./freegeneration true; es "otro juego no lo hereda" "$(ahora)" ""; es "sin perfil no se crea otro" "$(ls "$R" | grep -c 43)" 0
 printf 'FG_INSIDE=1\nFG_FPS_LIMIT=80\nFG_MANGOHUD=1\nFG_NADA=1\n' > "$R/44"; rm -f "$t/avisos"
 l SteamGameId=44 ./freegeneration sh -c 'echo "$FREEGENERATION $MANGOHUD ${MANGOHUD_CONFIG##*fps_limit=}"; cat "$HOME/.cache/freegeneration/juego"; echo $$' > "$t/o"
-es "perfil por dentro" "$(head -n1 "$t/o" | cut -d, -f1) $(ahora)" "1 1 0 FG_FPS_LIMIT=80 FG_INSIDE=1 FG_MANGOHUD=1"; es "juego abierto" "$(sed -n 2p "$t/o")" "$(sed -n 3p "$t/o") 44"; sleep 0.2; es "perfil con errata avisa" "$(grep -c FG_NADA "$t/avisos")" 1
+es "perfil por dentro" "$(head -n1 "$t/o" | cut -d, -f1) $(ahora)" "1 1 0 FG_FPS_LIMIT=80 FG_INSIDE=1 FG_MANGOHUD=1 FG_SHOW_FPS=1"; es "juego abierto" "$(sed -n 2p "$t/o")" "$(sed -n 3p "$t/o") 44"; sleep 0.2; es "perfil con errata avisa" "$(grep -c FG_NADA "$t/avisos")" 1
 l SteamGameId=0 ./freegeneration echo 'C:\Mis juegos\Uno.EXE' > "$t/o"; es "sin Steam, por el .exe" "$(ls "$R" | grep Uno)" Uno.EXE
 l SteamGameId=0 ./freegeneration game-performance gamemoderun true; es "salta envoltorios nativos" "$(ls "$R" | grep -x true)" true
 l SteamGameId=0 ./freegeneration gamescope -W 2560 -H 1440 -- env FOO=1 /usr/bin/true; es "salta gamescope y env" "$(cut -d' ' -f2 "$t/.cache/freegeneration/juego")" true
@@ -203,6 +198,13 @@ b.togglePause(); assert not b.paused and not (v.CACHE / "parado").exists()
 (v.CACHE / "dentro").unlink(missing_ok=True)
 b.set("FG_LOG", 1); b.store(); assert v.load("42")["FG_LOG"] == "1"
 b.set("FG_LOG", 0); b.store(); assert v.load("42")["FG_LOG"] == "0"
+b.set("FG_MANGOHUD", 1); b.store(); assert b.p["FG_SHOW_FPS"] == 1 and "FG_SHOW_FPS" not in v.load("42")  # sin tocarlo, va con MangoHud
+b.set("FG_SHOW_FPS", 0); b.store(); assert v.load("42")["FG_SHOW_FPS"] == "0"
+b.set("FG_MANGOHUD", 0); b.set("FG_MANGOHUD", 1); b.store(); assert b.p["FG_SHOW_FPS"] == 0  # tocado, se queda
+v.save("42", {k: x for k, x in v.load("42").items() if k not in ("FG_SHOW_FPS", "FG_MANGOHUD")}); ajustes = v.CACHE / "ajustes"; ajustes.write_text("FG_SHOW_FPS=1\n")
+b.read(); assert v.running() == "42" and b.p["FG_SHOW_FPS"] == 1 and b.p["FG_MANGOHUD"] == 0  # MANGOHUD=1 en Steam: otro cambio no lo apaga
+b.set("FG_PERFORMANCE", 1 - b.p["FG_PERFORMANCE"]); b.store(); assert "FG_SHOW_FPS=1" in ajustes.read_text() and "FG_SHOW_FPS" not in v.load("42")
+b.set("FG_SHOW_FPS", 0); b.store(); assert "FG_SHOW_FPS=0" in ajustes.read_text() and v.load("42")["FG_SHOW_FPS"] == "0"
 hud_engine = v.show(b, hud=True); assert hud_engine.rootObjects(), "no carga hud.qml"; del hud_engine
 b.forget()
 (v.HOME / ".local/share/Steam/steamapps/common/Cuarenta y dos/EasyAntiCheat").mkdir(); b2 = v.Backend(); assert b2.p["FG_INSIDE"] == 0 and "apagado" in b2.why; b2.set("FG_INSIDE", 1); assert "Cuidado" in b2.why; b2.timer.stop()

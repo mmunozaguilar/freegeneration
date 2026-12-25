@@ -511,6 +511,7 @@ Window {
                 }
 
                 HudSwitch { key: "FG_FREESYNC"; inverted: true; enabled: (win.p.FG_INSIDE ?? 0) === 0; opacity: enabled ? 1 : 0.5; text: "Apagar FreeSync al interpolar"; note: "Solo por fuera" }
+                HudSwitch { key: "FG_SHOW_FPS"; enabled: (win.p.FG_INSIDE ?? 0) === 0; opacity: enabled ? 1 : 0.5; text: "Ver FPS en pantalla"; note: "Generados incluidos. Solo por fuera" }
                 HudSwitch { key: "FG_LOG"; text: "Log" }
 
                 // Lo que el juego abierto no puede cambiar

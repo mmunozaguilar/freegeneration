@@ -206,8 +206,9 @@ Da igual usar mayúsculas o minúsculas (también acepta los alias `FG_PERFORMAN
 | `FG_Scale` | `no`, `rapido`, `calidad` (`no`) | Linux (por fuera) y Windows · en vivo | Agranda el juego en ventana sin bordes hasta llenar la pantalla: `rapido` = FSR 1 (Linux) / Lanczos3+RCAS (Windows); `calidad` = CuNNy 3×12 DS. Sin efecto con `FG_Inside=1`. |
 | `FG_Inside` | `0`, `1` o `solo` (`0`) | Linux · al abrir | `0` = por fuera (de serie). `1` = capa Vulkan dentro del juego (menos retraso; si no puede, cae a por fuera a los 10 s). `solo` = dentro y nunca por fuera (juegos con lanzador propio). **No usar `1`/`solo` en juegos en línea con anticheat.** |
 | `FG_FPS_Limit` | `auto` o `0`–`1000` (`auto`) | Linux · al abrir (por fuera) | Tope de FPS reales del juego (sin contar generados); manda sobre el `fps_limit` de MangoHud. Por fuera usa MangoHud (invisible con `no_display` si no estaba activo). |
-| `FG_MangoHud` | `0` o `1` (`0`) | Linux · al abrir | `1` = activa `MANGOHUD=1` y añade, justo debajo de los FPS, la línea **«En pantalla»** con los FPS que salen al monitor, generados incluidos (`apagado` si no interpola). |
+| `FG_MangoHud` | `0` o `1` (`0`) | Linux · al abrir | `1` = activa `MANGOHUD=1`. MangoHud solo cuenta los cuadros del juego; vea `FG_Show_FPS`. |
 | `FG_FreeSync` | `0` o `1` *(sin fijar)* | Linux · próximo encendido | `0` = apagar FreeSync mientras interpola, `1` = no tocarlo. Sin ponerlo, manda `freegeneration freesync`. |
+| `FG_Show_FPS` | `0` o `1` (`1` con MangoHud, si no `0`) | Linux · en vivo | `1` = dibuja arriba a la derecha los FPS que salen al monitor, generados incluidos. Solo por fuera. |
 | `FG_Log` | `0` o `1` (`0`) | Linux · en vivo | Escribe medidas cada segundo en `journalctl --user`. |
 | `FG_HDR` | `0` o `1` *(auto)* | Windows · al abrir | Control opcional de HDR scRGB: `0` = forzar SDR, `1` = forzar HDR si el monitor/captura lo soportan. |
 
@@ -242,6 +243,7 @@ Abre **«freegeneration»** en el menú de aplicaciones o ejecuta `freegeneratio
   - **Extrapolación (experimental) (`FG_EXTRAPOLATE`):** muestra el cuadro real al instante y proyecta hacia adelante (`t > 1`) para latencia mínima, con aviso claro sobre más artefactos en bordes y giros rápidos.
   - **Pantalla para calcular Hz:** aparece cuando hay más de un monitor conectado para elegir los Hz usados en el cálculo.
   - **Abrir con MangoHud (`FG_MANGOHUD`)** y **Apagar FreeSync al interpolar (`FG_FREESYNC`, solo por fuera)**.
+  - **Ver FPS en pantalla (`FG_SHOW_FPS`):** los que salen al monitor, generados incluidos; solo por fuera.
   - **Guardar registro (`FG_LOG`):** para buscar fallos.
   - **Copiar línea para Steam** y **Valores de serie** (borra el perfil guardado).
 
@@ -299,7 +301,7 @@ Modifica los ajustes en vivo sin salir del juego — los cambios se aplican al i
   - En pantallas **VRR / FreeSync**, prueba **`FG_Low_Latency=1`** (`Baja latencia (VRR)`) para soltar antes el cuadro real y acortar la cola de presentación (`wp_tearing_control_v1` en Linux por fuera; `BufferCount=2` + `ALLOW_TEARING` en Windows).
   - Si buscas la mínima latencia en juegos de un jugador sensibles al control, puedes probar **`FG_Extrapolate=1`** (`Extrapolación (experimental)`), que muestra cada cuadro real al instante sin esperar al siguiente — ten en cuenta que genera bastantes más artefactos en bordes, desoclusiones y giros rápidos que la interpolación normal.
 - **MangoHud:**
-  - Con `MANGOHUD=1` o `FG_MangoHud=1`, añade la línea **«En pantalla»** con los FPS que salen al monitor, generados incluidos (`apagado` si no interpola). El contador propio de MangoHud solo cuenta los del juego. Con `legacy_layout=false` sale justo debajo de `fps`, usando una copia de `MangoHud.conf` que se rehace al abrir el juego (el original no se toca); en otro caso, o si hay `.conf` por juego, sale al final.
+  - El contador de MangoHud solo cuenta los cuadros del juego. Con `MANGOHUD=1` o `FG_MangoHud=1`, `freegeneration` dibuja él mismo, arriba a la derecha, los FPS que salen al monitor, generados incluidos (se quita con `FG_Show_FPS=0` o en el menú). Solo por fuera; por dentro los enseña el menú.
   - En **modo dentro (`FG_Inside=1`)**, `freegeneration` pasa automáticamente `fps_limit=0` a MangoHud (el límite original se guarda en `FREEGENERATION_CAP` y lo aplica la capa Vulkan para no frenar los generados) y **neutraliza automáticamente `vsync=3`** en `MangoHud.conf` (común en GOverlay/MangoJuice) a **`vsync=0`** (Adaptive / `FIFO_RELAXED`) para evitar tirones y latencia extra, salvo que fijes `vsync=` explícitamente en `MANGOHUD_CONFIG`.
 - **FreeSync en KDE Plasma:**
   - Con FreeSync activo a **pantalla completa**, KWin descarta los cuadros generados. Usa **ventana sin bordes** o ejecuta una vez `freegeneration freesync` para que lo apague mientras interpola y lo devuelva al salir (incluso si se va la luz, en el siguiente encendido).

@@ -28,6 +28,7 @@ struct Settings {
     bool lowLatency = false;// menor retención / tearing opcional (ideal con VRR)
     bool extrapolate = false;// extrapolación experimental (t > 1): latencia mínima, más artefactos en bordes
     bool off = false;       // no es una variable: con inside, el atajo la ha apagado
+    bool showFps = false;   // solo Linux por fuera: los fps que salen por la pantalla, en una esquina
     bool log = false;
 
     // Un valor que no vale se ignora y devuelve false.
@@ -48,6 +49,7 @@ struct Settings {
         else if (is("FG_LOW_LATENCY", 0, 1, true)) lowLatency = v;
         else if (is("FG_EXTRAPOLATE", 0, 1, true)) extrapolate = v;
         else if (is("FG_SCALE", 0, 2, true)) scale = (int)v;
+        else if (is("FG_SHOW_FPS", 0, 1, true)) showFps = v;
         else if (is("FG_LOG", 0, 1, true)) log = v;
         else return false;
         return true;

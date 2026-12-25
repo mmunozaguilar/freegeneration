@@ -400,7 +400,7 @@ static std::unique_ptr<Interpolator> ip;
 static std::unique_ptr<Escala> up; static uint32_t screenW, screenH, upW, upH; // píxeles de la capa y de la imagen agrandada
 struct Slot { VkCommandBuffer c; VkFence done; };
 static Slot slot[Interpolator::SLOTS];
-struct Blit { VkCommandBuffer c; VkSemaphore acquired; VkFence done; };
+struct Blit { VkCommandBuffer c; VkSemaphore acquired; VkFence done; int fps = 0; }; // fps: los que tiene pintados su trozo de «label»
 static constexpr int RING = 8;
 static Blit ring[RING]; static uint32_t turn;
 static VkSwapchainKHR swap; static std::vector<VkImage> screen; static std::vector<VkSemaphore> ready;
@@ -418,13 +418,55 @@ static int64_t retryAt, retryGap = 2'000'000'000; // cuándo volver a probar si 
 static bool early() { return phase <= cut - 0.1; }
 static double lane() { return early() || phase > cut + 0.3 ? phase : cut + 0.3; }
 
+// FG_SHOW_FPS: los fps que salen por la pantalla, arriba a la derecha. Un trozo del búfer por elemento de ring: así no se pinta sobre lo que la GPU está leyendo.
+static int fpsNow; // 0: aún no se sabe
+static struct { VkBuffer buf; VkDeviceMemory mem; uint8_t* map; VkDeviceSize each; uint32_t s, w, h; } label; // s: píxeles por punto de la letra
+static constexpr int LABEL = 8; // letras: «1000 FPS»
+
+static void buildLabel() {
+    label.s = std::max(1u, screenH / 288); label.w = (LABEL * 4 + 1) * label.s; label.h = 7 * label.s;
+    label.each = VkDeviceSize(label.w) * label.h * (curFmt == VK_FORMAT_R16G16B16A16_SFLOAT ? 8 : 4);
+    VkBufferCreateInfo bi{ VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, nullptr, 0, label.each * RING, VK_BUFFER_USAGE_TRANSFER_SRC_BIT };
+    VK(vkCreateBuffer(dev, &bi, nullptr, &label.buf));
+    VkMemoryRequirements r; vkGetBufferMemoryRequirements(dev, label.buf, &r);
+    VkMemoryAllocateInfo ai{ VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, r.size, memoryType(mp, r.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) };
+    VK(vkAllocateMemory(dev, &ai, nullptr, &label.mem));
+    VK(vkBindBufferMemory(dev, label.buf, label.mem, 0));
+    VK(vkMapMemory(dev, label.mem, 0, VK_WHOLE_SIZE, 0, (void**)&label.map));
+}
+static void dropLabel() { vkDestroyBuffer(dev, label.buf, nullptr); vkFreeMemory(dev, label.mem, nullptr); label = {}; }
+
+static void drawLabel(Blit& b, VkImage to) {
+    char text[16]; const int n = snprintf(text, sizeof text, "%d FPS", std::min(fpsNow, 9999));
+    const uint32_t w = (n * 4 + 1) * label.s, edge = 2 * label.s;
+    if (w + edge > screenW || label.h + edge > screenH) return;
+    const VkDeviceSize at = (&b - ring) * label.each;
+    if (b.fps != fpsNow) {
+        b.fps = fpsNow;
+        static const uint16_t digits[] = { 075557, 026227, 071747, 071717, 055711, 074717, 074757, 071111, 075757, 075717 }; // 3x5, una cifra octal por fila
+        for (uint32_t y = 0; y < label.h; y++) for (uint32_t x = 0; x < w; x++) {
+            const int row = int(y / label.s) - 1, col = int(x / label.s) - 1;
+            const char k = col >= 0 ? text[std::min(col / 4, n - 1)] : ' ';
+            const int g = k >= '0' && k <= '9' ? digits[k - '0'] : k == 'F' ? 074744 : k == 'P' ? 075744 : k == 'S' ? 074717 : 0;
+            const bool on = row >= 0 && row < 5 && col >= 0 && col % 4 < 3 && g >> (14 - row * 3 - col % 4) & 1;
+            const size_t i = size_t(y) * w + x; // blanco de 203 nits en HDR, como el de los menús
+            if (curFmt == VK_FORMAT_R16G16B16A16_SFLOAT) ((uint64_t*)(label.map + at))[i] = !on ? 0x3C00000000000000 : curHdr ? 0x3C00411441144114 : 0x3C003C003C003C00;
+            else ((uint32_t*)(label.map + at))[i] = curFmt == FMT ? (on ? 0xFFFFFFFF : 0xFF000000) : !on ? 0xC0000000 : curHdr ? 0xC0000000 | 594 << 20 | 594 << 10 | 594 : 0xFFFFFFFF;
+        }
+    }
+    barrier(f, b.c);
+    VkBufferImageCopy c{ at, 0, 0, { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, { int32_t(screenW - w - edge), int32_t(edge), 0 }, { w, label.h, 1 } };
+    vkCmdCopyBufferToImage(b.c, label.buf, to, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &c);
+}
+
 static struct { int in, shown, lost; double sum, sum2, worst, lat, latMax, late, gpu, buf, comp; int nlat; int64_t t0, prev; uint32_t flags; } st;
 
 static void report(int64_t t) {
     if (!st.t0) st.t0 = t;
     if (t - st.t0 < 1000000000) return;
     double s = (t - st.t0) / 1e9, n = std::max(st.shown, 1), mean = st.sum / n;
-    if (FILE* f = fopen(cache("fps.tmp").c_str(), "w")) { fprintf(f, "%.0f FPS\n", st.shown / s); fclose(f); rename(cache("fps.tmp").c_str(), cache("fps").c_str()); } // lo enseña MangoHud (ver el lanzador)
+    fpsNow = std::lround(st.shown / s);
+    if (FILE* f = fopen(cache("fps.tmp").c_str(), "w")) { fprintf(f, "%d FPS\n", fpsNow); fclose(f); rename(cache("fps.tmp").c_str(), cache("fps").c_str()); } // lo enseña el menú
     if (settings().log) LOG("%.1f -> %.1f fps en pantalla (%d descartados), intervalo %.2f +- %.2f ms, peor %.2f; captura -> pantalla %.1f ms, peor %.1f (llega %.1f, GPU %.1f, cola %.1f, KWin %.1f, entrega %.2f, corte %.2f)%s", st.in / s, st.shown / s, st.lost, mean,
         std::sqrt(std::max(0.0, st.sum2 / n - mean * mean)), st.worst, st.lat / std::max(st.nlat, 1), st.latMax,
         st.late / std::max(st.in, 1), st.gpu / std::max(st.in, 1), st.buf / std::max(st.in, 1), st.comp / std::max(st.nlat, 1), phase, cut, st.flags & WP_PRESENTATION_FEEDBACK_KIND_ZERO_COPY ? ", directo" : "");
@@ -497,6 +539,7 @@ static void show(const Item& it) {
             c.dstOffset = { int32_t(screenW - upW) / 2, int32_t(screenH - upH) / 2, 0 }; c.extent = { upW, upH, 1 };
         }
         f.CmdCopyImage(b.c, img, VK_IMAGE_LAYOUT_GENERAL, screen[i], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &c);
+        if (fpsNow && settings().showFps) drawLabel(b, screen[i]);
     } else {
         VkClearColorValue zero{}; VkImageSubresourceRange all{ VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
         vkCmdClearColorImage(b.c, screen[i], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &zero, 1, &all);
@@ -509,7 +552,7 @@ static void show(const Item& it) {
     visible = it.img;
 }
 
-static void hide() { plan.clear(); frame = 0; dt = 0; lastAt = 0; if (visible) { show({}); unlink(cache("fps").c_str()); } }
+static void hide() { plan.clear(); frame = 0; dt = 0; lastAt = 0; fpsNow = 0; if (visible) { show({}); unlink(cache("fps").c_str()); } }
 
 static void tick() { // muestra lo que ya toca y programa lo siguiente
     while (!plan.empty()) {
@@ -538,6 +581,7 @@ static void resetPortalView(bool dropOverlay) {
         if (b.done) f.DestroyFence(dev, b.done, nullptr);
         b = {};
     }
+    if (label.buf) dropLabel();
     up.reset(); ip.reset();
     applyTearing(false);
     if (dropOverlay) destroyOverlay();
@@ -582,6 +626,7 @@ static void build() {
             LOG("agranda %ux%u a %ux%u, %s%s", W, H, upW, upH, quality ? "calidad" : "rápido", curHdr == 1 ? ", HDR10" : curHdr == 2 ? ", scRGB" : "");
         } else LOG("FG_Scale: el juego ya llena la pantalla, no hay nada que agrandar. Póngalo en una ventana sin bordes y más pequeña");
     }
+    buildLabel();
     begin(slot[0].c); ip->prepare(slot[0].c); if (up) up->prepare(slot[0].c); submit(slot[0].c, VK_NULL_HANDLE, VK_NULL_HANDLE, slot[0].done); wait(slot[0].done);
 
     uint32_t pmN = 0; vkGetPhysicalDeviceSurfacePresentModesKHR(pd, vkSurf, &pmN, nullptr);

@@ -340,6 +340,11 @@ class Backend(QObject):
                   "FG_FLOW_SCALE": number("FG_FLOW_SCALE", 0.5, 0.25, 1), "FG_UI_THRESHOLD": number("FG_UI_THRESHOLD", 0.5, 0, 1),
                   "FG_SCALE": int(number("FG_SCALE", 0, 0, 2, ("no", "rapido", "rápido", "calidad"))), "FG_MANGOHUD": int(number("FG_MANGOHUD", 0, 0, 1, ("true", "false"))), "FG_FREESYNC": int(number("FG_FREESYNC", freesync(), 0, 1, ("true", "false"))),
                   "FG_LOG": int(number("FG_LOG", 0, 0, 1, ("true", "false")))}
+        self._fps = self.p["FG_MANGOHUD"]  # sin tocarlo va con MangoHud, que también se enciende con MANGOHUD=1 en Steam: con el juego abierto manda lo que puso el lanzador
+        if running() == self.key:
+            try: self._fps = int("FG_SHOW_FPS=1" in (CACHE / "ajustes").read_text().split())
+            except OSError: pass
+        self.p["FG_SHOW_FPS"] = int(number("FG_SHOW_FPS", self._fps, 0, 1, ("true", "false")))
         self._log_touched = False
         self.changed.emit()
 
@@ -348,6 +353,7 @@ class Backend(QObject):
         value = round(value, 2) if name in ("FG_FLOW_SCALE", "FG_UI_THRESHOLD") else int(value)
         if self.p.get(name, value) == value: return  # sin juegos en la lista no hay nada que guardar
         self.p[name] = value
+        if name == "FG_MANGOHUD" and "FG_SHOW_FPS" not in load(self.key): self.p["FG_SHOW_FPS"] = self._fps = value
         if name == "FG_LOG": self._log_touched = True
         self.changed.emit(); self.timer.start()
 
@@ -360,6 +366,7 @@ class Backend(QObject):
         old, new = load(self.key), self.values()
         if old.get("FG_INSIDE", "").strip().lower() == "solo" and self.p["FG_INSIDE"] == 1: new["FG_INSIDE"] = "solo"  # conserva «solo» salvo si se apaga
         if "FG_FREESYNC" not in old and self.p["FG_FREESYNC"] == freesync(): del new["FG_FREESYNC"]  # sin tocarlo, sigue al ajuste general
+        if "FG_SHOW_FPS" not in old and self.p["FG_SHOW_FPS"] == self._fps: del new["FG_SHOW_FPS"]
         if not self._log_touched:
             if "FG_LOG" in old: new["FG_LOG"] = old["FG_LOG"]
             else: new.pop("FG_LOG", None)

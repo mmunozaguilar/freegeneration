@@ -24,6 +24,7 @@ FG_FPS_Limit=auto|N     límite de fps del juego, sin contar los generados (auto
 FG_MangoHud=0|1         1: abre el juego con MangoHud. Solo al abrir el juego (0)
 FG_FreeSync=0|1         0: apagar FreeSync mientras interpola; 1: no tocarlo (según «freegeneration freesync»)
 FG_Inside=0|1|solo      1: dentro del juego, con menos retraso; en juegos en línea puede costarle la cuenta. 0: por fuera. solo: como 1, pero nunca por fuera (juegos con lanzador propio). Solo al abrir el juego (0)
+FG_Show_FPS=0|1         1: los fps que salen por la pantalla, generados incluidos, arriba a la derecha; solo por fuera (con MangoHud 1, sin él 0)
 FG_Log=0|1              escribe medidas cada segundo en el registro del sistema (0)'
 fallo() { # en la terminal se para; con un juego detrás avisa y lo abre igual
   echo "freegeneration: $1" >&2
@@ -37,7 +38,7 @@ ajuste() {
   case $k in
     FG_MULTIPLIER) case $v in [1-4]) ;; *) fallo "$1=$2 no vale: 1, 2, 3 o 4"; return ;; esac ;;
     FG_ADAPTIVE) case $v in 0|1|2) ;; true) v=1 ;; false) v=0 ;; *) fallo "$1=$2 no vale: 0, 1 o 2"; return ;; esac ;;
-    FG_PERFORMANCE|FG_SMOOTH|FG_LOW_LATENCY|FG_EXTRAPOLATE|FG_FREESYNC|FG_MANGOHUD|FG_LOG) case $v in 0|1) ;; true) v=1 ;; false) v=0 ;; *) fallo "$1=$2 no vale: 0 o 1"; return ;; esac ;;
+    FG_PERFORMANCE|FG_SMOOTH|FG_LOW_LATENCY|FG_EXTRAPOLATE|FG_FREESYNC|FG_MANGOHUD|FG_SHOW_FPS|FG_LOG) case $v in 0|1) ;; true) v=1 ;; false) v=0 ;; *) fallo "$1=$2 no vale: 0 o 1"; return ;; esac ;;
     FG_INSIDE) case $v in 0|1|solo) ;; true) v=1 ;; false) v=0 ;; *) fallo "$1=$2 no vale: 0, 1 o solo"; return ;; esac ;;
     FG_SCALE) case $v in 0|no) v=0 ;; 1|rapido|rápido) v=1 ;; 2|calidad) v=2 ;; *) fallo "$1=$2 no vale: no, rapido o calidad"; return ;; esac ;;
     FG_FLOW_SCALE) entre 0.25 "$v" 1 || { fallo "$1=$2 no vale: de 0.25 a 1"; return; } ;;
@@ -127,6 +128,8 @@ if [ "$juego" ]; then # por fuera, salvo que la persona pida dentro; así queda 
   esac
   [ "$dentro" ] && [ "$(valor FG_SCALE)" ] && [ "$(valor FG_SCALE)" != 0 ] && echo "freegeneration: FG_Scale solo agranda por fuera; con FG_Inside no hace nada" >&2
   a=$(printf '%s\n' "$a" | grep -v '^FG_INSIDE='; [ "$dentro" ] && echo FG_INSIDE=1)
+  # MangoHud solo cuenta los del juego. Los de pantalla no van en él con «exec=»: abriría un proceso desde el juego cada medio segundo
+  [ -z "$(valor FG_SHOW_FPS)" ] && [ "${MANGOHUD:-$(valor FG_MANGOHUD)}" = 1 ] && a=$(printf '%s\nFG_SHOW_FPS=1' "$a")
 fi
 printf '%s\n' "$a" | grep . > "$d/ajustes.nuevo"; mv "$d/ajustes.nuevo" "$d/ajustes" || exit 1
 [ "$juego" ] || exit 0
@@ -172,7 +175,7 @@ if [ -z "$MANGOHUD" ]; then
   if [ "$(valor FG_MANGOHUD)" = 1 ]; then export MANGOHUD=1
   elif [ "$tope" ] && [ ! "$dentro" ]; then solo=1; export MANGOHUD=1 MANGOHUD_CONFIG="no_display,fps_limit=$tope"; fi # por fuera solo él puede frenar al juego; sin dibujar nada
 fi
-if [ "$MANGOHUD" = 1 ] && [ ! "$solo" ]; then  # la línea sale en la letra secundaria, que de serie es diminuta
+if [ "$MANGOHUD" = 1 ] && [ ! "$solo" ]; then
   c=${MANGOHUD_CONFIG-read_cfg}; n=$(valor FG_MULTIPLIER); n=${n:-2}; case $(valor FG_ADAPTIVE) in 1) n=2 ;; 2) n=1 ;; esac # como la capa: con Auto no cuenta el que quedó elegido
   if [ "$dentro" ]; then # MangoHud va por debajo de la capa y limitaría también los generados: el tope lo pone la capa
     mh_cfg="${XDG_CONFIG_HOME:-$HOME/.config}/MangoHud/MangoHud.conf"
@@ -189,19 +192,7 @@ if [ "$MANGOHUD" = 1 ] && [ ! "$solo" ]; then  # la línea sale en la letra secu
     case $hz in ''|auto|0) hz=$(hercios) ;; esac
     [ "$hz" ] && c="$c,fps_limit=$((hz / n))"
   fi
-  linea="exec=cat $d/fps 2>/dev/null || echo apagado"; mh_dir="${XDG_CONFIG_HOME:-$HOME/.config}/MangoHud"; mh=${MANGOHUD_CONFIGFILE:-$mh_dir/MangoHud.conf}; junto=
-  # Lo de MANGOHUD_CONFIG sale debajo de todo; para ponerla bajo «fps» se le da a MangoHud una copia de su archivo con la línea dentro.
-  # shortcut: con un .conf por juego en esa carpeta no se copia (no se sabe cuál elegirá MangoHud) y la línea va al final; copiar el del juego si alguien lo usa.
-  case $c in read_cfg*)
-    if [ "$MANGOHUD_CONFIGFILE" ] || [ "$(ls "$mh_dir"/*.conf 2>/dev/null)" = "$mh" ]; then
-      LINEA=$linea awk '{ print } /^[ \t]*legacy_layout[ \t]*=[ \t]*(false|0)[ \t\r]*$/ { orden = 1 }
-        !ya && /^[ \t]*fps[ \t]*(=[ \t]*1[ \t]*)?\r?$/ { print "custom_text=En pantalla"; print ENVIRON["LINEA"]; ya = 1 }
-        END { exit !(orden && ya) }' "$mh" > "$d/MangoHud.conf.$$" 2>/dev/null && mv -f "$d/MangoHud.conf.$$" "$d/MangoHud.conf" && junto=1
-      rm -f "$d/MangoHud.conf.$$"
-    fi ;;
-  esac
-  export MANGOHUD_CONFIG="font_size_secondary=18,$c"
-  if [ "$junto" ]; then export MANGOHUD_CONFIGFILE="$d/MangoHud.conf"; else MANGOHUD_CONFIG="$MANGOHUD_CONFIG,custom_text=En pantalla,$linea"; fi
+  export MANGOHUD_CONFIG="$c"
 fi
 export FREEGENERATION_JUEGO=$$
 if [ "$dentro" ]; then export FREEGENERATION=1 FREEGENERATION_HZ="${FREEGENERATION_HZ:-$(hercios)}" # la capa solo despierta con esta variable
