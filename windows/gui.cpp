@@ -55,13 +55,16 @@ enum CtrlId {
     IDC_SCALE_COMBO    = 2015,
     IDC_AUTO_PROF_CHK  = 2016,
     IDC_AUTO_GLOB_CHK  = 2017,
-    IDC_HIDE_CHK       = 2018
+    IDC_HIDE_CHK       = 2018,
+    IDC_LOWLAT_CHK     = 2019,
+    IDC_EXTRAP_CHK     = 2020
 };
 
 // Firmas de freegeneration.dll cargada dinámicamente
 using FnInit             = HRESULT (WINAPI*)();
 using FnShutdown         = void    (WINAPI*)();
 using FnSetInt           = void    (WINAPI*)(int);
+using FnGetInt           = int     (WINAPI*)();
 using FnSetFloat         = void    (WINAPI*)(float);
 using FnGetStats         = void    (WINAPI*)(int*, float*, float*, int*);
 using FnToggleHud        = void    (WINAPI*)();
@@ -81,6 +84,10 @@ struct DllApi {
     FnSetInt      SetSmooth = nullptr;
     FnSetInt      SetScale = nullptr;
     FnSetInt      SetPaused = nullptr;
+    FnSetInt      fgSetLowLatency = nullptr;
+    FnGetInt      fgGetLowLatency = nullptr;
+    FnSetInt      fgSetExtrapolate = nullptr;
+    FnGetInt      fgGetExtrapolate = nullptr;
     FnToggleHud   ToggleHud = nullptr;
     FnGetSettings GetSettings = nullptr;
     FnGetStats    GetStats = nullptr;
@@ -113,6 +120,10 @@ struct DllApi {
         bind("SetSmooth", SetSmooth);
         bind("SetScale", SetScale);
         bind("SetPaused", SetPaused);
+        bind("fgSetLowLatency", fgSetLowLatency);
+        bind("fgGetLowLatency", fgGetLowLatency);
+        bind("fgSetExtrapolate", fgSetExtrapolate);
+        bind("fgGetExtrapolate", fgGetExtrapolate);
         bind("ToggleHud", ToggleHud);
         bind("GetSettings", GetSettings);
         bind("GetStats", GetStats);
@@ -137,6 +148,8 @@ struct ProfileSettings {
     int perf = 0;       // 0/1
     int smooth = 0;     // 0/1
     int scale = 0;      // 0=no, 1=rapido, 2=calidad
+    int lowLatency = 0; // 0/1 (FG_LOW_LATENCY)
+    int extrapolate = 0;// 0/1 (FG_EXTRAPOLATE)
 };
 
 struct GameProfile {
@@ -194,6 +207,8 @@ static HWND g_slUi = nullptr;
 static HWND g_lblUi = nullptr;
 static HWND g_chkPerf = nullptr;
 static HWND g_chkSmooth = nullptr;
+static HWND g_chkLowLat = nullptr;
+static HWND g_chkExtrap = nullptr;
 static HWND g_cbScale = nullptr;
 static HWND g_chkAutoProf = nullptr;
 static HWND g_chkAutoGlob = nullptr;
@@ -240,6 +255,8 @@ static ProfileSettings readProfileSettings(const std::wstring& path, const wchar
     s.perf = GetPrivateProfileIntW(section, L"FG_PERFORMANCE", def.perf, path.c_str()) ? 1 : 0;
     s.smooth = GetPrivateProfileIntW(section, L"FG_SMOOTH", def.smooth, path.c_str()) ? 1 : 0;
     s.scale = std::clamp((int)GetPrivateProfileIntW(section, L"FG_SCALE", def.scale, path.c_str()), 0, 2);
+    s.lowLatency = GetPrivateProfileIntW(section, L"FG_LOW_LATENCY", def.lowLatency, path.c_str()) ? 1 : 0;
+    s.extrapolate = GetPrivateProfileIntW(section, L"FG_EXTRAPOLATE", def.extrapolate, path.c_str()) ? 1 : 0;
 
     wchar_t buf[64]{};
     wchar_t fdef[32]{};
@@ -274,6 +291,8 @@ static void writeProfileSettings(const std::wstring& path, const wchar_t* sectio
     writeInt(L"FG_PERFORMANCE", s.perf);
     writeInt(L"FG_SMOOTH", s.smooth);
     writeInt(L"FG_SCALE", s.scale);
+    writeInt(L"FG_LOW_LATENCY", s.lowLatency);
+    writeInt(L"FG_EXTRAPOLATE", s.extrapolate);
 }
 
 static bool isIgnoredSystemExe(const std::wstring& exe) {
@@ -436,9 +455,11 @@ static void applySettingsToDll(const ProfileSettings& s) {
     if (g_dll.SetTargetFps)   g_dll.SetTargetFps(s.targetFps);
     if (g_dll.SetFlowScale)   g_dll.SetFlowScale(s.flow);
     if (g_dll.SetUiThreshold) g_dll.SetUiThreshold(s.ui);
-    if (g_dll.SetPerformance) g_dll.SetPerformance(s.perf);
-    if (g_dll.SetSmooth)      g_dll.SetSmooth(s.smooth);
-    if (g_dll.SetScale)       g_dll.SetScale(s.scale);
+    if (g_dll.SetPerformance)   g_dll.SetPerformance(s.perf);
+    if (g_dll.SetSmooth)        g_dll.SetSmooth(s.smooth);
+    if (g_dll.SetScale)         g_dll.SetScale(s.scale);
+    if (g_dll.fgSetLowLatency)  g_dll.fgSetLowLatency(s.lowLatency);
+    if (g_dll.fgSetExtrapolate) g_dll.fgSetExtrapolate(s.extrapolate);
 }
 
 static std::wstring getWindowExeName(HWND hwnd) {
@@ -628,6 +649,12 @@ static void syncConfigFromDll() {
     g_dll.GetSettings(&mult, &flow, &perf, &ui, &adaptive, &targetFps, &smooth, &scale, &paused);
     g_enginePaused = (paused != 0);
 
+    int activeIdx = -1;
+    if (g_activeIsProfile && !g_activeExe.empty()) {
+        activeIdx = findProfileIndex(g_activeExe);
+    }
+    ProfileSettings& cur = (activeIdx >= 0) ? g_profiles[static_cast<size_t>(activeIdx)].s : g_globalCfg;
+
     ProfileSettings next{};
     next.mult = std::clamp(mult, 1, 4);
     next.adaptive = std::clamp(adaptive, 0, 2);
@@ -637,12 +664,8 @@ static void syncConfigFromDll() {
     next.perf = perf ? 1 : 0;
     next.smooth = smooth ? 1 : 0;
     next.scale = std::clamp(scale, 0, 2);
-
-    int activeIdx = -1;
-    if (g_activeIsProfile && !g_activeExe.empty()) {
-        activeIdx = findProfileIndex(g_activeExe);
-    }
-    ProfileSettings& cur = (activeIdx >= 0) ? g_profiles[static_cast<size_t>(activeIdx)].s : g_globalCfg;
+    next.lowLatency = g_dll.fgGetLowLatency ? (g_dll.fgGetLowLatency() ? 1 : 0) : cur.lowLatency;
+    next.extrapolate = g_dll.fgGetExtrapolate ? (g_dll.fgGetExtrapolate() ? 1 : 0) : cur.extrapolate;
 
     const bool changed =
         cur.mult != next.mult ||
@@ -652,7 +675,9 @@ static void syncConfigFromDll() {
         std::fabs(cur.ui - next.ui) > 0.005f ||
         cur.perf != next.perf ||
         cur.smooth != next.smooth ||
-        cur.scale != next.scale;
+        cur.scale != next.scale ||
+        cur.lowLatency != next.lowLatency ||
+        cur.extrapolate != next.extrapolate;
 
     if (!changed) return;
 
@@ -822,6 +847,8 @@ static void syncControlsFromConfig() {
     swprintf_s(vb, L"%.2f", s.ui);   SetWindowTextW(g_lblUi, vb);
     SendMessageW(g_chkPerf, BM_SETCHECK, s.perf ? BST_CHECKED : BST_UNCHECKED, 0);
     SendMessageW(g_chkSmooth, BM_SETCHECK, s.smooth ? BST_CHECKED : BST_UNCHECKED, 0);
+    SendMessageW(g_chkLowLat, BM_SETCHECK, s.lowLatency ? BST_CHECKED : BST_UNCHECKED, 0);
+    SendMessageW(g_chkExtrap, BM_SETCHECK, s.extrapolate ? BST_CHECKED : BST_UNCHECKED, 0);
     SendMessageW(g_cbScale, CB_SETCURSEL, std::clamp(s.scale, 0, 2), 0);
 
     if (isProfile) {
@@ -869,6 +896,8 @@ static void readControlsToConfig() {
 
     s.perf = (SendMessageW(g_chkPerf, BM_GETCHECK, 0, 0) == BST_CHECKED) ? 1 : 0;
     s.smooth = (SendMessageW(g_chkSmooth, BM_GETCHECK, 0, 0) == BST_CHECKED) ? 1 : 0;
+    s.lowLatency = (SendMessageW(g_chkLowLat, BM_GETCHECK, 0, 0) == BST_CHECKED) ? 1 : 0;
+    s.extrapolate = (SendMessageW(g_chkExtrap, BM_GETCHECK, 0, 0) == BST_CHECKED) ? 1 : 0;
     s.scale = std::clamp((int)SendMessageW(g_cbScale, CB_GETCURSEL, 0, 0), 0, 2);
 
     if (isProfile) {
@@ -1133,6 +1162,10 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         y += 24;
         g_chkSmooth = addCtrl(L"BUTTON", L"Suavizar ritmo de salida (FG_Smooth)", BS_AUTOCHECKBOX | WS_TABSTOP, 0, 16, y, 368, 20, IDC_SMOOTH_CHK);
         y += 24;
+        g_chkLowLat = addCtrl(L"BUTTON", L"Baja latencia (VRR) (FG_LOW_LATENCY)", BS_AUTOCHECKBOX | WS_TABSTOP, 0, 16, y, 368, 20, IDC_LOWLAT_CHK);
+        y += 24;
+        g_chkExtrap = addCtrl(L"BUTTON", L"Extrapolar (exp.) — latencia mínima, más artefactos", BS_AUTOCHECKBOX | WS_TABSTOP, 0, 16, y, 368, 20, IDC_EXTRAP_CHK);
+        y += 24;
         g_chkAutoProf = addCtrl(L"BUTTON", L"Auto-activar este perfil al enfocar el juego", BS_AUTOCHECKBOX | WS_TABSTOP, 0, 16, y, 368, 20, IDC_AUTO_PROF_CHK);
 
         y += 24;
@@ -1209,6 +1242,8 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         case IDC_PERF_CHK:
         case IDC_SMOOTH_CHK:
+        case IDC_LOWLAT_CHK:
+        case IDC_EXTRAP_CHK:
         case IDC_AUTO_PROF_CHK:
         case IDC_AUTO_GLOB_CHK:
         case IDC_HIDE_CHK:
@@ -1293,7 +1328,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nShow) {
     if (hdc) ReleaseDC(nullptr, hdc);
 
     DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
-    RECT rc{ 0, 0, S(400), S(474) };
+    RECT rc{ 0, 0, S(400), S(542) };
     AdjustWindowRectEx(&rc, style, FALSE, 0);
 
     HWND hwnd = CreateWindowExW(0, wc.lpszClassName, L"freegeneration", style,

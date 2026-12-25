@@ -44,6 +44,15 @@ static const int g_envHdr = [] {
     return -1;
 }();
 
+static int readEnvBool(const char* name) {
+    if (const char* v = getenv(name)) {
+        if (strcmp(v, "1") == 0) return 1;
+        if (strcmp(v, "0") == 0) return 0;
+        fprintf(stderr, "freegeneration: %s=%s no vale; uso 0\n", name, v);
+    }
+    return 0;
+}
+
 // Ajustes en vivo (actualizables sin reiniciar la sesión).
 static std::atomic<int>   g_mult{ g_env.mult };
 static std::atomic<float> g_flowScale{ g_env.flow };
@@ -53,6 +62,8 @@ static std::atomic<int>   g_adaptive{ g_env.adaptive };
 static std::atomic<int>   g_targetFps{ g_env.target };
 static std::atomic<int>   g_smooth{ g_env.smooth ? 1 : 0 };
 static std::atomic<int>   g_scaleMode{ std::clamp(g_env.scale, 0, 2) };
+static std::atomic<int>   g_lowLatency{ readEnvBool("FG_LOW_LATENCY") };
+static std::atomic<int>   g_extrapolate{ readEnvBool("FG_EXTRAPOLATE") };
 static std::atomic<int>   g_paused{ 0 };
 static std::atomic<int>   g_hdrActive{ 0 };
 static std::atomic<HWND>  g_overlayWnd{ nullptr };
@@ -66,9 +77,17 @@ static std::atomic<float> g_statRealFps{ 0.0f };
 static std::atomic<float> g_statOutFps{ 0.0f };
 static std::atomic<int>   g_statMult{ 1 };
 
-static INT64 now() { // 100 ns
-    LARGE_INTEGER c, f; QueryPerformanceCounter(&c); QueryPerformanceFrequency(&f);
-    return (INT64)(c.QuadPart * 1e7 / f.QuadPart);
+static INT64 now() { // 100 ns exactos con QPC entero de 64 bits
+    static const INT64 freq = [] {
+        LARGE_INTEGER f{};
+        QueryPerformanceFrequency(&f);
+        return f.QuadPart > 0 ? f.QuadPart : 10000000LL;
+    }();
+    LARGE_INTEGER c{};
+    QueryPerformanceCounter(&c);
+    const INT64 sec = c.QuadPart / freq;
+    const INT64 rem = c.QuadPart % freq;
+    return sec * 10000000LL + (rem * 10000000LL) / freq;
 }
 
 static bool rectIsValid(const RECT& r) { return r.right > r.left && r.bottom > r.top; }
@@ -183,9 +202,11 @@ struct Engine {
     int planIdx = 0, planCount = 0;
     bool usingSmoothPlan = false;
 
-    // Modo clásico (sin FG_Smooth ni FG_Adaptive=2)
+    // Modo clásico (sin FG_Smooth ni FG_Adaptive=2) / extrapolación / baja latencia
     INT64 base = 0;
     int step = 0, steps = 0;
+    bool usingExtrapolate = false;
+    bool usingLowLatency = false;
 
     // Estadísticas por ventana de tiempo (~0.5 s)
     INT64 statStart = 0;
@@ -201,6 +222,8 @@ struct Engine {
         smoother.next = 0;
         smoother.shift = 0;
         usingSmoothPlan = false;
+        usingExtrapolate = false;
+        usingLowLatency = false;
     }
 
     DXGI_FORMAT swapFormat() const {
@@ -256,7 +279,7 @@ struct Engine {
             flags = tear ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0;
             DXGI_SWAP_CHAIN_DESC1 d{};
             d.Width = (UINT)targetOut.cx; d.Height = (UINT)targetOut.cy;
-            d.Format = fmt; d.SampleDesc.Count = 1; d.BufferCount = 3;
+            d.Format = fmt; d.SampleDesc.Count = 1; d.BufferCount = tear ? 2 : 3;
             d.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT | DXGI_USAGE_UNORDERED_ACCESS;
             d.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD; d.Flags = flags;
             HRESULT hr = fac->CreateSwapChainForHwnd(dev.Get(), wnd, &d, nullptr, nullptr, &swap);
@@ -396,6 +419,8 @@ struct Engine {
         hcb.targetFps   = &g_targetFps;
         hcb.smooth      = &g_smooth;
         hcb.scaleMode   = &g_scaleMode;
+        hcb.lowLatency  = &g_lowLatency;
+        hcb.extrapolate = &g_extrapolate;
         hcb.paused      = &g_paused;
         hcb.statActive  = &g_statActive;
         hcb.statRealFps = &g_statRealFps;
@@ -510,6 +535,7 @@ struct Engine {
         ip->render(t, targetUav);
         if (cunny.isReady()) cunny.apply(back.Get());
         else if (scaler.isReady()) scaler.apply(back.Get());
+        ctx->Flush();
     }
 
     HRESULT onFrame() {
@@ -555,6 +581,7 @@ struct Engine {
 
         const INT64 t0 = now();
         ip->push(tex.Get(), hasCrop ? &cropBox : nullptr);
+        ctx->Flush();
         tex.Reset(); cap.release();
         const INT64 t1 = now();
 
@@ -595,15 +622,21 @@ struct Engine {
 
         updateStats(true, false);
 
-        const bool wantSmooth = (g_smooth.load() != 0 || fill) && chosen > 1;
+        const bool wantExtrapolate = (g_extrapolate.load() != 0) && steady && chosen > 1;
+        const bool wantSmooth = !wantExtrapolate && (g_smooth.load() != 0 || fill) && chosen > 1;
+        const bool wantLowLatency = !wantExtrapolate && !wantSmooth && (g_lowLatency.load() != 0) && steady && chosen > 1;
         if (wantSmooth) {
             usingSmoothPlan = true;
+            usingExtrapolate = false;
+            usingLowLatency = false;
             const double atMs = (t1 - birthTime) / 1e4;
             const double paceMs = fill ? std::max(goalMs, refreshMs) : 0.0;
             planCount = smoother.plan(atMs, latMs, chosen, refreshMs, plan, paceMs);
             planIdx = 0;
         } else {
             usingSmoothPlan = false;
+            usingExtrapolate = wantExtrapolate;
+            usingLowLatency = wantLowLatency;
             smoother.live = false;
             smoother.next = 0;
             smoother.shift = 0;
@@ -614,16 +647,36 @@ struct Engine {
         return present();
     }
 
+    // Espera híbrida: temporizador de alta resolución hasta ~0,4 ms antes + spin-tail corto con QPC/YieldProcessor.
+    // Devuelve false si se armó el temporizador (volver al bucle de mensajes Win32); true si ya toca presentar.
+    bool waitUntil(INT64 target100) {
+        static constexpr INT64 kSpinThreshold100 = 5000; // 0,5 ms en unidades de 100 ns
+        static constexpr INT64 kWakeLead100      = 4000; // despertar ~0,4 ms antes
+        static constexpr INT64 kMaxSpin100       = 6000; // tope ~0,6 ms para no bloquear mensajes Win32
+
+        INT64 cur = now();
+        const INT64 wait = target100 - cur;
+        if (wait <= 0) return true;
+        if (wait > kSpinThreshold100) {
+            LARGE_INTEGER due;
+            due.QuadPart = -(wait - kWakeLead100);
+            SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE);
+            return false;
+        }
+        const INT64 spinLimit = cur + kMaxSpin100;
+        for (;;) {
+            cur = now();
+            if (cur >= target100 || cur >= spinLimit) break;
+            YieldProcessor();
+        }
+        return true;
+    }
+
     HRESULT present() {
         if (usingSmoothPlan) {
-            const double nowRelMs = (now() - birthTime) / 1e4;
             while (planIdx < planCount) {
-                const double waitMs = plan[planIdx].at - nowRelMs;
-                if (waitMs > 0.05) { // > 50 µs
-                    LARGE_INTEGER due; due.QuadPart = -(INT64)(waitMs * 1e4);
-                    SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE);
-                    return S_OK;
-                }
+                const INT64 target100 = birthTime + (INT64)std::llround(plan[planIdx].at * 1e4);
+                if (!waitUntil(target100)) return S_OK;
                 const float t = plan[planIdx++].t;
                 renderAndPresent(t);
                 HRESULT hr = swap->Present(0, flags ? DXGI_PRESENT_ALLOW_TEARING : 0);
@@ -634,16 +687,16 @@ struct Engine {
             return S_OK;
         }
 
-        // Modo clásico: reparte los cuadros uniformemente dentro del intervalo dt100.
+        // Extrapolación experimental (t=1.0 inmediato, luego t=1+k/M) y modo clásico (normal o baja latencia VRR).
         while (step < steps) {
-            INT64 wait = base + (INT64)(dt100 * step / steps) - now();
-            if (wait > 500) { // más de 50 µs
-                LARGE_INTEGER due; due.QuadPart = -wait;
-                SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE);
-                return S_OK;
-            }
+            const double paceScale = usingLowLatency ? 0.67 : 1.0;
+            const INT64 target100 = base + (INT64)(dt100 * step / steps * paceScale);
+            if (!waitUntil(target100)) return S_OK;
+            const float t = usingExtrapolate
+                ? (step == 0 ? 1.0f : 1.0f + (float)step / steps)
+                : (float)(step + 1) / steps;
             step++;
-            renderAndPresent((float)step / steps);
+            renderAndPresent(t);
             HRESULT hr = swap->Present(0, flags ? DXGI_PRESENT_ALLOW_TEARING : 0);
             if (FAILED(hr)) return hr;
             setVisible(true);
@@ -777,6 +830,14 @@ FG_API void SetScale(int s) { g_scaleMode = std::clamp(s, 0, 2); }
 
 // Pausa o reanuda la interpolación sin detener el Engine ni el atajo Insert.
 FG_API void SetPaused(int p) { g_paused = p ? 1 : 0; }
+
+// Modo baja latencia (FG_LOW_LATENCY): 0 apagado, 1 encendido (adelanta el cuadro real; ideal con VRR).
+FG_API void fgSetLowLatency(int v) { g_lowLatency = v ? 1 : 0; }
+FG_API int  fgGetLowLatency() { return g_lowLatency.load(); }
+
+// Extrapolación experimental (FG_EXTRAPOLATE): 0 apagado, 1 encendido (real al instante + t > 1).
+FG_API void fgSetExtrapolate(int v) { g_extrapolate = v ? 1 : 0; }
+FG_API int  fgGetExtrapolate() { return g_extrapolate.load(); }
 
 // Muestra u oculta el menú HUD in-game (equivalente a pulsar Insert).
 FG_API void ToggleHud() {
