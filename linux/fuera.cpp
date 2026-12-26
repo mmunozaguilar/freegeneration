@@ -542,9 +542,9 @@ static int64_t grid(int64_t at) {
     return vblank + std::llround(double(at - vblank) / period - p) * period + int64_t(period * p);
 }
 // Extrapolación y Baja latencia: el punto seguro del refresco en que sale un cuadro real que ya está listo (si ya pasó, se entrega al instante). Lo entregado entre dos cortes sale en el mismo refresco, así que cada real ocupa uno.
-// Si el juego va a refrescos enteros se mantiene el ritmo aunque alguno llegue antes; solo si a todos les sobra durante 60 cuadros se adelanta uno.
+// Si el juego va a refrescos enteros se mantiene el ritmo aunque alguno llegue antes; solo si a todos les sobra durante un cuarto de segundo se adelanta uno.
 static int64_t slotFor(int64_t ready, double dt) {
-    static int64_t last; static int spare; static double margin = 0.1;
+    static int64_t last; static double spare, margin = 0.1; // spare: ns seguidos esperando de más
     const int64_t zero = vblank - int64_t(lead * period);
     auto slot = [&](int64_t t, double margin) { return int64_t(std::floor(double(t - zero) / period + margin)); };
     int64_t n = slot(ready, margin);
@@ -552,8 +552,8 @@ static int64_t slotFor(int64_t ready, double dt) {
     const double turns = dt / period;
     // A ritmo entero, los mismos refrescos que separan a los reales; si no, el siguiente al del último generado (lastAt).
     const int64_t want = last && std::abs(turns - std::round(turns)) < 0.05 ? slot(last, 0) + std::llround(turns) : lastAt ? slot(lastAt, 0) + 1 : n;
-    // Esperar un refresco evita perder un cuadro; si hace falta siempre, a los 60 se pierde uno y se recupera el retraso.
-    if (want == n + 1 && ++spare < 60) n = want; else spare = 0;
+    // Esperar un refresco evita perder un cuadro; si hace falta siempre, a los 250 ms se pierde uno y se recupera el retraso (contado en cuadros, a 30 fps eran 2 s).
+    if (want == n + 1 && (spare += std::max(dt, double(period))) < 250e6) n = want; else spare = 0;
     return last = zero + n * period + period / 2; // en medio: aguanta medio refresco de cambio en KWin hacia cada lado
 }
 // Un solo cuadro por refresco. Devuelve 0 si no cabe.
@@ -802,7 +802,7 @@ static void onFrame(pw_buffer* b) {
     // Entre dos imágenes van refrescos enteros, y cada generado se calcula para el instante en que se verá: a 60 fps x2 en 180 Hz son 1 y 2 refrescos, y toca a 2/3 del camino.
     const double step = M == 1 ? 0 : period ? std::max(1.0, std::floor(dt / M / period + 0.05)) * period : dt / M;
     static const int64_t birth = pts; static Smoother flow; static double lat; Smoother::Out o[Smoother::MAX]; int n = 0;
-    const bool extrap = cfg.extrapolate && M > 1;
+    const bool extrap = cfg.extrapolate && !fill && M > 1;
     const bool smooth = !extrap && (cfg.smooth || fill) && M > 1;
     const bool lowLat = !extrap && !smooth && cfg.lowLatency && M > 1 && dt > 0;
     const double llStep = !lowLat ? step : period ? std::max(1.0, std::round(step * 0.65 / period)) * period : step * 0.65; // separación entre cuadros en pantalla
