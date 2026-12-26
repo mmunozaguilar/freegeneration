@@ -29,6 +29,14 @@ static Run replay(int hz, int distance, int spikeEvery, int duration) {
 }
 
 int main() {
+    DeliveryTrend trend;
+    for (int i = 0; i < 40; i++) trend.observe(0.8);
+    trend.observe(1.9);
+    assert(trend.reserve() == 0); // un pico aislado
+    for (int i = 0; i < 10; i++) trend.observe(1.0);
+    assert(trend.reserve() > 0 && trend.reserve() <= 0.0625);
+    for (int i = 0; i < 100; i++) trend.observe(0.8);
+    assert(trend.reserve() == 0);
     for (int hz : {60, 120, 144, 180, 240}) {
         for (int distance : {2, 3, 4}) {
             const Run clean = replay(hz, distance, 0, 900);

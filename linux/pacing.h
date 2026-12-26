@@ -3,6 +3,24 @@
 #include <cmath>
 #include <cstdint>
 
+// Proyectar solo aumentos persistentes del tiempo de composición. El margen
+// expira si la carga vuelve a la normalidad y jamás supera 1/16 de refresco.
+struct DeliveryTrend {
+    double fast = 0, slow = 0;
+    int samples = 0;
+    void observe(double elapsed) {
+        if (!(elapsed > 0 && elapsed <= 3)) return;
+        if (!samples) fast = slow = elapsed;
+        double clipped = std::clamp(elapsed, slow - 0.2, slow + 0.2);
+        fast += (clipped - fast) * 0.20;
+        slow += (clipped - slow) * 0.04;
+        samples = std::min(samples + 1, 16);
+    }
+    double reserve() const {
+        return samples < 16 ? 0 : std::clamp(fast - slow - 0.04, 0., 0.0625);
+    }
+};
+
 // Una ranura por refresco. El centro evita el corte de KWin aunque se mueva un poco.
 struct SlotClock {
     int64_t last = 0, lastRecovery = 0, holdUntil = 0;

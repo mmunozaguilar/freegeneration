@@ -12,6 +12,7 @@
 #include "CunnyUneH.h"
 #include "CunnyUneV.h"
 #include <map>
+#include <cmath>
 
 class Escala { // vive lo que el proceso: nadie la destruye
     static constexpr uint32_t PASSES = 8, SOURCES = Interpolator::SLOTS * Interpolator::MAXM;
@@ -102,12 +103,18 @@ public:
     void prepare(VkCommandBuffer c) { for (size_t i = 0; i < pass.size(); i++) transition(*f, c, out[i].i, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL); }
 
     // src en GENERAL. El resultado también, listo para copiar, y vale hasta la siguiente llamada.
-    VkResult record(VkCommandBuffer c, VkImage src, VkImage* result) {
+    bool includesRcas() const { return pass.back().code == spvRcas; }
+    VkResult record(VkCommandBuffer c, VkImage src, VkImage* result, float sharpen) {
         std::vector<VkDescriptorSet>& ds = sets[src];
         if (ds.empty()) FG_VK(setsFor(src, ds));
         barrier(*f, c); // el cuadro anterior usó las mismas imágenes
         f->CmdPushConstants(c, pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof tam, tam);
         for (size_t i = 0; i < pass.size(); i++) {
+            // EASU ya lleva RCAS. El ajuste sustituye su intensidad, sin otro pase.
+            if (pass[i].code == spvRcas && sharpen > 0.01f) {
+                const float pc[] = { -1, -std::log2(sharpen), tam[2], tam[3] };
+                f->CmdPushConstants(c, pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc, pc);
+            }
             f->CmdBindPipeline(c, VK_PIPELINE_BIND_POINT_COMPUTE, pipe[i]);
             f->CmdBindDescriptorSets(c, VK_PIPELINE_BIND_POINT_COMPUTE, pl, 0, 1, &ds[i], 0, nullptr);
             f->CmdDispatch(c, (pass[i].gx + 7) / 8, (pass[i].gy + 7) / 8, 1);

@@ -39,7 +39,7 @@ add_custom_command(OUTPUT ${hud_spv} DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/hud.com
 add_library(freegeneration_capa MODULE layer.cpp ${spv} ${hud_spv} ${CMAKE_CURRENT_BINARY_DIR}/Rcas.h)
 # Sin -static-libgcc: Wine mata hilos con pthread_exit y dos copias del desenrollador acaban en abort() al cerrar el juego.
 target_link_libraries(freegeneration_capa PRIVATE Vulkan::Headers Threads::Threads -static-libstdc++ -Wl,--no-undefined -Wl,--exclude-libs,ALL)
-add_executable(video video.cpp ${spv})
+add_executable(video video.cpp ${spv} ${CMAKE_CURRENT_BINARY_DIR}/Rcas.h)
 target_link_libraries(video PRIVATE Vulkan::Vulkan)
 add_dependencies(video freegeneration_capa) # con make -j, los dos generarían los mismos .h a la vez
 

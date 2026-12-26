@@ -17,7 +17,7 @@ FG_Extrapolate=0|1      extrapolación experimental (t > 1): latencia mínima, m
 FG_Scale=no|rapido|calidad  agranda el juego, en una ventana más pequeña que la pantalla, hasta llenarla. Solo por fuera (no)
 FG_Flow_Scale=0.25…1    resolución a la que busca el movimiento (0.5)
 FG_UI_Threshold=0…1     protección del HUD: 0 ninguna, 1 máxima (0.5)
-FG_Sharpen=0…1          nitidez opcional FidelityFX RCAS sin escalar; solo por dentro (0)
+FG_Sharpen=0…1          nitidez FidelityFX RCAS por dentro y por fuera (0)
 FG_Adaptive=0|1|2       elige solo el multiplicador, siempre entero, para acercarse a FG_Target_FPS (0)
                         2: el juego va suelto y solo se generan los cuadros que le faltan
 FG_Target_FPS=auto|N    objetivo de FG_Adaptive; auto = Hz de la pantalla (auto)
@@ -147,7 +147,7 @@ fi
 printf '%s\n' "$a" | grep . > "$d/ajustes.nuevo"; mv "$d/ajustes.nuevo" "$d/ajustes" || exit 1
 [ "$juego" ] || exit 0
 export DISABLE_LSFGVK=1 # si no, interpolarían los dos
-rm -f "$d/fps" "$d/parado" "$d/dentro" "$d/motivo" "$d/fallo" # restos de un juego que se cerró a lo bruto
+rm -f "$d/fps" "$d/ritmo" "$d/parado" "$d/dentro" "$d/motivo" "$d/fallo" # restos de un juego que se cerró a lo bruto
 hercios() {
   h=
   if command -v kscreen-doctor >/dev/null 2>&1; then

@@ -331,6 +331,7 @@ def run_mode(video_bin: str, hdr: int, extra_env: dict[str, str] | None = None, 
 
     avg_psnr = sum(interp_psnrs) / len(interp_psnrs)
     stderr_txt = proc.stderr.decode(errors="replace").strip()
+    if label == "FP16" and "[FP16]" not in stderr_txt: label = "FP16 solicitado, FP32 efectivo"
     extra = f" | {stderr_txt}" if stderr_txt else ""
     print(
         f"[lavapipe/{label}] {mode_name} (hdr={hdr}) OK: "
@@ -339,6 +340,25 @@ def run_mode(video_bin: str, hdr: int, extra_env: dict[str, str] | None = None, 
         f"HUD min={min(hud_psnrs):.2f} dB{extra}"
     )
     return proc.stdout, avg_psnr
+
+
+def run_pool_rcas_test(video_bin: str, hdr: int) -> None:
+    """La reserva reducida debe dar los mismos píxeles, y RCAS debe actuar."""
+    src = b"".join(pack_frame(float(i), hdr) for i in range(3))
+    cmd = [video_bin, str(WIDTH), str(HEIGHT), str(FLOW_SCALE), "2", "0", str(UI_THRESHOLD), str(hdr)]
+    def render(full, sharp):
+        env = dict(os.environ, FG_VIDEO_FULL_POOL=str(full), FG_VIDEO_SHARPEN=str(sharp),
+                   FG_VIDEO_EXTRAP="0", FG_VIDEO_SPLIT="0")
+        return subprocess.run(cmd, input=src, env=env, capture_output=True, check=True).stdout
+    plain = render(0, 0)
+    assert plain == render(1, 0)
+    enhanced = render(0, 0.35)
+    size = frame_size_bytes(hdr)
+    assert len(plain) == len(enhanced) == 5 * size
+    for i in range(5):
+        span = slice(i * size, (i + 1) * size)
+        assert (plain[span] == enhanced[span]) == (i % 2 == 0), (hdr, i)
+    print(f"[pool/RCAS] hdr={hdr} reserva reducida bit-exacta, nitidez en ambos generados")
 
 
 def run_split_test(video_bin: str, hdr: int) -> None:
@@ -730,6 +750,7 @@ def main() -> int:
         _, avg16 = run_mode(str(video_path), hdr, extra_env={"FG_VIDEO_FP16": "1"}, label="FP16")
         if avg32 - avg16 > 0.05:
             raise AssertionError(f"hdr={hdr}: regresión FP16 > 0.05 dB ({avg32:.2f} -> {avg16:.2f} dB)")
+        run_pool_rcas_test(str(video_path), hdr)
         run_split_test(str(video_path), hdr)
         run_extrap_test(str(video_path), hdr)
 
@@ -738,7 +759,7 @@ def main() -> int:
     run_disocclusion_test(str(video_path))
 
     print(
-        "[lavapipe] Todos los modos (FP32, FP16, split M=3, extrap t=1.5, menú estático, "
+        "[lavapipe] Pruebas (FP32, solicitud FP16, RCAS, split M=3, extrap t=1.5, menú estático, "
         "paneo oscuro y desoclusión) pasaron correctamente."
     )
     return 0
