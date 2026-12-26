@@ -2,6 +2,7 @@
 // No entra en el proceso del juego ni toca sus archivos. En KDE Plasma usa el protocolo nativo de KWin; en otros escritorios
 // Wayland (GNOME, Hyprland, Sway, Cosmic) usa XDG Desktop Portal (ScreenCast) con wlr-layer-shell o xdg-shell.
 #include "escala_vk.h"
+#include "pacing.h"
 #include "../ajustes.h"
 #include "zkde-screencast.h"
 #include "plasma-window.h"
@@ -487,7 +488,9 @@ static void drawLabel(Blit& b, VkImage to) {
     vkCmdCopyBufferToImage(b.c, label.buf, to, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &c);
 }
 
-static struct { int in, shown, lost; double sum, sum2, worst, lat, latMax, late, gpu, buf, comp; int nlat; int64_t t0, prev; uint32_t flags; } st;
+static struct {
+    int gaps, omitted, replaced, timeouts; // intervalos largos, omisiones propias, imágenes reutilizadas, falta de imagen Vulkan
+    int in, shown, lost; double sum, sum2, worst, lat, latMax, late, gpu, buf, comp; int nlat; int64_t t0, prev; uint32_t flags; } st;
 
 static void report(int64_t t) {
     if (!st.t0) st.t0 = t;
@@ -495,9 +498,10 @@ static void report(int64_t t) {
     double s = (t - st.t0) / 1e9, n = std::max(st.shown, 1), mean = st.sum / n;
     fpsNow = std::lround(st.shown / s);
     if (FILE* f = fopen(cache("fps.tmp").c_str(), "w")) { fprintf(f, "%d FPS\n", fpsNow); fclose(f); rename(cache("fps.tmp").c_str(), cache("fps").c_str()); } // lo enseña el menú
-    if (settings().log) LOG("%.1f -> %.1f fps en pantalla (%d descartados), intervalo %.2f +- %.2f ms, peor %.2f; captura -> pantalla %.1f ms, peor %.1f (llega %.1f, GPU %.1f, cola %.1f, KWin %.1f, entrega %.2f, corte %.2f)%s", st.in / s, st.shown / s, st.lost, mean,
+    if (settings().log) LOG("%.1f -> %.1f fps en pantalla (%d descartados), intervalo %.2f +- %.2f ms, peor %.2f; captura -> pantalla %.1f ms, peor %.1f (llega %.1f, GPU %.1f, cola %.1f, KWin %.1f, entrega %.2f, corte %.2f)%s; huecos %d, omitidos %d, reemplazados %d, timeouts %d", st.in / s, st.shown / s, st.lost, mean,
         std::sqrt(std::max(0.0, st.sum2 / n - mean * mean)), st.worst, st.lat / std::max(st.nlat, 1), st.latMax,
-        st.late / std::max(st.in, 1), st.gpu / std::max(st.in, 1), st.buf / std::max(st.in, 1), st.comp / std::max(st.nlat, 1), phase, settings().extrapolate || (settings().lowLatency && !settings().smooth) ? 1 - lead : cut, st.flags & WP_PRESENTATION_FEEDBACK_KIND_ZERO_COPY ? ", directo" : "");
+        st.late / std::max(st.in, 1), st.gpu / std::max(st.in, 1), st.buf / std::max(st.in, 1), st.comp / std::max(st.nlat, 1), phase, settings().extrapolate || (settings().lowLatency && !settings().smooth) ? 1 - lead : cut, st.flags & WP_PRESENTATION_FEEDBACK_KIND_ZERO_COPY ? ", directo" : "",
+        st.gaps, st.omitted, st.replaced, st.timeouts);
     int64_t p = st.prev; st = {}; st.t0 = t; st.prev = p;
 }
 struct Sent { int64_t pts, at; };
@@ -519,7 +523,11 @@ static void measure(const Item& it) { // KWin dice cuándo salió de verdad por 
             if (early() || phase > 0.7) retryAt = 0;
             else if (!retryAt) retryAt = t + retryGap;
             else if (t > retryAt) { cut = phase + 0.11; lateRun = 0; retryAt = 0; retryGap = std::min<int64_t>(retryGap * 2, 64'000'000'000); }
-            if (st.prev) { double g = (t - st.prev) / 1e6; if (g < 200) { st.shown++; st.sum += g; st.sum2 += g * g; st.worst = std::max(st.worst, g); } }
+            if (st.prev && t > st.prev && t - st.prev < 200'000'000) {
+                const double g = (t - st.prev) / 1e6;
+                st.shown++; st.sum += g; st.sum2 += g * g; st.worst = std::max(st.worst, g);
+                if (period && t - st.prev > period * 3 / 2) st.gaps++;
+            }
             if (pts) { double e = (t - pts) / 1e6; st.lat += e; st.comp += (t - s.at) / 1e6; st.latMax = std::max(st.latMax, e); st.nlat++; }
             st.prev = t; st.flags = flags;
             wp_presentation_feedback_destroy(p); report(t);
@@ -541,20 +549,9 @@ static int64_t grid(int64_t at) {
     const double p = lane();
     return vblank + std::llround(double(at - vblank) / period - p) * period + int64_t(period * p);
 }
-// Extrapolación y Baja latencia: el punto seguro del refresco en que sale un cuadro real que ya está listo (si ya pasó, se entrega al instante). Lo entregado entre dos cortes sale en el mismo refresco, así que cada real ocupa uno.
-// Si el juego va a refrescos enteros se mantiene el ritmo aunque alguno llegue antes; solo si a todos les sobra durante un cuarto de segundo se adelanta uno.
+static SlotClock slots;
 static int64_t slotFor(int64_t ready, double dt) {
-    static int64_t last; static double spare, margin = 0.1; // spare: ns seguidos esperando de más
-    const int64_t zero = vblank - int64_t(lead * period);
-    auto slot = [&](int64_t t, double margin) { return int64_t(std::floor(double(t - zero) / period + margin)); };
-    int64_t n = slot(ready, margin);
-    margin = n > slot(ready, 0) ? 0.3 : 0.1; // si suelen estar listos junto al límite, que no salten de un refresco a otro
-    const double turns = dt / period;
-    // A ritmo entero, los mismos refrescos que separan a los reales; si no, el siguiente al del último generado (lastAt).
-    const int64_t want = last && std::abs(turns - std::round(turns)) < 0.05 ? slot(last, 0) + std::llround(turns) : lastAt ? slot(lastAt, 0) + 1 : n;
-    // Esperar un refresco evita perder un cuadro; si hace falta siempre, a los 250 ms se pierde uno y se recupera el retraso (contado en cuadros, a 30 fps eran 2 s).
-    if (want == n + 1 && (spare += std::max(dt, double(period))) < 250e6) n = want; else spare = 0;
-    return last = zero + n * period + period / 2; // en medio: aguanta medio refresco de cambio en KWin hacia cada lado
+    return slots.next(ready, dt, vblank, period, lead, lastAt);
 }
 // Un solo cuadro por refresco. Devuelve 0 si no cabe.
 // El cuadro real (last) aguanta hasta 2 refrescos de espera antes de tirarse: un generado perdido apenas se nota, el real sí.
@@ -572,7 +569,7 @@ static void show(const Item& it) {
     Blit& b = ring[turn++ % RING];
     wait(b.done);
     uint32_t i; VkResult r = vkAcquireNextImageKHR(dev, swap, 100'000'000, b.acquired, VK_NULL_HANDLE, &i);
-    if (r == VK_TIMEOUT) { turn--; return; }
+    if (r == VK_TIMEOUT) { turn--; st.timeouts++; return; }
     VK(r);
     begin(b.c);
     transition(f, b.c, screen[i], VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
@@ -613,11 +610,18 @@ static void tick() { // muestra lo que ya toca y programa lo siguiente
     }
 }
 
-// Espera a la GPU sin dejar pasar la hora de los cuadros que ya están programados.
-static void waitShowing(VkFence done) {
+// Los blits y el cálculo comparten cola. Si ya toca mostrar un cuadro,
+// encolarlo primero. Atender las siguientes entregas mientras trabaja la GPU.
+static void submitShowing(VkCommandBuffer c, VkFence done) {
+    if (!plan.empty() && plan.front().at <= now()) tick();
+    submit(c, VK_NULL_HANDLE, VK_NULL_HANDLE, done);
     while (!plan.empty()) {
         const int64_t w = plan.front().at - now();
-        if (w > 0 && f.WaitForFences(dev, 1, &done, VK_TRUE, uint64_t(w)) == VK_SUCCESS) break;
+        if (w > 0) {
+            const VkResult r = f.WaitForFences(dev, 1, &done, VK_TRUE, uint64_t(w));
+            VK(r);
+            if (r == VK_SUCCESS) return;
+        }
         tick();
     }
     wait(done);
@@ -778,7 +782,10 @@ static void onFrame(pw_buffer* b) {
 
     const int64_t t0 = now(); st.late += (t0 - pts) / 1e6;
     // Si se borraron cuadros futuros de este hueco, lastAt no puede quedar apuntando a un cuadro que ya no existe en plan.
-    if (plan.size() != beforePlan) lastAt = plan.empty() ? std::min(lastAt, t0) : plan.back().at;
+    if (plan.size() != beforePlan) {
+        st.replaced += int(beforePlan - plan.size());
+        lastAt = plan.empty() ? std::min(lastAt, t0) : plan.back().at;
+    }
     pollfd p{ (int)b->buffer->datas[0].fd, POLLIN, 0 }; poll(&p, 1, 100); // KWin puede no haber terminado de dibujarlo
     VkImage src = import(b);
     VkCommandBuffer c = slot[s].c;
@@ -806,25 +813,30 @@ static void onFrame(pw_buffer* b) {
     const bool smooth = !extrap && (cfg.smooth || fill) && M > 1;
     const bool lowLat = !extrap && !smooth && cfg.lowLatency && M > 1 && dt > 0;
     const double llStep = !lowLat ? step : period ? std::max(1.0, std::round(step * 0.65 / period)) * period : step * 0.65; // separación entre cuadros en pantalla
+    // No arrastrar la fase al recuperar el foco o al cambiar de modo/pantalla.
+    static int64_t previousPeriod;
+    static bool wasExtrap;
+    static int previousM;
+    if (!steady || !period || std::abs(period - previousPeriod) > period / 100 ||
+        M != previousM || extrap != wasExtrap || (!extrap && !lowLat)) slots = {};
+    previousPeriod = period; wasExtrap = extrap; previousM = M;
     if (extrap) {
         // Extrapolación: termina la copia primero, muestra el cuadro real cuanto antes (k = 0, t = 1.0f) y programa M-1 extrapolados (t > 1) después.
         // Cada cuadro tiene su refresco (slotFor): sin eso, el que cae junto al corte de KWin unas veces entra y otras no, y KWin tira uno de cada par.
         flow.live = false;
-        submit(c, VK_NULL_HANDLE, VK_NULL_HANDLE, slot[s].done);
-        waitShowing(slot[s].done);
+        submitShowing(c, slot[s].done);
         const int64_t tCopy = now();
         aim(tCopy);
         const int64_t safe = period ? slotFor(tCopy, dt) : tCopy, shown = std::max(tCopy, safe);
         const bool direct = shown <= tCopy;
         // El real puede llegar antes del refresco del último generado: ese aún sale; los que pisarían su refresco, no.
-        while (!plan.empty() && (direct || plan.back().at > shown - period / 2)) plan.pop_back();
+        while (!plan.empty() && (direct || plan.back().at > shown - period / 2)) { plan.pop_back(); st.omitted++; }
         if (direct) show({ ip->real(s), shown, pts, true }); else plan.push_back({ ip->real(s), shown, pts, true });
         float tEx[Smoother::MAX];
         for (int k = 1; k < M; k++) tEx[k - 1] = 1.0f + float(k) / M;
         begin(c);
         ip->record(c, s, M - 1, tEx, cfg.perf, 2 * cfg.ui);
-        submit(c, VK_NULL_HANDLE, VK_NULL_HANDLE, slot[s].done);
-        waitShowing(slot[s].done);
+        submitShowing(c, slot[s].done);
         const int64_t t = now(); st.gpu += (t - t0) / 1e6;
         lat += ((t - pts) / 1e6 - lat) * (lat == 0 ? 1 : (t - pts) / 1e6 > lat ? 0.3 : 0.05);
         // Refrescos enteros desde el punto seguro de su real, no desde el real: si este salió pegado al corte, el generado también caería ahí.
@@ -844,8 +856,7 @@ static void onFrame(pw_buffer* b) {
         // En baja latencia llStep acerca los generados al real (0,65 del reparto, a refrescos enteros) y calcula cada t para su instante real en pantalla.
         ip->record(c, s, M, cfg.perf, 2 * cfg.ui, M > 1 ? std::min(llStep / dt, 1.0 / M) : 0);
     }
-    submit(c, VK_NULL_HANDLE, VK_NULL_HANDLE, slot[s].done);
-    wait(slot[s].done);
+    submitShowing(c, slot[s].done);
     const int64_t t = now(); st.gpu += (t - t0) / 1e6;
     aim(t);
     lat += ((t - pts) / 1e6 - lat) * (lat == 0 ? 1 : (t - pts) / 1e6 > lat ? 0.3 : 0.05);
@@ -865,8 +876,11 @@ static void onFrame(pw_buffer* b) {
         const int64_t safe = period ? slotFor(t, dt) : t, gapMin = period ? period : int64_t(llStep);
         for (int k = 1; k <= M; k++) {
             int64_t at = safe + int64_t(llStep * (k - 1));
-            if (at < lastAt + gapMin / 2) { if (k < M) continue; at = lastAt + gapMin; } // más cuadros que refrescos: se salta un generado
-            if (at > t + int64_t(llStep * (k - 1)) + 2 * gapMin) continue; // nunca acumular cola
+            if (at < lastAt + gapMin / 2) {
+                if (k < M) { st.omitted++; continue; } // más cuadros que refrescos
+                at = lastAt + gapMin;
+            }
+            if (at > t + int64_t(llStep * (k - 1)) + 2 * gapMin) { st.omitted++; continue; } // nunca acumular cola
             plan.push_back({ k < M ? ip->generated(s, k) : ip->real(s), lastAt = at, pts, k == M });
         }
         base = t;
@@ -883,10 +897,11 @@ static void onFrame(pw_buffer* b) {
     int64_t first = 0;
     for (int k = 1; k <= M; k++) {
         const int64_t at = base + int64_t(step * (k - 1));
-        if (hurry && k < M && at < lastAt + period * 3 / 4) continue;
+        if (hurry && k < M && at < lastAt + period * 3 / 4) { st.omitted++; continue; }
         const int64_t a = M > 1 ? snap(at, k == M) : at;
         if (!first) first = a;
         if (a) plan.push_back({ k < M ? ip->generated(s, k) : ip->real(s), a, pts, k == M });
+        else st.omitted++;
     }
     spare = M > 1 && period && first - t > period * (0.95 + lane() - phase) ? spare + 1 : 0;
     st.buf += (plan.empty() ? 0 : plan.back().at - t) / 1e6;

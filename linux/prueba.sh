@@ -468,4 +468,5 @@ int main() {
 C
 l FG_Multiplier=3 FG_Flow_Scale=0.25 FG_Performance=1 FG_UI_Threshold=0 FG_Adaptive_FG=true FG_Target_FPS=141 FG_FreeSync=0 FG_FPS_Limit=72 FG_Smooth=1 FG_Log=1 ./freegeneration
 c++ -std=c++17 -Wall -Wextra -I.. "$t/p.cpp" -o "$t/p" && HOME="$t" "$t/p" || mal=1
+c++ -std=c++17 -Wall -Wextra test_pacing.cpp -o "$t/ritmo" && "$t/ritmo" || mal=1
 [ $mal = 0 ] && echo Bien || exit 1
