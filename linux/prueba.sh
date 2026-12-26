@@ -165,15 +165,15 @@ put(); assert feet() == normal
 def items(i):  # lo que crea un Repeater no sale en findChildren
     yield i
     for c in i.childItems(): yield from items(c)
-def click(name):
-    item = next(c for c in items(win.contentItem()) if c.isVisible() and c.property("text") == name and c.metaObject().indexOfSignal("clicked()") >= 0)
+def click(name, root=None):
+    item = next(c for c in items(root or win.contentItem()) if c.isVisible() and c.property("text") == name and c.metaObject().indexOfSignal("clicked()") >= 0)
     QTest.mouseClick(win, Qt.MouseButton.LeftButton, pos=item.mapToScene(QPointF(item.width() / 2, item.height() / 2)).toPoint())
 assert b.seen == "limpio" and "en línea" in b.why  # que no se encuentre anticheat no promete nada
 click("Dentro del juego"); assert b.p["FG_INSIDE"] == 1; b.store(); assert v.load("42")["FG_INSIDE"] == "1"
 click("Dentro del juego"); click("Gastar menos GPU"); assert b.p["FG_INSIDE"] == 0 and b.p["FG_PERFORMANCE"] == 0; b.store(); assert v.load("42")["FG_INSIDE"] == "0"
 click("Suavizar (más retraso)"); assert b.p["FG_SMOOTH"] == 1
 click("+"); assert b.p["FG_FPS_LIMIT"] == 51
-more = win.findChild(QObject, "more"); more.open(); QTest.qWait(400); click("Calidad"); assert b.p["FG_SCALE"] == 2; click("No"); assert b.p["FG_SCALE"] == 0; click("Rápido"); b.store(); assert v.load("42")["FG_SCALE"] == "1"; more.close(); QTest.qWait(400)
+more = win.findChild(QObject, "more"); more.open(); QTest.qWait(400); click("Calidad", more.property("contentItem")); assert b.p["FG_SCALE"] == 2; click("No"); assert b.p["FG_SCALE"] == 0; click("Rápido"); b.store(); assert v.load("42")["FG_SCALE"] == "1"; more.close(); QTest.qWait(400)
 click("Maximizar"); assert win.visibility() == v.QWindow.Visibility.Maximized; click("Restaurar"); assert win.visibility() == v.QWindow.Visibility.Windowed  # sin barra de título, los botones son suyos
 b.set("FG_FLOW_SCALE", 0.3); b.set("FG_MULTIPLIER", 4); b.pick(1)  # cambiar de juego guarda lo pendiente
 p = v.load("42"); assert p["FG_FLOW_SCALE"] == "0.3" and p["FG_MULTIPLIER"] == "4" and p["FG_LOG"] == "1" and p["FG_FPS_LIMIT"] == "51" and p["FG_SMOOTH"] == "1", p
@@ -252,11 +252,14 @@ b.set("FG_EXTRAPOLATE", 1); b.set("FG_INSIDE", 1); b.set("FG_ADAPTIVE", 0); QTes
 lost, seen = explained(hud); assert not lost, lost
 b.set("FG_ADAPTIVE", 2); QTest.qWait(200); lost, more_seen = explained(hud); assert not lost, lost; seen |= more_seen
 def sharp(root, top=None): return [i for i in items(top or root.contentItem()) if i.property("key") == "FG_SHARPEN"]
-for inside in (0, 1):  # Nitidez: gris y bloqueada por fuera, libre por dentro; su explicación sale en las dos ventanas
+for page in (2, 1):
+    hud.setProperty("page", page); QTest.qWait(200)
+    lost, more_seen = explained(hud); assert not lost, lost; seen |= more_seen
+for inside in (0, 1):  # RCAS disponible en ambos modos
     b.set("FG_INSIDE", inside); QTest.qWait(200)
-    s = sharp(hud); assert len(s) == 1 and s[0].isEnabled() == bool(inside) and (dim(s[0]) < 1) == (not inside), ("hud", inside, s)
+    s = sharp(hud); assert len(s) == 1 and s[0].isEnabled() and dim(s[0]) == 1, ("hud", inside, s)
     lost, more_seen = explained(hud, s[0]); assert not lost and "FG_SHARPEN" in more_seen, (lost, more_seen); seen |= more_seen
-    more.open(); QTest.qWait(400); s = sharp(win, more.property("contentItem")); assert len(s) == 1 and s[0].isEnabled() == bool(inside) and (dim(s[0]) < 1) == (not inside), ("ventana", inside, s)
+    more.open(); QTest.qWait(400); s = sharp(win, more.property("contentItem")); assert len(s) == 1 and s[0].isEnabled() and dim(s[0]) == 1, ("ventana", inside, s)
     lost, more_seen = explained(win, s[0]); more.close(); QTest.qWait(400); assert not lost and "FG_SHARPEN" in more_seen, (lost, more_seen); seen |= more_seen
 lost, more_seen = explained(win); assert not lost, lost; seen |= more_seen
 more.open(); QTest.qWait(400); lost, more_seen = explained(win, more.property("contentItem")); more.close(); QTest.qWait(400)

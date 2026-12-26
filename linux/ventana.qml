@@ -7,6 +7,7 @@ ApplicationWindow {
     id: win
     readonly property var p: backend.profile
     readonly property var game: backend.game
+    readonly property var stats: backend.live.key === game.key ? backend.live : ({})
     readonly property var rate: backend.rate
     readonly property real u: Math.min(width / 1180, height / 760) // todo crece con la ventana: a pantalla completa se lee desde el sofá
     readonly property real slant: 0.21 // la inclinación de la cursiva del titular
@@ -181,7 +182,16 @@ ApplicationWindow {
             width: parent.width; height: 26 * win.u; padding: 0
             from: percent.from; to: 1; stepSize: 0.05; value: win.p[percent.key] ?? 0.5
             Accessible.name: percent.name; Accessible.description: tips[percent.key] ?? ""
-            onMoved: backend.set(percent.key, value)
+            // Al arrastrar el flujo solo cambia la etiqueta. Guardar al soltar.
+            property bool pendingFlow: false
+            onMoved: {
+                if (percent.key === "FG_FLOW_SCALE" && pressed) pendingFlow = true
+                else backend.set(percent.key, value)
+            }
+            onPressedChanged: if (!pressed && pendingFlow) {
+                pendingFlow = false
+                backend.set("FG_FLOW_SCALE", value)
+            }
             background: Rectangle {
                 y: (slider.height - height) / 2; width: slider.width; height: 4 * win.u; radius: height / 2; color: win.raised
                 Rectangle { width: slider.visualPosition * parent.width; height: parent.height; radius: height / 2; color: win.accent }
@@ -199,7 +209,7 @@ ApplicationWindow {
 
     Item {
         id: hero
-        width: win.width; height: 384 * win.u; clip: true
+        width: win.width; height: 327 * win.u; clip: true
         readonly property int asked: win.p.FG_ADAPTIVE ? 4 : (win.p.FG_MULTIPLIER ?? 2)
         readonly property url art: win.game.hero || win.game.cover
         property int m: 1
@@ -211,9 +221,11 @@ ApplicationWindow {
         Component.onCompleted: spread.restart()
         Timer { id: spread; interval: 180; onTriggered: hero.m = hero.asked }
 
+        readonly property bool software: GraphicsInfo.api === GraphicsInfo.Software
+        Image { anchors.fill: parent; visible: hero.software; source: visible ? hero.art : ""; fillMode: Image.PreserveAspectCrop }
         Image { id: far; anchors.fill: parent; source: hero.art; sourceSize.width: 320; fillMode: Image.PreserveAspectCrop; visible: false }
-        MultiEffect { anchors.fill: parent; source: far; visible: far.status === Image.Ready; blurEnabled: true; blur: 1; blurMax: 48; saturation: -0.45; autoPaddingEnabled: false }
-        Rectangle { anchors.fill: parent; color: win.base; opacity: 0.72 }
+        MultiEffect { anchors.fill: parent; source: far; visible: !hero.software && far.status === Image.Ready; blurEnabled: true; blur: 1; blurMax: 48; saturation: -0.45; autoPaddingEnabled: false }
+        Rectangle { anchors.fill: parent; color: win.base; opacity: hero.software ? 0.22 : 0.72 }
 
         component Sheet: Item {
             id: sheet
@@ -233,7 +245,7 @@ ApplicationWindow {
             Rectangle { width: parent.width; height: 5 * win.u; color: sheet.made ? win.accent : win.ink }
         }
         Repeater {
-            model: 6
+            model: hero.software ? 0 : 6
             Item {
                 id: beat
                 required property int index
@@ -300,7 +312,7 @@ ApplicationWindow {
             Text {
                 id: now
                 anchors.centerIn: parent; color: win.base; font.family: win.font.family; font.pixelSize: 14 * win.u; font.weight: Font.Bold
-                text: backend.live.fps === "apagado" ? "Abierto, interpolación apagada" : backend.live.fps ? "Abierto: " + backend.live.fps + " en pantalla" : "Abierto ahora"
+                text: backend.live.fps === "apagado" ? "Abierto, interpolación apagada" : backend.live.fps ? "Medido · " + (win.stats.measured ? win.stats.measured + " FPS" : backend.live.fps) : "Abierto ahora"
             }
         }
 
@@ -312,7 +324,7 @@ ApplicationWindow {
                 source: win.game.logo; visible: status === Image.Ready
                 width: 300 * win.u; height: 132 * win.u; fillMode: Image.PreserveAspectFit; horizontalAlignment: Image.AlignLeft; verticalAlignment: Image.AlignBottom
                 Accessible.role: Accessible.Heading; Accessible.name: win.game.name
-                layer.enabled: true; layer.effect: MultiEffect { shadowEnabled: true; shadowColor: win.base; shadowBlur: 0.8; shadowVerticalOffset: 0; shadowScale: 1.02 }
+                layer.enabled: !hero.software; layer.effect: MultiEffect { shadowEnabled: true; shadowColor: win.base; shadowBlur: 0.8; shadowVerticalOffset: 0; shadowScale: 1.02 }
             }
             Text {
                 visible: !logo.visible
@@ -325,9 +337,9 @@ ApplicationWindow {
                     readonly property string mark: "<font color='" + win.accent + "'>"
                     textFormat: Text.StyledText
                     text: !win.any ? "Abra uno con «freegeneration» delante y saldrá aquí."
-                        : win.rate.text ? win.rate.text
-                        : win.rate.shown === win.rate.real ? "El juego dibuja " + win.rate.real + ", usted ve los mismos"
-                        : "El juego dibuja " + win.rate.real + ", usted ve " + mark + win.rate.shown + "</font>"
+                        : win.rate.text ? "Estimación · " + win.rate.text
+                        : win.rate.shown === win.rate.real ? "Estimación · " + win.rate.real + " FPS"
+                        : "Estimación · " + win.rate.real + " → " + mark + win.rate.shown + " FPS</font>"
                     color: win.ink; font.family: win.display; font.italic: true; font.pixelSize: 44 * win.u
                 }
                 PlainButton {
@@ -342,12 +354,37 @@ ApplicationWindow {
         }
     }
 
+    Row {
+        id: toolbar
+        anchors { top: hero.bottom; topMargin: 14 * win.u; left: parent.left; leftMargin: 40 * win.u }
+        visible: win.any; spacing: 10 * win.u
+        TextField {
+            id: query
+            objectName: "search"
+            width: 292 * win.u; height: 38 * win.u
+            placeholderText: "Buscar juego…"; Accessible.name: placeholderText
+            color: win.ink; placeholderTextColor: win.soft; leftPadding: 12 * win.u
+            background: Rectangle { color: win.raised; radius: 5 * win.u; border.color: query.activeFocus ? win.accent : win.line }
+            onAccepted: if (shelf.count) shelf.forceActiveFocus()
+            Keys.onEscapePressed: clear()
+        }
+        Repeater {
+            model: ["Calidad", "Equilibrado", "Rendimiento", "Personalizado"]
+            PlainButton {
+                required property string modelData
+                of: "perfil"; text: modelData; strong: backend.preset === modelData
+                onClicked: backend.choose(modelData)
+            }
+        }
+        PlainButton { of: "medir"; text: "Medir y comparar"; onClicked: lab.open() }
+    }
+
     // ------------------------------------------------------------ controles
 
     Row {
         id: controls
         visible: win.any
-        anchors { top: hero.bottom; topMargin: 22 * win.u; left: parent.left; leftMargin: 40 * win.u; right: parent.right; rightMargin: 40 * win.u }
+        anchors { top: toolbar.bottom; topMargin: 27 * win.u; left: parent.left; leftMargin: 40 * win.u; right: parent.right; rightMargin: 40 * win.u }
         height: 124 * win.u; spacing: 34 * win.u
 
         Row {
@@ -419,9 +456,11 @@ ApplicationWindow {
         anchors { top: controls.bottom; topMargin: 20 * win.u; left: parent.left; right: parent.right; bottom: feet.top }
         orientation: ListView.Horizontal; spacing: 12 * win.u
         leftMargin: 40 * win.u; rightMargin: 40 * win.u
-        model: backend.games
+        readonly property string filterText: query.text.trim().toLowerCase()
+        model: backend.games.filter(g => g.name.toLowerCase().includes(filterText) || g.key.toLowerCase().includes(filterText))
+        onCurrentItemChanged: if (currentItem) backend.pick(currentItem.modelData.position)
+        Text { visible: shelf.count === 0 && win.any; x: 40 * win.u; text: "Sin coincidencias"; color: win.soft; font: win.font }
         activeFocusOnTab: true; keyNavigationEnabled: true; highlightMoveDuration: 200
-        onCurrentIndexChanged: if (currentIndex >= 0 && win.any) backend.pick(currentIndex)
         Accessible.role: Accessible.List; Accessible.name: "Juegos"
         delegate: Item {
             id: card
@@ -487,6 +526,77 @@ ApplicationWindow {
         }
     }
 
+    Popup {
+        id: lab
+        readonly property bool current: !!win.stats.measured
+        readonly property var dataView: current ? win.stats : backend.snapshot(win.game.key)
+        objectName: "lab"
+        anchors.centerIn: parent; modal: true; width: 840 * win.u; height: 640 * win.u
+        padding: 30 * win.u
+        background: Rectangle { color: win.base; radius: 14 * win.u; border.color: win.line }
+        Overlay.modal: Rectangle { color: Qt.alpha("black", 0.65) }
+        Column {
+            width: parent.width; spacing: 14 * win.u
+            Row {
+                spacing: 12 * win.u
+                Text { width: 645 * win.u; text: win.game.name; elide: Text.ElideRight; color: win.ink; font.pixelSize: 24 * win.u; font.bold: true }
+                PlainButton { text: "Cerrar"; onClicked: lab.close() }
+            }
+            Text {
+                color: win.accent; font: win.font
+                text: lab.dataView.measured ? (lab.current ? "Medido · " : "Última muestra · ") + lab.dataView.measured + " FPS    /    " + lab.dataView.interval + " ms por cuadro    /    Captura a pantalla " + lab.dataView.latency + " ms    /    GPU " + lab.dataView.gpu
+                    : "Sin mediciones de KWin para este juego. Abra el modo externo y vuelva a jugar."
+            }
+            Rectangle {
+                width: parent.width; height: 146 * win.u; color: win.raised; radius: 6 * win.u
+                Canvas {
+                    anchors.fill: parent; anchors.margins: 12 * win.u
+                    property var frames: lab.dataView.frames || []
+                    onFramesChanged: requestPaint()
+                    onWidthChanged: requestPaint()
+                    onPaint: {
+                        const c = getContext("2d")
+                        c.clearRect(0,0,width,height)
+                        if (frames.length < 2) return
+                        const target = 1000 / lab.dataView.hz
+                        const scale = height / Math.max(2 * target, 1.1 * Math.max(...frames))
+                        c.strokeStyle = win.soft; c.lineWidth = 1
+                        c.beginPath(); c.moveTo(0,height-target*scale); c.lineTo(width,height-target*scale); c.stroke()
+                        c.strokeStyle = win.accent; c.lineWidth = 2 * win.u; c.beginPath()
+                        for (let i=0; i<frames.length; i++) c.lineTo(i * width / (frames.length-1), height - frames[i]*scale)
+                        c.stroke()
+                    }
+                }
+            }
+            Text {
+                color: win.soft; font: win.font
+                text: lab.dataView.measured ? lab.dataView.frames.length + " intervalos · referencia " + (1000/lab.dataView.hz).toFixed(2) + " ms · peor " + Math.max(...lab.dataView.frames).toFixed(2) + " ms · " + lab.dataView.stability + " de muestras a " + lab.dataView.hz + " Hz" : "Intervalos de presentación · ms"
+            }
+            Row {
+                spacing: 8 * win.u
+                Repeater {
+                    model: ["Calidad", "Equilibrado", "Rendimiento"]
+                    PlainButton { required property string modelData; text: modelData; of: "perfil"; strong: backend.preset === modelData; onClicked: backend.choose(modelData) }
+                }
+                PlainButton { text: "Calibrar automáticamente"; of: "medir"; onClicked: backend.calibrate() }
+            }
+            ListView {
+                width: parent.width; height: 136 * win.u; clip: true
+                model: lab.dataView.rows || []
+                ScrollBar.vertical: ScrollBar {}
+                delegate: Text {
+                    required property var modelData
+                    width: ListView.view.width; height: 32 * win.u; font: win.font; color: win.ink
+                    text: modelData.name + "   ·   " + modelData.n + " muestras   ·   " + modelData.base.toFixed(1) + " → " + modelData.fps.toFixed(1) + " FPS   ·   " + modelData.stable.toFixed(0) + "%   ·   " + modelData.gaps.toFixed(1) + " huecos/s   ·   " + (modelData.latency >= 0 ? modelData.latency.toFixed(2) + " ms" : "—")
+                }
+            }
+            Text {
+                width: parent.width; wrapMode: Text.Wrap; color: win.soft; font: win.font
+                text: backend.message || "Juegue la misma escena con dos perfiles, 10 muestras por perfil como mínimo. Calibrar aplica el más estable, luego prioriza menos huecos, más FPS y menor latencia. Se conservan hasta 60 muestras por perfil durante la sesión."
+            }
+        }
+    }
+
     Drawer {
         id: more
         objectName: "more"
@@ -511,8 +621,7 @@ ApplicationWindow {
                 Percent { width: parent.width; key: "FG_UI_THRESHOLD"; name: "Protección del HUD"; note: "Súbala si los marcadores del juego tiemblan." }
                 Percent {
                     width: parent.width; key: "FG_SHARPEN"; name: "Nitidez (RCAS)"
-                    enabled: !!win.p.FG_INSIDE; opacity: enabled ? 1 : 0.45
-                    note: win.p.FG_INSIDE ? "Contra el borroso del TAA o FSR 2. Empiece por poco." : "Solo dentro del juego. Por fuera, Agrandar ya incluye nitidez."
+                    note: "También por fuera. Con escalado rápido, 0 conserva la nitidez automática."
                 }
                 Column {
                     width: parent.width; spacing: 8 * win.u; opacity: win.p.FG_ADAPTIVE ? 1 : 0.45; enabled: win.p.FG_ADAPTIVE > 0
