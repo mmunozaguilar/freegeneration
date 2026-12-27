@@ -3,7 +3,7 @@
 // Variables opcionales de prueba: FG_VIDEO_FP16=1 (activa shaders FP16 si shaderFloat16 existe),
 // FG_VIDEO_SPLIT=1 (usa recordFlow + recordGen en command buffers separados),
 // FG_VIDEO_EXTRAP=1 (extrapola t = 1 + g/M; emite real y luego los M-1 extrapolados para k >= 1).
-#include "interpolator_vk.h"
+#include "rcas_vk.h"
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -55,7 +55,14 @@ int main(int argc, char** argv) {
     double gpuMs = 0; int frames = 0;
     {
         Interpolator ip;
-        check(ip.init(f, dev, mp, hdr == 2 ? VK_FORMAT_R16G16B16A16_SFLOAT : hdr ? VK_FORMAT_A2B10G10R10_UNORM_PACK32 : VK_FORMAT_R8G8B8A8_UNORM, W, H, fs, {}, hdr, hasFp16), "init");
+        const auto format = hdr == 2 ? VK_FORMAT_R16G16B16A16_SFLOAT : hdr ? VK_FORMAT_A2B10G10R10_UNORM_PACK32 : VK_FORMAT_R8G8B8A8_UNORM;
+        const int outputs = envFlag("FG_VIDEO_FULL_POOL") ? Interpolator::MAXM - 1 : M - 1;
+        check(ip.init(f, dev, mp, format, W, H, fs, {}, hdr, hasFp16, outputs), "init");
+        if (envFlag("FG_VIDEO_POOL")) fprintf(stderr, "pool=%llu bytes\n", (unsigned long long)ip.bytes());
+        RcasPass sharp;
+        sharp.configure(f, dev, mp, format, W, H, hdr);
+        const float strength = getenv("FG_VIDEO_SHARPEN") ? std::atof(getenv("FG_VIDEO_SHARPEN")) : 0;
+        if (strength && useSplit) { fputs("RCAS requiere modo sin split\n", stderr); return 1; }
         const VkDeviceSize size = (VkDeviceSize)W * H * (hdr == 2 ? 8 : 4);
         VkBuffer buf; VkDeviceMemory mem; unsigned char* map; // [0] entrada y cuadro real, [1…] generados
         VkBufferCreateInfo bi{ VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO }; bi.size = size * M; bi.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
@@ -130,10 +137,15 @@ int main(int argc, char** argv) {
                 } else if (useExtrap) {
                     ip.record(c[0], s, k > 0 ? M - 1 : 0, tVals, perf, hud);
                 } else {
-                    ip.record(c[0], s, M, perf, hud);
+                    ip.record(c[0], s, k ? M : 1, perf, hud);
                 }
                 vkCmdWriteTimestamp(c[0], VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, qp, 1);
-                for (int g = 1; g < M; g++) { r.bufferOffset = size * g; vkCmdCopyImageToBuffer(c[0], ip.generated(s, g), VK_IMAGE_LAYOUT_GENERAL, buf, 1, &r); }
+                if (k) for (int g = 1; g < M; g++) {
+                    VkImage img = ip.generated(s, g);
+                    check(sharp.record(c[0], img, strength, &img), "RCAS");
+                    r.bufferOffset = size * g;
+                    vkCmdCopyImageToBuffer(c[0], img, VK_IMAGE_LAYOUT_GENERAL, buf, 1, &r);
+                }
                 barrier(f, c[0]);
                 check(vkEndCommandBuffer(c[0]), "comandos");
                 VkSubmitInfo si{ VK_STRUCTURE_TYPE_SUBMIT_INFO }; si.commandBufferCount = 1; si.pCommandBuffers = &c[0];

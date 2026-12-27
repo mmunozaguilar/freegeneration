@@ -203,6 +203,13 @@ float self(float2 c, float2 v) {
             if (k < bc) { bc = k; best = o + N[i]; }
         }
     }
+#ifdef VULKAN
+    // En parches lisos y ya alineados el gradiente no permite afinar el vector.
+    if (U < 0.0001 && bc < 0.0001 && all(best == 0)) { OutF[id.xy] = best; return; }
+    uint iterations = opt || (U < 0.004 && bc < 0.001) ? 1u : 2u;
+#else
+    uint iterations = opt ? 1u : 2u;
+#endif
     // Lucas-Kanade inverso: precisión de subpíxel
     float3 H = float3(1e-4, 0, 1e-4);
     [loop] for (uint y = 0; y < 8; y++) [unroll] for (uint x = 0; x < 8; x++) {
@@ -210,7 +217,7 @@ float self(float2 c, float2 v) {
         H += float3(g.x * g.x, g.x * g.y, g.y * g.y);
     }
     float inv = 1 / (H.x * H.z - H.y * H.y);
-    [loop] for (uint n = 0; n < (opt ? 1u : 2u); n++) {
+    [loop] for (uint n = 0; n < iterations; n++) {
         float2 b = 0; float3 e = 0;
         [loop] for (uint y = 0; y < 8; y++) [unroll] for (uint x = 0; x < 8; x++) {
             float2 g = float2(Pval(min(x + 1, 7), y) - Pval(max(x, 1) - 1, y), Pval(x, min(y + 1, 7)) - Pval(x, max(y, 1) - 1)) * 0.5;
@@ -351,6 +358,13 @@ float far(float3 a, float3 b) { float3 d = abs(a - b); return max(d.r, max(d.g, 
             g = max(g, min(far(a, encHud(T0.SampleLevel(S, q, 0).rgb)), far(z, encHud(T1.SampleLevel(S, q, 0).rgb))) * w12);
         }
     }
+#ifdef VULKAN
+    // L apunta al tercer color del anillo en este pase. Exigir persistencia y contraste.
+    if (t > 0 && g > 0.12 && still < 0.02 && moved > 0.06 && F0[uint2(0,0)].x < CUT * 0.99) {
+        float drift = max(still, far(a, encHud(L[id.xy].rgb)));
+        g *= 1 + 0.35 * saturate(1 - 25 * drift);
+    }
+#endif
     OutL[id.xy] = saturate(2 - still / (0.2 * opt * g + 1e-4)) * saturate((g - still) * opt / 0.06 - 0.5) * saturate(fast / 2 - 1);
 }
 
@@ -410,6 +424,15 @@ float far(float3 a, float3 b) { float3 d = abs(a - b); return max(d.r, max(d.g, 
         float4 acc = 0, sum[3]; float2 done[3]; uint i, j;
         [unroll] for (i = 0; i < 3; i++) { done[i] = 1e9; sum[i] = 0; }
         float2 baseV = -flowLin(F1, p);
+#ifdef VULKAN
+        // Un paneo rápido coherente conserva todo el recorrido. En giros con
+        // desacuerdo ida/vuelta, acortar la predicción antes de buscar el origen.
+        if (dot(baseV, baseV) > 400) {
+            float speed = length(baseV);
+            float mismatch = length(flowLin(F0, p - baseV) - baseV);
+            e *= 1 - 0.65 * smoothstep(20, 64, speed) * smoothstep(0.15, 0.65, mismatch / speed);
+        }
+#endif
         float2 vIter = baseV;
         [unroll] for (j = 0; j < 2; j++) vIter = -flowLin(F1, clamp(p - e * vIter, 0.5, size - 0.5));
         float neighDiff = 0;
@@ -569,6 +592,14 @@ float far(float3 a, float3 b) { float3 d = abs(a - b); return max(d.r, max(d.g, 
             wBase = lerp(wBase, cGood + 0.005, disocc * saturate((e - 0.14) / 0.12));
         }
         float2 w = float2(1 - t, t) * wBase * (seen + 1e-3); // tapado en un cuadro: el color sale del otro
+#ifdef VULKAN
+        // Detalles finos que solo se ven en un cuadro: favorecer el lado
+        // confirmado por el flujo, sin endurecer las superficies en movimiento.
+        if (e > 0.035 && abs(c.x - c.y) > 0.25) {
+            float trust = smoothstep(0.035, 0.15, e) * saturate(abs(c.x - c.y));
+            w *= lerp(float2(1, 1), max(c, 0.08), trust);
+        }
+#endif
         if (i < 2) good = e < 0.012 && c.x * c.y > 0.99;
         acc += sum[j] = float4((w.x * sharp(T0, a) + w.y * sharp(T1, z)) / (w.x + w.y), 1) * k;
     }

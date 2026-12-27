@@ -17,6 +17,17 @@ Window {
     readonly property bool isLive: backend.live.key !== "" && backend.live.key === game.key
     readonly property bool isPaused: backend.paused
 
+    property int page: 0
+    readonly property var stats: isLive ? backend.live : ({})
+    onPageChanged: scroll.contentY = 0
+    onActiveFocusItemChanged: {
+        if (!activeFocusItem || !scroll || !activeFocusItem.activeFocusOnTab) return
+        const y = activeFocusItem.mapToItem(content, 0, 0).y
+        if (y < scroll.contentY) scroll.contentY = Math.max(0, y - 8)
+        else if (y + activeFocusItem.height > scroll.contentY + scroll.height)
+            scroll.contentY = Math.min(scroll.contentHeight - scroll.height, y + activeFocusItem.height - scroll.height + 8)
+    }
+    Shortcut { sequence: "Ctrl+Tab"; onActivated: win.page = (win.page + 1) % 3 }
     title: "freegeneration HUD"
     width: capa ? screen.width : 360
     height: capa ? screen.height : panel.height
@@ -187,7 +198,16 @@ Window {
             stepSize: 0.05
             Accessible.name: hs.label; Accessible.description: tips[hs.key] ?? ""
             value: win.p[hs.key] ?? 0.5
-            onMoved: backend.set(hs.key, value)
+            // Al arrastrar el flujo solo cambia la etiqueta. Guardar al soltar.
+            property bool pendingFlow: false
+            onMoved: {
+                if (hs.key === "FG_FLOW_SCALE" && pressed) pendingFlow = true
+                else backend.set(hs.key, value)
+            }
+            onPressedChanged: if (!pressed && pendingFlow) {
+                pendingFlow = false
+                backend.set("FG_FLOW_SCALE", value)
+            }
             background: Rectangle {
                 y: Math.round((slider.height - height) / 2)
                 width: slider.width
@@ -285,7 +305,7 @@ Window {
         x: win.capa ? 24 : 0
         y: win.capa ? 24 : 0
         width: win.capa ? 360 : win.width
-        height: Math.min(win.screen.height - 48, Math.max(520, content.implicitHeight + 28))
+        height: Math.min(win.screen.height - 48, 680, Math.max(520, content.implicitHeight + 28))
         radius: 12
         color: Qt.rgba(win.base.r, win.base.g, win.base.b, 0.90)
         border.width: 1
@@ -293,6 +313,7 @@ Window {
         clip: true
 
         Flickable {
+            id: scroll
             anchors.fill: parent
             anchors.margins: 14
             contentWidth: width
@@ -352,7 +373,7 @@ Window {
                                     : (win.isLive && backend.live.fps === "apagado"
                                         ? "Pausado"
                                         : (win.isLive && backend.live.fps
-                                            ? "En pantalla: " + backend.live.fps
+                                            ? win.stats.measured ? win.stats.measured + " FPS   ·   " + win.stats.hz + " Hz" : "En pantalla · " + backend.live.fps
                                             : "En espera")))
                                 color: win.isPaused ? "#f5a524" : (win.isLive && backend.live.fps ? win.accent : win.soft)
                                 font.pixelSize: 12
@@ -417,6 +438,39 @@ Window {
                     enabled: win.hasGame
                     opacity: win.hasGame ? 1 : 0.45
 
+                Row {
+                    width: parent.width
+                    spacing: 4
+                    Repeater {
+                        model: ["GPU", "Capt. → salida", "A " + (win.stats.hz || "—") + " Hz", "Intervalo"]
+                        Column {
+                            required property string modelData
+                            required property int index
+                            width: (parent.width - 12) / 4
+                            spacing: 3
+                            Text { text: modelData; font.pixelSize: 11; color: win.soft }
+                            Text {
+                                text: !win.stats.measured ? "—" : [win.stats.gpu, win.stats.latency + " ms", win.stats.stability, win.stats.interval + " ms"][index]
+                                font.pixelSize: 13; font.bold: true; color: win.ink
+                            }
+                        }
+                    }
+                }
+                Row {
+                    width: parent.width; spacing: 5
+                    Repeater {
+                        model: ["Rendimiento", "Calidad", "Diagnóstico"]
+                        Chip {
+                            required property string modelData
+                            required property int index
+                            of: "pestaña"; width: (parent.width - 10) / 3
+                            text: modelData; active: win.page === index; onClicked: win.page = index
+                        }
+                    }
+                }
+
+                Column {
+                    width: parent.width; spacing: 10; visible: win.page === 0
                 // Botón grande Pausar / Reanudar
                 AbstractButton {
                     id: pauseBtn
@@ -527,6 +581,22 @@ Window {
                     }
                 }
 
+                HudSwitch { key: "FG_FREESYNC"; inverted: true; enabled: !win.p.FG_INSIDE; opacity: enabled ? 1 : 0.5; text: "Apagar FreeSync al interpolar"; note: "Solo por fuera" }
+                }
+                Column {
+                    width: parent.width; spacing: 12; visible: win.page === 1
+                    Grid {
+                        width: parent.width; spacing: 5; columns: 2
+                        Repeater {
+                            model: ["Calidad", "Equilibrado", "Rendimiento", "Personalizado"]
+                            Chip {
+                                required property string modelData
+                                width: (parent.width - 5) / 2; of: "perfil"
+                                text: modelData; active: backend.preset === modelData
+                                onClicked: backend.choose(modelData)
+                            }
+                        }
+                    }
                 // Sliders
                 Column {
                     width: parent.width
@@ -534,8 +604,7 @@ Window {
                     HudSlider { key: "FG_FLOW_SCALE"; label: "Flujo"; from: 0.25 }
                     HudSlider { key: "FG_UI_THRESHOLD"; label: "Protección HUD"; from: 0 }
                     HudSlider {
-                        key: "FG_SHARPEN"; label: (win.p.FG_INSIDE ?? 0) === 1 ? "Nitidez (RCAS)" : "Nitidez (RCAS) · solo dentro del juego"; from: 0
-                        enabled: (win.p.FG_INSIDE ?? 0) === 1; opacity: enabled ? 1 : 0.5
+                        key: "FG_SHARPEN"; label: "Nitidez (RCAS)"; from: 0
                     }
                 }
 
@@ -551,11 +620,11 @@ Window {
                         width: parent.width
                         spacing: 6
                         Repeater {
-                            model: ["No", "Rápido", "Calidad"]
+                            model: ["No", "Rápido", "FGNet", "Híbrido"]
                             Chip {
                                 required property int index
                                 required property string modelData
-                                width: Math.floor((scaleRow.width - 12) / 3)
+                                width: Math.floor((scaleRow.width - 18) / 4)
                                 text: modelData
                                 of: "FG_SCALE:" + index
                                 active: (win.p.FG_SCALE ?? 0) === index
@@ -565,9 +634,19 @@ Window {
                     }
                 }
 
-                HudSwitch { key: "FG_FREESYNC"; inverted: true; enabled: (win.p.FG_INSIDE ?? 0) === 0; opacity: enabled ? 1 : 0.5; text: "Apagar FreeSync al interpolar"; note: "Solo por fuera" }
+                }
+                Column {
+                    width: parent.width; spacing: 8; visible: win.page === 2
+                    Text {
+                        width: parent.width; color: win.soft; wrapMode: Text.Wrap; font.pixelSize: 12
+                        text: win.stats.measured
+                            ? "Última muestra · " + win.stats.gaps + " huecos · " + win.stats.lost + " descartes\n"
+                              + win.stats.omitted + " omitidos · " + win.stats.timeouts + " esperas vencidas\n"
+                              + "Estabilidad · " + win.stats.count + " muestras evaluadas a " + win.stats.hz + " Hz"
+                            : "Sin medición externa de KWin. Los guiones indican datos no disponibles."
+                    }
                 HudSwitch { key: "FG_SHOW_FPS"; enabled: (win.p.FG_INSIDE ?? 0) === 0; opacity: enabled ? 1 : 0.5; text: "Ver FPS en pantalla"; note: "Generados incluidos. Solo por fuera" }
-                HudSwitch { key: "FG_LOG"; text: "Log" }
+                HudSwitch { key: "FG_LOG"; text: "Guardar registro" }
 
                 // Lo que el juego abierto no puede cambiar
                 Column {
@@ -577,6 +656,7 @@ Window {
                     HudAmount { key: "FG_FPS_LIMIT"; label: "Límite de fps del juego" }
                     HudSwitch { key: "FG_MANGOHUD"; text: "Abrir con MangoHud"; note: (win.p.FG_INSIDE ?? 0) === 0 ? "Al reabrir · puede dar tirones a Hz fijos por fuera" : "Al reabrir" }
                     HudSwitch { key: "FG_INSIDE"; text: "Dentro del juego"; note: backend.why || "Al reabrir" }
+                }
                 }
                 } // fin controles del juego seleccionado
 

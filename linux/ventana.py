@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 # Ventana de ajustes (el aspecto está en ventana.qml): un perfil por juego en ~/.config/freegeneration/perfiles, que lee el lanzador «freegeneration».
 import fcntl, hashlib, json, os, re, shutil, signal, socket, sqlite3, struct, subprocess, sys, tempfile, threading, time, urllib.request, zlib
+from contextlib import contextmanager
+from functools import lru_cache
 from pathlib import Path
 from PyQt6.QtCore import QObject, QSocketNotifier, QTimer, QUrl, pyqtProperty, pyqtSignal, pyqtSlot
 from PyQt6.QtGui import QColor, QGuiApplication, QIcon, QImage, QRegion, QSurfaceFormat
@@ -18,6 +20,9 @@ APPIMAGE = "freegeneration-x86_64.AppImage"
 ONLY_AT_START = ("FG_INSIDE", "FG_MANGOHUD")
 # Lo que explica cada opción al pasar el ratón, en las dos ventanas. «clave:valor» si cada botón hace algo distinto.
 TIPS = {
+    "pestaña": "Cambie de sección con el ratón, el teclado o los botones superiores del mando.",
+    "perfil": "Cambia el flujo, el ahorro de GPU, la protección del HUD y la nitidez. Personalizado recupera los últimos valores manuales de este juego.",
+    "medir": "Compare perfiles de la sesión. El gráfico muestra intervalos de presentación medidos por KWin.",
     "FG_MULTIPLIER:1": "No genera nada: se ven solo los cuadros del juego.",
     "FG_MULTIPLIER:2": "Genera 1 cuadro por cada uno del juego: a 60 fps se ven 120. Es el que menos GPU gasta al generar.",
     "FG_MULTIPLIER:3": "Genera 2 cuadros por cada uno del juego: a 60 fps se ven 180. Gasta más GPU que 2x y se notan más los fallos.",
@@ -33,11 +38,12 @@ TIPS = {
     "FG_LOW_LATENCY": "Enseña antes el cuadro real, así el mando responde antes. A cambio la imagen puede salir cortada en horizontal, salvo en pantallas con VRR o FreeSync. Por dentro hace menos con Suavizar, Rellenar o Extrapolación.",
     "FG_EXTRAPOLATE": "Adivina el cuadro siguiente en vez de esperarlo: es lo que menos retraso añade, pero deja más fallos en los bordes y al girar rápido. Anula Suavizar.",
     "FG_FLOW_SCALE": "Con cuánto detalle se mira el movimiento. Más alto sigue mejor lo fino y gasta más GPU; más bajo ahorra. Al cambiarlo se reinicia un instante.",
-    "FG_SHARPEN": "Añade nitidez (RCAS de FidelityFX) sin cambiar el tamaño de la imagen: sirve contra el borroso del TAA o de FSR 2. Empiece por poco, un 20-30 %; más puede marcar bordes. En Linux solo vale con Dentro del juego: por fuera, Agrandar ya incluye nitidez.",
+    "FG_SHARPEN": "Añade nitidez (RCAS de FidelityFX) sin cambiar el tamaño de la imagen: sirve contra el borroso del TAA o de FSR 2. Empiece por poco, un 20-30 %; más puede marcar bordes. Funciona dentro y por fuera. Con escalado rápido, cero conserva la nitidez automática.",
     "FG_UI_THRESHOLD": "Deja quietos los marcadores, el mapa y los textos del juego. Súbala si tiemblan o se deforman; en 0 % no los protege.",
     "FG_SCALE:0": "Deja la imagen al tamaño que la da el juego.",
     "FG_SCALE:1": "Agranda la imagen hasta llenar la pantalla con FSR 1, que gasta poco. El juego debe ir sin bordes y a menos resolución que la pantalla. Solo por fuera.",
-    "FG_SCALE:2": "Agranda la imagen con CuNNy, una red neuronal: más nítida, pero gasta bastante más GPU. El juego debe ir sin bordes y a menos resolución que la pantalla. Solo por fuera.",
+    "FG_SCALE:2": "Agranda la imagen con FGNet, una red neuronal propia FP16 (MIT): más nítida en movimiento y texto/HUD, con menos memoria que CuNNy. El juego debe ir sin bordes y a menos resolución que la pantalla. Solo por fuera.",
+    "FG_SCALE:3": "Agranda la imagen con modo Híbrido (FGNet + acumulación temporal reutilizando el flujo óptico y la máscara de HUD): máxima nitidez y menor parpadeo/ghosting. El juego debe ir sin bordes y a menos resolución que la pantalla. Solo por fuera.",
     "FG_FREESYNC": "Apaga FreeSync en la pantalla mientras se generan cuadros y lo devuelve al acabar. Pruébelo si la pantalla parpadea. Vale desde la próxima vez que se encienda. Solo por fuera.",
     "FG_SHOW_FPS": "Pone arriba a la derecha los fps que salen al monitor, con los generados incluidos. Solo por fuera.",
     "FG_LOG": "Apunta medidas cada segundo en el registro del sistema, para buscar fallos. Déjelo apagado para jugar.",
@@ -260,6 +266,17 @@ def load(key):
     return {k.strip().upper(): v.strip() for k, _, v in (l.partition("=") for l in lines) if v}
 
 
+@contextmanager
+def profile_lock():
+    PROFILES.mkdir(parents=True, exist_ok=True)
+    fd = os.open(PROFILES, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
 def save(key, values):
     PROFILES.mkdir(parents=True, exist_ok=True)
     new = PROFILES / f".{key}.nuevo"
@@ -357,6 +374,105 @@ def why_not(fps):
     return f"No está generando cuadros: {w}." if (w := read("fallo") or read("motivo")) else ""
 
 
+# Porcentaje entero en el protocolo de medición, igual para Python y Vulkan.
+TUNING = ("FG_PERFORMANCE", "FG_FLOW_SCALE", "FG_UI_THRESHOLD", "FG_SHARPEN")
+PRESETS = {"Calidad": (0, 75, 65, 20), "Equilibrado": (0, 50, 55, 10),
+           "Rendimiento": (1, 35, 50, 0)}
+CUSTOM = "Personalizado"
+
+
+def tuning(p):
+    return (p["FG_PERFORMANCE"], *(round(p[k] * 100) for k in TUNING[1:]))
+
+
+def preset_name(values):
+    return next((k for k, v in PRESETS.items() if v == values), CUSTOM)
+
+
+@lru_cache(maxsize=8)
+def gpu_path(vendor, device):
+    matches = []
+    for card in Path("/sys/class/drm").glob("card[0-9]*/device"):
+        try:
+            if (int((card / "vendor").read_text(), 16), int((card / "device").read_text(), 16)) == (vendor, device):
+                matches.append(card / "gpu_busy_percent")
+        except (ValueError, OSError): pass
+    return matches[0] if len(matches) == 1 else None
+
+
+def sample(key):
+    try:
+        pid, current = (CACHE / "juego").read_text().rstrip().split(" ", 1)
+        data = json.loads((CACHE / "ritmo").read_text())
+        if current != key or int(pid) != data["pid"] or not 0 <= time.monotonic_ns() - data["stamp"] < 2_500_000_000:
+            return None
+        if len(data["mode"]) != 10 or len(data["profile"]) != 4 or not 0 < len(data["us"]) <= 512: return None
+        fields = ("vendor", "device", "hz", "input", "output", "latency", "mean", "gaps", "lost", "omitted", "timeouts")
+        if not all(type(n) is int for n in [*(data[k] for k in fields), *data["mode"], *data["profile"], *data["us"]]): return None
+        if min(data["hz"], data["input"], data["output"], data["mean"]) <= 0: return None
+        return data
+    except (OSError, KeyError, TypeError, ValueError): return None
+
+
+class Measurements:
+    """Comparaciones de esta sesión, separadas por juego, modo, salida y GPU."""
+    def __init__(self):
+        self.groups = {}
+        self.latest = {}
+        self.last = self.group = self.current = None
+        self.series = []
+        self.snapshots = {}
+
+    def add(self, key, d):
+        group = (key, d["pid"], d["device"], d["hz"], *d["mode"])
+        profile = tuple(d["profile"])
+        self.latest[key] = group
+        if (group, profile) != (self.group, self.current):
+            self.series = []
+            self.group, self.current = group, profile
+            self.last = d["stamp"]  # no atribuir un segundo mixto al nuevo perfil
+        fps = d["output"] / 100
+        latency = d["latency"] / 1000
+        bucket = self.groups.setdefault(group, {}).setdefault(profile, [])
+        if d["stamp"] > self.last:
+            self.last = d["stamp"]
+            point = (fps, d["input"] / 100, latency, d["gaps"], abs(fps - d["hz"]) <= 0.5 and not (d["gaps"] or d["lost"] or d["timeouts"]))
+            self.series = (self.series + [point])[-60:]
+            bucket.append(point)
+            del bucket[:-60]
+        busy = "—"
+        gpu = gpu_path(d["vendor"], d["device"])
+        if gpu:
+            try:
+                v = int(gpu.read_text())
+                if 0 <= v <= 100: busy = f"{v} %"
+            except (OSError, ValueError): pass
+        self.snapshots[key] = dict(hz=d["hz"], gpu=busy, measured=f'{d["input"]/100:.1f} → {fps:.1f}',
+                    interval=f'{d["mean"]/1000:.2f}', latency=f"{latency:.2f}" if latency >= 0 else "—",
+                    stability=f"{100*sum(p[4] for p in self.series)/len(self.series):.0f} %" if self.series else "—",
+                    count=len(self.series), frames=[v/1000 for v in d["us"]], gaps=d["gaps"],
+                    lost=d["lost"], omitted=d["omitted"], timeouts=d["timeouts"], rows=self.rows())
+        return self.snapshots[key]
+
+    def rows(self, group=None):
+        rows = []
+        for profile, data in self.groups.get(group or self.group, {}).items():
+            if not data: continue
+            fps, base, lat, gaps, stable = zip(*data)
+            n = len(data)
+            valid = [v for v in lat if v >= 0]
+            name = preset_name(profile)
+            if name == CUSTOM: name = f"Manual · {profile[1]}% · {'eco' if profile[0] else 'normal'} · {profile[2]}/{profile[3]}"
+            rows.append(dict(name=name, n=n, fps=sum(fps)/n, base=sum(base)/n, gaps=sum(gaps)/n,
+                             latency=sum(valid)/len(valid) if valid else -1, stable=100*sum(stable)/n))
+        return rows
+
+    def best(self, group=None):
+        ready = [r for r in self.rows(group) if r["n"] >= 10 and r["name"] in PRESETS and r["latency"] >= 0]
+        if len(ready) < 2: return None
+        return max(ready, key=lambda r: (r["stable"], -r["gaps"], round(r["fps"], 1), -r["latency"]))["name"]
+
+
 class Backend(QObject):
     changed = pyqtSignal()  # perfil o juego elegido
     listed = pyqtSignal()
@@ -368,6 +484,8 @@ class Backend(QObject):
         super().__init__()
         self.key, self.p, self._message, self._live, self._hz, self._window_hz, self._selected_screen, self.index = "", {}, "", {}, 0, 0, 0, -1
         self._paused, self._log_touched = False, False
+        self.measurements = Measurements()
+        self._manual = {}
         self._new, self._updating = "", False
         self.found.connect(self.offer); self.updated.connect(self.finish)
         if not hud and VERSION.exists(): threading.Thread(target=lambda: self.found.emit(newer()), daemon=True).start()
@@ -428,13 +546,65 @@ class Backend(QObject):
         self._new = ""; self.told.emit()
         subprocess.Popen([COMMAND, "ventana"], start_new_session=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)  # la nueva cierra esta
 
+    @pyqtProperty(str, notify=changed)
+    def preset(self): return preset_name(tuning(self.p)) if self.p else CUSTOM
+
+    def remember_manual(self):
+        values = tuning(self.p)
+        self._manual[self.key] = values
+        path = CACHE / "manual" / hashlib.sha256(self.key.encode()).hexdigest()
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_suffix(f".{os.getpid()}")
+            tmp.write_text(json.dumps(values))
+            tmp.replace(path)
+        except OSError: pass  # la copia en memoria sigue disponible
+
+    def manual(self):
+        path = CACHE / "manual" / hashlib.sha256(self.key.encode()).hexdigest()
+        try:
+            values = json.loads(path.read_text())
+            if (isinstance(values, list) and len(values) == 4 and all(type(v) is int and 0 <= v <= 100 for v in values)
+                    and values[0] <= 1 and values[1] >= 25): return tuple(values)
+        except (OSError, ValueError): pass
+        return self._manual.get(self.key)
+
+    @pyqtSlot(str)
+    def choose(self, name):
+        if not self.key: return
+        if not self.timer.isActive() and load(self.key) != self._disk: self.read()
+        if self.preset == CUSTOM: self.remember_manual()
+        values = PRESETS.get(name) if name != CUSTOM else self.manual()
+        if not values:
+            self.say("Ajuste los deslizadores para crear su perfil personalizado.")
+            return
+        for k, v in zip(TUNING, values): self.set(k, v if k == TUNING[0] else v / 100)
+        self.flush()
+
+    @pyqtSlot()
+    def calibrate(self):
+        self.look()
+        group = self.measurements.latest.get(self.key)
+        best = self.measurements.best(group) if group else None
+        if not best:
+            self.say("Mida al menos 10 muestras por perfil con dos perfiles distintos en el mismo modo.")
+            return
+        self.choose(best)
+        if self.preset == best and not self.message.startswith("No se pudo"):
+            self.say(f"Mejor ritmo medido en esta sesión · {best}")
+
     def look(self):
+        if self.key and not self.timer.isActive() and load(self.key) != self._disk: self.read()
         key = running(); fps = ""
         if key:
-            try: fps = (CACHE / "fps").read_text().strip()
+            try:
+                path = CACHE / "fps"
+                if time.time() - path.stat().st_mtime < 4: fps = path.read_text().strip()
             except OSError: pass
         live = {"key": key or "", "fps": fps, "why": why_not(fps) if key else ""}
         paused = (CACHE / "parado").exists() or (bool(key) and fps == "apagado")
+        data = sample(key) if key and not paused and not (CACHE / "dentro").exists() else None
+        if data: live.update(self.measurements.add(key, data))
         if live != self._live or paused != self._paused:
             self._live, self._paused = live, paused
             self.told.emit()
@@ -451,9 +621,9 @@ class Backend(QObject):
         self.key, self.index, self.seen = g["key"], i, g["seen"]
         self.read()
 
-    def read(self):
-        p = load(self.key)
-        aliases = {"true": 1, "false": 0, "solo": 1, "no": 0, "rapido": 1, "rápido": 1, "calidad": 2}
+    def read(self, notify=True):
+        self._disk = p = load(self.key)
+        aliases = {"true": 1, "false": 0, "solo": 1, "no": 0, "rapido": 1, "rápido": 1, "calidad": 2, "fgnet": 2, "maximo": 3, "máximo": 3, "hibrido": 3, "híbrido": 3}
         def number(name, default, low, high, words=()):
             raw = p.get(name)
             if raw is None: return default
@@ -467,7 +637,7 @@ class Backend(QObject):
                   "FG_SMOOTH": int(number("FG_SMOOTH", 0, 0, 1, ("true", "false"))), "FG_LOW_LATENCY": int(number("FG_LOW_LATENCY", 0, 0, 1, ("true", "false"))),
                   "FG_EXTRAPOLATE": int(number("FG_EXTRAPOLATE", 0, 0, 1, ("true", "false"))),
                   "FG_FLOW_SCALE": number("FG_FLOW_SCALE", 0.5, 0.25, 1), "FG_UI_THRESHOLD": number("FG_UI_THRESHOLD", 0.5, 0, 1), "FG_SHARPEN": round(number("FG_SHARPEN", 0.0, 0, 1), 2),
-                  "FG_SCALE": int(number("FG_SCALE", 0, 0, 2, ("no", "rapido", "rápido", "calidad"))), "FG_MANGOHUD": int(number("FG_MANGOHUD", 0, 0, 1, ("true", "false"))), "FG_FREESYNC": int(number("FG_FREESYNC", freesync(), 0, 1, ("true", "false"))),
+                  "FG_SCALE": int(number("FG_SCALE", 0, 0, 3, ("no", "rapido", "rápido", "calidad", "fgnet", "maximo", "máximo", "hibrido", "híbrido"))), "FG_MANGOHUD": int(number("FG_MANGOHUD", 0, 0, 1, ("true", "false"))), "FG_FREESYNC": int(number("FG_FREESYNC", freesync(), 0, 1, ("true", "false"))),
                   "FG_LOG": int(number("FG_LOG", 0, 0, 1, ("true", "false")))}
         self._fps = self.p["FG_MANGOHUD"]  # sin tocarlo va con MangoHud, que también se enciende con MANGOHUD=1 en Steam: con el juego abierto manda lo que puso el lanzador
         if running() == self.key:
@@ -476,7 +646,8 @@ class Backend(QObject):
         self.p["FG_SHOW_FPS"] = int(number("FG_SHOW_FPS", self._fps, 0, 1, ("true", "false")))
         if self.p["FG_EXTRAPOLATE"]: self.p["FG_SMOOTH"] = 0 # el motor ignora Suavizar con Extrapolación
         self._log_touched = False
-        self.changed.emit()
+        self._baseline = self.p.copy()
+        if notify: self.changed.emit()
 
     @pyqtSlot(str, float)
     def set(self, name, value):
@@ -501,7 +672,23 @@ class Backend(QObject):
         if self.timer.isActive(): self.timer.stop(); self.store()
 
     def store(self):
-        old, new = load(self.key), self.values()
+        self.timer.stop()
+        if not self.key: return
+        try:
+            with profile_lock(): self._store()
+        except OSError as e: self.say(f"No se pudo guardar: {e}")
+
+    def _store(self):
+        old = load(self.key)
+        if old != self._disk:
+            # La otra ventana pudo guardar durante los 300 ms de espera.
+            dirty = {k: v for k, v in self.p.items() if v != self._baseline[k]}
+            log = self._log_touched
+            self.read(notify=False)
+            self.p.update(dirty)
+            self._log_touched = log
+            if self.p["FG_EXTRAPOLATE"]: self.p["FG_SMOOTH"] = 0
+        new = self.values()
         if old.get("FG_INSIDE", "").strip().lower() == "solo" and self.p["FG_INSIDE"] == 1: new["FG_INSIDE"] = "solo"  # conserva «solo» salvo si se apaga
         if "FG_FREESYNC" not in old and self.p["FG_FREESYNC"] == freesync(): del new["FG_FREESYNC"]  # sin tocarlo, sigue al ajuste general
         if "FG_SHOW_FPS" not in old and self.p["FG_SHOW_FPS"] == self._fps: del new["FG_SHOW_FPS"]
@@ -509,8 +696,9 @@ class Backend(QObject):
         if not self._log_touched:
             if "FG_LOG" in old: new["FG_LOG"] = old["FG_LOG"]
             else: new.pop("FG_LOG", None)
-        try: save(self.key, old | new)  # conserva lo que la ventana no enseña si no se tocó
-        except OSError as e: self.say(f"No se pudo guardar: {e}"); return
+        save(self.key, old | new)
+        self._disk = old | new
+        self._baseline = self.p.copy()
         self._log_touched = False
         self.changed.emit()
         self.apply("Guardado")
@@ -530,9 +718,11 @@ class Backend(QObject):
     @pyqtSlot()
     def forget(self):
         self.timer.stop()
-        try: (PROFILES / self.key).unlink(missing_ok=True)
+        try:
+            with profile_lock():
+                (PROFILES / self.key).unlink(missing_ok=True)
+                self.read(); self.apply("Ajustes de serie")
         except OSError as e: self.say(f"No se pudo borrar: {e}"); return
-        self.read(); self.apply("Ajustes de serie")
 
     @pyqtSlot()
     def copy(self):
@@ -590,7 +780,7 @@ class Backend(QObject):
         QGuiApplication.quit()
 
     @pyqtProperty("QVariantList", notify=listed)
-    def games(self): return [{k: g[k] for k in ("key", "name", "cover", "source")} for g in self._games]
+    def games(self): return [{k: g[k] for k in ("key", "name", "cover", "source")} | {"position": i} for i, g in enumerate(self._games)]
 
     @pyqtProperty("QVariantMap", notify=changed)
     def game(self):
@@ -610,6 +800,9 @@ class Backend(QObject):
 
     @pyqtProperty("QVariantMap", notify=told)
     def live(self): return self._live
+
+    @pyqtSlot(str, result="QVariantMap")
+    def snapshot(self, key): return self.measurements.snapshots.get(key, {})
 
     @pyqtProperty(bool, notify=told)
     def paused(self): return self._paused
@@ -706,6 +899,69 @@ def single(name, replace=False):
     return fd
 
 
+def controller_action(win, button):
+    # SDL2 usa la disposición A/B, hombros y cruceta incluso con mandos distintos.
+    from PyQt6.QtCore import QEvent, Qt
+    from PyQt6.QtGui import QKeyEvent
+    if not win.isActive(): return
+    if button in (9, 10):
+        win.setProperty("page", (win.property("page") + (1 if button == 10 else -1)) % 3)
+        return
+    if button == 1:
+        win.close()
+        return
+    key = {0: Qt.Key.Key_Space, 11: Qt.Key.Key_Backtab, 12: Qt.Key.Key_Tab,
+           13: Qt.Key.Key_Left, 14: Qt.Key.Key_Right}.get(button)
+    if key is None: return
+    for kind in (QEvent.Type.KeyPress, QEvent.Type.KeyRelease):
+        QGuiApplication.sendEvent(win, QKeyEvent(kind, key, Qt.KeyboardModifier.NoModifier))
+
+
+def controller(win):
+    """Solo en el HUD activo. Sin capturar dispositivos ni enviar teclas al juego."""
+    import ctypes as ct
+    try:
+        sdl = ct.CDLL("libSDL2-2.0.so.0")
+        sdl.SDL_GameControllerOpen.restype = ct.c_void_p
+        sdl.SDL_GameControllerGetButton.argtypes = [ct.c_void_p, ct.c_int]
+        sdl.SDL_GameControllerGetAttached.argtypes = sdl.SDL_GameControllerClose.argtypes = [ct.c_void_p]
+        if sdl.SDL_InitSubSystem(0x2000) != 0: return
+    except (OSError, AttributeError): return
+    sdl.SDL_GameControllerEventState(0)
+    sdl.SDL_JoystickEventState(0)
+    pad, last = None, None
+    timer = QTimer(win)
+    def release():
+        nonlocal pad, last
+        if pad: sdl.SDL_GameControllerClose(pad)
+        pad, last = None, None
+    def poll():
+        nonlocal pad, last
+        if not win.isActive():
+            release()
+            timer.setInterval(500)
+            return
+        sdl.SDL_GameControllerUpdate()
+        if pad and not sdl.SDL_GameControllerGetAttached(pad): release()
+        if not pad:
+            for i in range(sdl.SDL_NumJoysticks()):
+                if sdl.SDL_IsGameController(i):
+                    pad = sdl.SDL_GameControllerOpen(i)
+                    if pad: break
+            timer.setInterval(32 if pad else 1000)
+        if not pad: return
+        down = {k for k in (0, 1, 9, 10, 11, 12, 13, 14) if sdl.SDL_GameControllerGetButton(pad, k)}
+        if last is not None:
+            for k in sorted(down - last): controller_action(win, k)
+        last = down
+    timer.timeout.connect(poll)
+    timer.start(100)
+    def close():
+        release()
+        sdl.SDL_QuitSubSystem(0x2000)
+    win.destroyed.connect(close)
+
+
 def show(backend, hud=False):
     engine = QQmlApplicationEngine()
     engine.rootContext().setContextProperty("backend", backend)
@@ -717,6 +973,7 @@ def show(backend, hud=False):
         win = engine.rootObjects()[0]
         sync = lambda s=None: backend.setScreenHz((s or win.screen()).refreshRate() if (s or win.screen()) else 0)
         win.screenChanged.connect(sync); sync()
+        if hud and Path("/dev/input").is_dir(): controller(win)
         if hud and win.property("capa"):  # la capa llena la pantalla: solo el panel recibe el ratón
             panel = win.findChild(QObject, "panel")
             mask = lambda: win.setMask(QRegion(*(round(panel.property(k)) for k in ("x", "y", "width", "height"))))

@@ -2,12 +2,15 @@
 // No entra en el proceso del juego ni toca sus archivos. En KDE Plasma usa el protocolo nativo de KWin; en otros escritorios
 // Wayland (GNOME, Hyprland, Sway, Cosmic) usa XDG Desktop Portal (ScreenCast) con wlr-layer-shell o xdg-shell.
 #include "escala_vk.h"
+#include "rcas_vk.h"
+#include "pacing.h"
 #include "../ajustes.h"
 #include "../bench.h"
 #include "zkde-screencast.h"
 #include "plasma-window.h"
 #define namespace namespace_ // el protocolo usa una palabra reservada de C++
 #include "layer-shell.h"
+#include "plasma-shell.h"
 #undef namespace
 #include "xdg-shell.h"
 #include "xdg-output.h"
@@ -54,6 +57,7 @@ static zkde_screencast_unstable_v1* caster;
 static org_kde_plasma_window_management* wm;
 static zwlr_layer_shell_v1* shell;
 static xdg_wm_base* xdgBase;
+static org_kde_plasma_shell* plasma;
 static zxdg_output_manager_v1* outMgr;
 static wp_viewporter* porter;
 static wp_presentation* presentation;
@@ -148,6 +152,7 @@ static const wl_registry_listener regL = {
         else if (is(zkde_screencast_unstable_v1_interface)) bind(caster, zkde_screencast_unstable_v1_interface, 4);
         else if (is(org_kde_plasma_window_management_interface) && v >= 18) bind(wm, org_kde_plasma_window_management_interface, 18);
         else if (is(zwlr_layer_shell_v1_interface)) bind(shell, zwlr_layer_shell_v1_interface, 4);
+        else if (is(org_kde_plasma_shell_interface) && v >= 6) bind(plasma, org_kde_plasma_shell_interface, 6);
         else if (is(xdg_wm_base_interface)) { bind(xdgBase, xdg_wm_base_interface, 2); xdg_wm_base_add_listener(xdgBase, &xdgBaseL, nullptr); }
         else if (is(zxdg_output_manager_v1_interface)) bind(outMgr, zxdg_output_manager_v1_interface, 3);
         else if (is(wp_viewporter_interface)) bind(porter, wp_viewporter_interface, 1);
@@ -172,6 +177,7 @@ static wl_surface* surf;
 static zwlr_layer_surface_v1* layer;
 static xdg_surface* xdgSurf;
 static xdg_toplevel* xdgTop;
+static org_kde_plasma_surface* plasmaSurf;
 static wp_viewport* view;
 static wp_tearing_control_v1* tearingCtrl;
 static Output* home;
@@ -181,6 +187,7 @@ static int scaleUsed;      // FG_Scale con el que se hizo la capa
 static bool scaled;
 static bool configured;
 static uint32_t W, H;
+static float flowScale; // con la que se creó ip
 static uint32_t pendingW, pendingH;
 static bool restarting;
 static int xdgCfgW, xdgCfgH;
@@ -193,8 +200,9 @@ static void arm(spa_source* t, int64_t inNs) {
 }
 
 static void place() {
-    if (scaled || !layer || !target || !home) return; // ya cubre la pantalla o no hay ventana KDE
-    zwlr_layer_surface_v1_set_margin(layer, target->y - home->y, 0, 0, target->x - home->x);
+    if (!target || !home) return; // no hay ventana KDE
+    if (plasmaSurf) org_kde_plasma_surface_set_position(plasmaSurf, scaled ? home->x : target->x, scaled ? home->y : target->y);
+    else if (layer && !scaled) zwlr_layer_surface_v1_set_margin(layer, target->y - home->y, 0, 0, target->x - home->x);
 }
 
 static void applyTearing(bool asyncHint) {
@@ -236,6 +244,7 @@ static void destroyOverlay() {
     if (tearingCtrl) { wp_tearing_control_v1_destroy(tearingCtrl); tearingCtrl = nullptr; }
     if (view) { wp_viewport_destroy(view); view = nullptr; }
     if (layer) { zwlr_layer_surface_v1_destroy(layer); layer = nullptr; }
+    if (plasmaSurf) { org_kde_plasma_surface_destroy(plasmaSurf); plasmaSurf = nullptr; }
     if (xdgTop) { xdg_toplevel_destroy(xdgTop); xdgTop = nullptr; }
     if (xdgSurf) { xdg_surface_destroy(xdgSurf); xdgSurf = nullptr; }
     if (surf) { wl_surface_destroy(surf); surf = nullptr; }
@@ -301,14 +310,31 @@ static void makeLayer() {
     scaled = scaleUsed && target->w > 0 && target->hh > 0 && std::min(home->w / (double)target->w, home->hh / (double)target->hh) > 1.01;
     layerW = scaled ? home->w : homeW; layerH = scaled ? home->hh : homeH;
     surf = wl_compositor_create_surface(comp);
-    layer = zwlr_layer_shell_v1_get_layer_surface(shell, surf, home->h, ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY, "freegeneration");
-    static const zwlr_layer_surface_v1_listener l = {
-        [](void*, zwlr_layer_surface_v1* s, uint32_t serial, uint32_t, uint32_t) { zwlr_layer_surface_v1_ack_configure(s, serial); configured = true; },
-        [](void*, zwlr_layer_surface_v1*) { exit(0); } };
-    zwlr_layer_surface_v1_add_listener(layer, &l, nullptr);
-    zwlr_layer_surface_v1_set_size(layer, layerW, layerH);
-    zwlr_layer_surface_v1_set_anchor(layer, ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT);
-    zwlr_layer_surface_v1_set_exclusive_zone(layer, -1);
+    if (plasma && xdgBase) {
+        // Aviso crítico: KWin lo pone sobre el juego a pantalla completa y bajo los indicadores del sistema (volumen, brillo). La capa OVERLAY los tapa.
+        xdgSurf = xdg_wm_base_get_xdg_surface(xdgBase, surf);
+        xdgTop = xdg_surface_get_toplevel(xdgSurf);
+        static const xdg_surface_listener sl = {
+            [](void*, xdg_surface* s, uint32_t serial) { xdg_surface_ack_configure(s, serial); configured = true; } };
+        static const xdg_toplevel_listener tl = { [](auto...) {}, [](void*, xdg_toplevel*) { exit(0); } };
+        xdg_surface_add_listener(xdgSurf, &sl, nullptr);
+        xdg_toplevel_add_listener(xdgTop, &tl, nullptr);
+        xdg_toplevel_set_title(xdgTop, "freegeneration");
+        xdg_toplevel_set_app_id(xdgTop, "freegeneration");
+        plasmaSurf = org_kde_plasma_shell_get_surface(plasma, surf);
+        org_kde_plasma_surface_set_role(plasmaSurf, ORG_KDE_PLASMA_SURFACE_ROLE_CRITICALNOTIFICATION); // tampoco recibe el foco
+        org_kde_plasma_surface_set_skip_taskbar(plasmaSurf, 1);
+        org_kde_plasma_surface_set_skip_switcher(plasmaSurf, 1);
+    } else {
+        layer = zwlr_layer_shell_v1_get_layer_surface(shell, surf, home->h, ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY, "freegeneration");
+        static const zwlr_layer_surface_v1_listener l = {
+            [](void*, zwlr_layer_surface_v1* s, uint32_t serial, uint32_t, uint32_t) { zwlr_layer_surface_v1_ack_configure(s, serial); configured = true; },
+            [](void*, zwlr_layer_surface_v1*) { exit(0); } };
+        zwlr_layer_surface_v1_add_listener(layer, &l, nullptr);
+        zwlr_layer_surface_v1_set_size(layer, layerW, layerH);
+        zwlr_layer_surface_v1_set_anchor(layer, ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT);
+        zwlr_layer_surface_v1_set_exclusive_zone(layer, -1);
+    }
     place();
     wl_region* none = wl_compositor_create_region(comp); // ratón y teclado siguen yendo al juego
     wl_surface_set_input_region(surf, none);
@@ -321,7 +347,8 @@ static void makeLayer() {
 
 // ---------------------------------------------------------------- Vulkan
 
-static bool float16; // lo pide CuNNy
+static bool float16; // lo piden FGNet v2 y FGHíbrido
+static uint32_t gpuVendor, gpuDevice;
 static VkInstance inst; static VkPhysicalDevice pd; static VkDevice dev; static VkQueue queue; static uint32_t fam;
 static DevFns f; static VkPhysicalDeviceMemoryProperties mp;
 static PFN_vkGetMemoryFdPropertiesKHR getFdProps;
@@ -384,6 +411,7 @@ static void initVulkan() {
     VkPhysicalDeviceVulkan12Features v12{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES };
     VkPhysicalDeviceFeatures2 have{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &v12, {} };
     VkPhysicalDeviceProperties prop; vkGetPhysicalDeviceProperties(pd, &prop);
+    gpuVendor = prop.vendorID; gpuDevice = prop.deviceID;
     if (prop.apiVersion >= VK_API_VERSION_1_2) vkGetPhysicalDeviceFeatures2(pd, &have);
     float16 = v12.shaderFloat16; v12 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES }; v12.shaderFloat16 = VK_TRUE;
     VkDeviceCreateInfo di{ VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, float16 ? &v12 : nullptr, 0, 1, &qi, 0, nullptr, 5, de, &feat };
@@ -417,6 +445,10 @@ static void initVulkan() {
 
 static uint64_t modifier;
 static std::unique_ptr<Interpolator> ip;
+static std::unique_ptr<RcasPass> rcas;
+static int outputsFor(const Settings& cfg) {
+    return cfg.adaptive || cfg.smooth ? Interpolator::MAXM - 1 : cfg.mult - 1;
+}
 static std::unique_ptr<Escala> up; static uint32_t screenW, screenH, upW, upH; // píxeles de la capa y de la imagen agrandada
 struct Slot { VkCommandBuffer c; VkFence done; };
 static Slot slot[Interpolator::SLOTS];
@@ -434,7 +466,16 @@ static bool visible;
 static int64_t vblank, period, lastAt; // último refresco conocido y su duración
 // En qué punto del refresco (0-1) se entregan los cuadros, y en cuál empieza KWin a componer: lo entregado después sale un refresco más tarde.
 static double phase, cut = 0.5;
-static int lateRun; // cuadros seguidos que llegaron tarde: uno suelto (GPU, KWin) no mueve el corte
+static double lateRun; // cuadros tarde hace poco (se olvidan en 20 a tiempo): uno suelto (GPU, KWin) no mueve el corte; varios salteados, sí
+// Extrapolación y Baja latencia: refrescos que pasan, como mínimo, entre entregar un cuadro y verlo. KWin lo cambia con la carga, así que cada cuadro visto lo corrige en los dos sentidos.
+static DeliveryTrend trend;
+static double lead = 0.3, slow; static int64_t lostAt;
+static void learn(double e) { // e: refrescos que tardó un cuadro en verse; siempre entre lead y lead + 1
+    if (e <= 0 || e > 3) return;
+    if (e < lead) lead = e;
+    else if (e - 1 <= lead) slow = std::max(0.0, slow - 0.05);
+    else if (++slow > 1.5) { lead = e - 1; slow = 0; } // dos tarde casi juntos; uno suelto es un tropiezo
+}
 static int64_t retryAt, retryGap = 2'000'000'000; // cuándo volver a probar si se llega antes del corte
 
 // Si no se llega antes del corte, se entrega bien pasado: sale en el mismo refresco y no baila.
@@ -490,7 +531,10 @@ static void drawLabel(Blit& b, VkImage to) {
     vkCmdCopyBufferToImage(b.c, label.buf, to, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &c);
 }
 
-static struct { int in, shown, lost; double sum, sum2, worst, lat, latMax, late, gpu, buf, comp; int nlat; int64_t t0, prev; uint32_t flags; } st;
+static struct {
+    int us[512], count;
+    int gaps, omitted, replaced, timeouts; // intervalos largos, omisiones propias, imágenes reutilizadas, falta de imagen Vulkan
+    int in, shown, lost; double sum, sum2, worst, lat, latMax, late, gpu, buf, comp; int nlat; int64_t t0, prev; uint32_t flags; } st;
 
 static void report(int64_t t) {
     if (!st.t0) st.t0 = t;
@@ -498,9 +542,30 @@ static void report(int64_t t) {
     double s = (t - st.t0) / 1e9, n = std::max(st.shown, 1), mean = st.sum / n;
     fpsNow = std::lround(st.shown / s);
     if (FILE* f = fopen(cache("fps.tmp").c_str(), "w")) { fprintf(f, "%d FPS\n", fpsNow); fclose(f); rename(cache("fps.tmp").c_str(), cache("fps").c_str()); } // lo enseña el menú
-    if (settings().log) LOG("%.1f -> %.1f fps en pantalla (%d descartados), intervalo %.2f +- %.2f ms, peor %.2f; captura -> pantalla %.1f ms, peor %.1f (llega %.1f, GPU %.1f, cola %.1f, KWin %.1f, entrega %.2f, corte %.2f)%s", st.in / s, st.shown / s, st.lost, mean,
+    // Una instantánea por segundo, ligada al proceso. Los tiempos son de
+    // wp_presentation, no de la cola de envío. Enteros para cualquier locale.
+    if (st.shown && period && s < 1.5) {
+        const auto cfg = settings();
+        if (FILE* f = fopen(cache("ritmo.tmp").c_str(), "w")) {
+            fprintf(f, "{\"pid\":%d,\"stamp\":%lld,\"vendor\":%u,\"device\":%u,"
+                       "\"hz\":%ld,\"input\":%ld,\"output\":%ld,\"latency\":%ld,\"mean\":%ld,"
+                       "\"gaps\":%d,\"lost\":%d,\"omitted\":%d,\"timeouts\":%d,"
+                       "\"mode\":[%u,%u,%d,%d,%d,%d,%d,%d,%d,%d],\"profile\":[%d,%ld,%ld,%ld],\"us\":[",
+                    gamePid, (long long)now(), gpuVendor, gpuDevice, std::lround(1e9 / period),
+                    std::lround(100 * st.in / s), std::lround(100 * st.shown / s),
+                    st.nlat ? std::lround(1000 * st.lat / st.nlat) : -1L, std::lround(1000 * mean),
+                    st.gaps, st.lost, st.omitted, st.timeouts,
+                    W, H, curHdr, cfg.mult, cfg.adaptive, cfg.target, cfg.extrapolate, cfg.lowLatency, cfg.smooth, cfg.scale,
+                    cfg.perf, std::lround(100 * flowScale), std::lround(100 * cfg.ui), std::lround(100 * cfg.sharpen));
+            for (int i = 0; i < st.count; ++i) fprintf(f, "%s%d", i ? "," : "", st.us[i]);
+            fputs("]}\n", f);
+            if (fclose(f) == 0) rename(cache("ritmo.tmp").c_str(), cache("ritmo").c_str());
+        }
+    }
+    if (settings().log) LOG("%.1f -> %.1f fps en pantalla (%d descartados), intervalo %.2f +- %.2f ms, peor %.2f; captura -> pantalla %.1f ms, peor %.1f (llega %.1f, GPU %.1f, cola %.1f, KWin %.1f, entrega %.2f, corte %.2f)%s; huecos %d, omitidos %d, reemplazados %d, timeouts %d", st.in / s, st.shown / s, st.lost, mean,
         std::sqrt(std::max(0.0, st.sum2 / n - mean * mean)), st.worst, st.lat / std::max(st.nlat, 1), st.latMax,
-        st.late / std::max(st.in, 1), st.gpu / std::max(st.in, 1), st.buf / std::max(st.in, 1), st.comp / std::max(st.nlat, 1), phase, cut, st.flags & WP_PRESENTATION_FEEDBACK_KIND_ZERO_COPY ? ", directo" : "");
+        st.late / std::max(st.in, 1), st.gpu / std::max(st.in, 1), st.buf / std::max(st.in, 1), st.comp / std::max(st.nlat, 1), phase, settings().extrapolate || (settings().lowLatency && !settings().smooth) ? 1 - lead : cut, st.flags & WP_PRESENTATION_FEEDBACK_KIND_ZERO_COPY ? ", directo" : "",
+        st.gaps, st.omitted, st.replaced, st.timeouts);
     int64_t p = st.prev; st = {}; st.t0 = t; st.prev = p;
 }
 static void finishBench() {
@@ -552,17 +617,26 @@ static void measure(const Item& it) { // KWin dice cuándo salió de verdad por 
         [](void* d, struct wp_presentation_feedback* p, uint32_t hi, uint32_t lo, uint32_t ns, uint32_t refresh, uint32_t, uint32_t, uint32_t flags) {
             const Sent s = *(Sent*)d; delete (Sent*)d;
             const int64_t t = (int64_t(hi) << 32 | lo) * 1000000000 + ns, pts = s.pts;
+            if (!period || std::abs(period - int64_t(refresh)) > period / 100) trend = {};
             vblank = t; period = refresh;
             const double e = period ? double(t - s.at) / period : 0;
-            if (e > 0 && e < 1) { lateRun = 0; if (early()) cut = std::max(cut, 1 - e); } // llegó a tiempo: el corte es posterior
-            else if (e >= 1 && e < 2) { if (++lateRun >= 2) cut = std::min(cut, 2 - e); } // dos tarde seguidos: el corte es anterior (un tropiezo suelto no lo baja)
+            if (lostAt && period) learn(double(t - lostAt) / period); // el que KWin tiró habría salido con este: también dice dónde está el corte
+            lostAt = 0; learn(e); trend.observe(e);
+            if (e > 0 && e < 1) { lateRun = std::max(0.0, lateRun - 0.05); if (early()) cut = std::max(cut, 1 - e); } // llegó a tiempo: el corte es posterior
+            else if (e >= 1 && e < 2) { if (++lateRun > 1.5) cut = std::min(cut, 2 - e); } // dos tarde casi juntos: el corte es anterior (un tropiezo suelto no lo baja)
             else lateRun = 0;
             // KWin mueve el corte según lo que tarda en componer: un tropiezo suelto no puede costar un refresco para siempre. Cada prueba espera el doble.
             if (early() || phase > 0.7) retryAt = 0;
             else if (!retryAt) retryAt = t + retryGap;
             else if (t > retryAt) { cut = phase + 0.11; lateRun = 0; retryAt = 0; retryGap = std::min<int64_t>(retryGap * 2, 64'000'000'000); }
             double gMs = -1.0;
-            if (st.prev) { double g = (t - st.prev) / 1e6; if (g < 200) { gMs = g; st.shown++; st.sum += g; st.sum2 += g * g; st.worst = std::max(st.worst, g); } }
+            if (st.prev && t > st.prev && t - st.prev < 200'000'000) {
+                const double g = (t - st.prev) / 1e6;
+                gMs = g;
+                if (st.count < 512) st.us[st.count++] = int(std::lround(g * 1000));
+                st.shown++; st.sum += g; st.sum2 += g * g; st.worst = std::max(st.worst, g);
+                if (period && t - st.prev > period * 3 / 2) st.gaps++;
+            }
             const double e2eMs = pts ? (t - pts) / 1e6 : 0.0;
             if (pts) { st.lat += e2eMs; st.comp += (t - s.at) / 1e6; st.latMax = std::max(st.latMax, e2eMs); st.nlat++; }
             if (bench.active()) bench.record(t / 1e6, gMs, s.isReal ? s.realGap : 0.0, s.gpuMs, s.isReal, s.t, s.mult, false, e2eMs);
@@ -571,6 +645,7 @@ static void measure(const Item& it) { // KWin dice cuándo salió de verdad por 
         },
         [](void* d, struct wp_presentation_feedback* p) {
             const Sent s = *(Sent*)d; delete (Sent*)d;
+            if (!lostAt) lostAt = s.at;
             st.lost++;
             if (bench.active()) bench.record(now() / 1e6, 0.0, s.isReal ? s.realGap : 0.0, s.gpuMs, s.isReal, s.t, s.mult, true, 0.0);
             wp_presentation_feedback_destroy(p);
@@ -591,6 +666,10 @@ static int64_t grid(int64_t at) {
     const double p = lane();
     return vblank + std::llround(double(at - vblank) / period - p) * period + int64_t(period * p);
 }
+static SlotClock slots;
+static int64_t slotFor(int64_t ready, double dt) {
+    return slots.next(ready, dt, vblank, period, lead + trend.reserve(), lastAt);
+}
 // Un solo cuadro por refresco. Devuelve 0 si no cabe.
 // El cuadro real (last) aguanta hasta 2 refrescos de espera antes de tirarse: un generado perdido apenas se nota, el real sí.
 static int64_t snap(int64_t at, bool last = false) {
@@ -607,7 +686,7 @@ static void show(const Item& it) {
     Blit& b = ring[turn++ % RING];
     wait(b.done);
     uint32_t i; VkResult r = vkAcquireNextImageKHR(dev, swap, 100'000'000, b.acquired, VK_NULL_HANDLE, &i);
-    if (r == VK_TIMEOUT) { turn--; return; }
+    if (r == VK_TIMEOUT) { turn--; st.timeouts++; return; }
     VK(r);
     begin(b.c);
     transition(f, b.c, screen[i], VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
@@ -615,15 +694,18 @@ static void show(const Item& it) {
         VkImageSubresourceLayers l{ VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
         VkImageCopy c{ l, {}, l, {}, { W, H, 1 } };
         VkImage img = it.img;
+        const auto display = settings();
+        const float sharp = display.sharpen;
         if (up) {
-            VK(up->record(b.c, it.img, &img));
+            VK(up->record(b.c, it.img, it.real, ip->flowFwd(), ip->flowBwd(), ip->hudMask(), &img, sharp));
             VkClearColorValue black{ { 0, 0, 0, 1 } }; VkImageSubresourceRange all{ VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
             vkCmdClearColorImage(b.c, screen[i], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1, &all);
             barrier(f, b.c);
             c.dstOffset = { int32_t(screenW - upW) / 2, int32_t(screenH - upH) / 2, 0 }; c.extent = { upW, upH, 1 };
         }
+        if (rcas && sharp > 0.01f) VK(rcas->record(b.c, img, sharp, &img));
         f.CmdCopyImage(b.c, img, VK_IMAGE_LAYOUT_GENERAL, screen[i], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &c);
-        if ((fpsNow && settings().showFps) || bench.active()) drawLabel(b, screen[i]);
+        if ((fpsNow && display.showFps) || bench.active()) drawLabel(b, screen[i]);
     } else {
         VkClearColorValue zero{}; VkImageSubresourceRange all{ VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
         vkCmdClearColorImage(b.c, screen[i], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &zero, 1, &all);
@@ -640,7 +722,13 @@ static void show(const Item& it) {
     visible = it.img;
 }
 
-static void hide() { plan.clear(); frame = 0; dt = 0; lastAt = 0; lateRun = 0; fpsNow = 0; if (visible) { show({}); unlink(cache("fps").c_str()); } }
+static void hide() {
+    unlink(cache("ritmo").c_str());
+    st = {}; trend = {}; lostAt = 0;
+    plan.clear(); frame = 0; dt = 0; lastAt = 0; lateRun = 0; fpsNow = 0;
+    if (up) up->resetHistory();
+    if (visible) { show({}); unlink(cache("fps").c_str()); }
+}
 
 static void tick() { // muestra lo que ya toca y programa lo siguiente
     while (!plan.empty()) {
@@ -649,6 +737,23 @@ static void tick() { // muestra lo que ya toca y programa lo siguiente
         Item it = plan.front(); plan.pop_front();
         show(it);
     }
+}
+
+// Los blits y el cálculo comparten cola. Si ya toca mostrar un cuadro,
+// encolarlo primero. Atender las siguientes entregas mientras trabaja la GPU.
+static void submitShowing(VkCommandBuffer c, VkFence done) {
+    if (!plan.empty() && plan.front().at <= now()) tick();
+    submit(c, VK_NULL_HANDLE, VK_NULL_HANDLE, done);
+    while (!plan.empty()) {
+        const int64_t w = plan.front().at - now();
+        if (w > 0) {
+            const VkResult r = f.WaitForFences(dev, 1, &done, VK_TRUE, uint64_t(w));
+            VK(r);
+            if (r == VK_SUCCESS) return;
+        }
+        tick();
+    }
+    wait(done);
 }
 
 static void resetPortalView(bool dropOverlay) {
@@ -671,13 +776,12 @@ static void resetPortalView(bool dropOverlay) {
         b = {};
     }
     if (label.buf) dropLabel();
-    up.reset(); ip.reset();
+    rcas.reset(); up.reset(); ip.reset();
     applyTearing(false);
     if (dropOverlay) destroyOverlay();
     restarting = false;
 }
 
-static float flowScale; // con la que se creó ip
 static bool lowLatUsed; // FG_LOW_LATENCY con el que se creó swap
 static void build() {
     if (portalMode && !surf) makePortalOverlay();
@@ -695,7 +799,7 @@ static void build() {
     const Settings cfg = settings();
     lowLatUsed = cfg.lowLatency;
     ip.reset(new Interpolator);
-    VK(ip->init(f, dev, mp, curFmt, W, H, flowScale = cfg.flow, {}, curHdr, float16));
+    VK(ip->init(f, dev, mp, curFmt, W, H, flowScale = cfg.flow, {}, curHdr, float16, outputsFor(cfg)));
     for (auto& s : slot) s = { newCmd(), newFence() };
     for (auto& b : ring) b = { newCmd(), newSem(), newFence() };
     screenW = W; screenH = H;
@@ -708,14 +812,22 @@ static void build() {
         if (fit > 1.01) {
             screenW = std::max(W, tgtW); screenH = std::max(H, tgtH);
             upW = std::min<uint32_t>(std::lround(W * fit), screenW); upH = std::min<uint32_t>(std::lround(H * fit), screenH);
-            const bool quality = scaleUsed == 2 && fit > 1.3 && float16; // la red dobla la imagen: para agrandar poco no compensa
-            if (scaleUsed == 2 && !quality) LOG("FG_Scale: va con «rapido», %s", float16 ? "agranda menos de 1,3 veces" : "la GPU no puede con «calidad»");
+            int upMode = scaleUsed;
+            if (upMode >= 2 && (!float16 || fit <= 1.2)) {
+                LOG("FG_Scale: va con «rapido», %s", float16 ? "agranda menos de 1,2 veces" : "la GPU no admite FP16");
+                upMode = 1;
+            }
             up.reset(new Escala);
-            VK(up->init(f, dev, mp, curFmt, quality, W, H, upW, upH, curHdr));
-            LOG("agranda %ux%u a %ux%u, %s%s", W, H, upW, upH, quality ? "calidad" : "rápido", curHdr == 1 ? ", HDR10" : curHdr == 2 ? ", scRGB" : "");
+            VK(up->init(f, dev, mp, curFmt, upMode, W, H, upW, upH, ip->lumaW(), ip->lumaH(), curHdr, float16));
+            const char* modeName = upMode == 3 ? "híbrido (FGNet+FGTemp)" : upMode == 2 ? "calidad (FGNet)" : "rápido (FSR 1)";
+            LOG("agranda %ux%u a %ux%u, %s%s", W, H, upW, upH, modeName, curHdr == 1 ? ", HDR10" : curHdr == 2 ? ", scRGB" : "");
         } else LOG("FG_Scale: el juego ya llena la pantalla, no hay nada que agrandar. Póngalo en una ventana sin bordes y más pequeña");
     }
     buildLabel();
+    if (!up || !up->includesRcas()) {
+        rcas.reset(new RcasPass);
+        rcas->configure(f, dev, mp, curFmt, up ? upW : W, up ? upH : H, curHdr);
+    }
     begin(slot[0].c); ip->prepare(slot[0].c); if (up) up->prepare(slot[0].c); submit(slot[0].c, VK_NULL_HANDLE, VK_NULL_HANDLE, slot[0].done); wait(slot[0].done);
 
     uint32_t pmN = 0; vkGetPhysicalDeviceSurfacePresentModesKHR(pd, vkSurf, &pmN, nullptr);
@@ -750,7 +862,7 @@ static void build() {
 static void restart() { hide(); arm(restartTimer, 300'000'000); }
 
 static void targetChanged() {
-    if (!layer || !target) return;
+    if (!surf || !target) return;
     if (target->w != homeW || target->hh != homeH || outputOf(*target) != home) { restart(); return; }
     place(); wl_surface_commit(surf);
     if (!inFront(*target) && swap) hide();
@@ -787,7 +899,8 @@ static VkImage import(pw_buffer* b) { // la primera vez que llega cada búfer
 static void onFrame(pw_buffer* b) {
     const Settings cfg = settings();
     pollBenchTrigger(cfg);
-    if (cfg.flow != flowScale || cfg.scale != scaleUsed || cfg.lowLatency != lowLatUsed) { if (!restarting) { restarting = true; restart(); } return; }
+    if (!ip || restarting) return;
+    if (outputsFor(cfg) > ip->outputs() || cfg.flow != flowScale || cfg.scale != scaleUsed || cfg.lowLatency != lowLatUsed) { restarting = true; restart(); return; }
     auto h = (spa_meta_header*)spa_buffer_find_meta_data(b->buffer, SPA_META_Header, sizeof(spa_meta_header));
     const int64_t pts = h && h->pts > 0 ? h->pts : now();
     const double gap = double(pts - lastPts);
@@ -801,13 +914,16 @@ static void onFrame(pw_buffer* b) {
     const int M = steady ? chosen : 1, s = frame++ % Interpolator::SLOTS;
     st.in++;
     // Si el juego pasa de lento a rápido aún puede quedar en cola algo de este hueco, que se va a reescribir.
-    auto mine = [&](const Item& i) { bool m = i.img == ip->real(s); for (int k = 1; k < Interpolator::MAXM; k++) m |= i.img == ip->generated(s, k); return m; };
+    auto mine = [&](const Item& i) { bool m = i.img == ip->real(s); for (int k = 1; k <= ip->outputs(); k++) m |= i.img == ip->generated(s, k); return m; };
     const size_t beforePlan = plan.size();
     plan.erase(std::remove_if(plan.begin(), plan.end(), mine), plan.end());
 
     const int64_t t0 = now(); st.late += (t0 - pts) / 1e6;
     // Si se borraron cuadros futuros de este hueco, lastAt no puede quedar apuntando a un cuadro que ya no existe en plan.
-    if (plan.size() != beforePlan) lastAt = plan.empty() ? std::min(lastAt, t0) : plan.back().at;
+    if (plan.size() != beforePlan) {
+        st.replaced += int(beforePlan - plan.size());
+        lastAt = plan.empty() ? std::min(lastAt, t0) : plan.back().at;
+    }
     pollfd p{ (int)b->buffer->datas[0].fd, POLLIN, 0 }; poll(&p, 1, 100); // KWin puede no haber terminado de dibujarlo
     VkImage src = import(b);
     VkCommandBuffer c = slot[s].c;
@@ -831,34 +947,42 @@ static void onFrame(pw_buffer* b) {
     // Entre dos imágenes van refrescos enteros, y cada generado se calcula para el instante en que se verá: a 60 fps x2 en 180 Hz son 1 y 2 refrescos, y toca a 2/3 del camino.
     const double step = M == 1 ? 0 : period ? std::max(1.0, std::floor(dt / M / period + 0.05)) * period : dt / M;
     static const int64_t birth = pts; static Smoother flow; static double lat; Smoother::Out o[Smoother::MAX]; int n = 0;
-    const bool extrap = cfg.extrapolate && M > 1;
+    const bool extrap = cfg.extrapolate && !fill && M > 1;
     const bool smooth = !extrap && (cfg.smooth || fill) && M > 1;
     const bool lowLat = !extrap && !smooth && cfg.lowLatency && M > 1 && dt > 0;
     const double llStep = !lowLat ? step : period ? std::max(1.0, std::round(step * 0.65 / period)) * period : step * 0.65; // separación entre cuadros en pantalla
     const double realGapMs = steady ? (gap / 1e6) : 0.0;
+    // No arrastrar la fase al recuperar el foco o al cambiar de modo/pantalla.
+    static int64_t previousPeriod;
+    static bool wasExtrap;
+    static int previousM;
+    if (!steady || !period || std::abs(period - previousPeriod) > period / 100 ||
+        (M != previousM && (!cfg.adaptive || previousM <= 1 || M <= 1)) ||
+        extrap != wasExtrap || (!extrap && !lowLat)) { slots = {}; trend = {}; }
+    previousPeriod = period; wasExtrap = extrap; previousM = M;
     if (extrap) {
-        // Extrapolación: termina la copia primero, muestra el cuadro real al instante (k = 0, t = 1.0f) y programa M-1 extrapolados (t > 1) después.
+        // Extrapolación: termina la copia primero, muestra el cuadro real cuanto antes (k = 0, t = 1.0f) y programa M-1 extrapolados (t > 1) después.
+        // Cada cuadro tiene su refresco (slotFor): sin eso, el que cae junto al corte de KWin unas veces entra y otras no, y KWin tira uno de cada par.
         flow.live = false;
-        submit(c, VK_NULL_HANDLE, VK_NULL_HANDLE, slot[s].done);
-        wait(slot[s].done);
+        submitShowing(c, slot[s].done);
         const int64_t tCopy = now();
-        plan.clear();
-        lastAt = tCopy;
-        show({ ip->real(s), tCopy, pts, true, 1.0f, M, realGapMs, 0.0 });
+        aim(tCopy);
+        const int64_t safe = period ? slotFor(tCopy, dt) : tCopy, shown = std::max(tCopy, safe);
+        const bool direct = shown <= tCopy;
+        // El real puede llegar antes del refresco del último generado: ese aún sale; los que pisarían su refresco, no.
+        while (!plan.empty() && (direct || plan.back().at > shown - period / 2)) { plan.pop_back(); st.omitted++; }
+        if (direct) show({ ip->real(s), shown, pts, true, 1.0f, M, realGapMs, 0.0 });
+        else plan.push_back({ ip->real(s), shown, pts, true, 1.0f, M, realGapMs, 0.0 });
         float tEx[Smoother::MAX];
         for (int k = 1; k < M; k++) tEx[k - 1] = 1.0f + float(k) / M;
         begin(c);
         ip->record(c, s, M - 1, tEx, cfg.perf, 2 * cfg.ui);
-        submit(c, VK_NULL_HANDLE, VK_NULL_HANDLE, slot[s].done);
-        wait(slot[s].done);
+        submitShowing(c, slot[s].done);
         const int64_t t = now(); const double frameGpuMs = (t - t0) / 1e6; st.gpu += frameGpuMs;
-        aim(t);
         lat += ((t - pts) / 1e6 - lat) * (lat == 0 ? 1 : (t - pts) / 1e6 > lat ? 0.3 : 0.05);
-        for (int k = 1; k < M; k++) {
-            // Refrescos enteros desde su real, no por la rejilla: el real no pasa por ella y, a medio refresco del generado, KWin junta los dos y tira uno.
-            plan.push_back({ ip->generated(s, k), lastAt = tCopy + int64_t(step * k), pts, false, tEx[k - 1], M, 0.0, frameGpuMs });
-        }
-        base = tCopy;
+        // Refrescos enteros desde el punto seguro de su real, no desde el real: si este salió pegado al corte, el generado también caería ahí.
+        for (int k = 1; k < M; k++) plan.push_back({ ip->generated(s, k), safe + int64_t(step * k), pts, false, tEx[k - 1], M, 0.0, frameGpuMs });
+        base = safe; lastAt = plan.back().at;
         st.buf += (plan.empty() ? 0 : plan.back().at - t) / 1e6;
         tick();
         return;
@@ -874,8 +998,7 @@ static void onFrame(pw_buffer* b) {
         // En baja latencia llStep acerca los generados al real (0,65 del reparto, a refrescos enteros) y calcula cada t para su instante real en pantalla.
         ip->record(c, s, M, cfg.perf, 2 * cfg.ui, genStepRatio);
     }
-    submit(c, VK_NULL_HANDLE, VK_NULL_HANDLE, slot[s].done);
-    wait(slot[s].done);
+    submitShowing(c, slot[s].done);
     const int64_t t = now(); const double frameGpuMs = (t - t0) / 1e6; st.gpu += frameGpuMs;
     aim(t);
     lat += ((t - pts) / 1e6 - lat) * (lat == 0 ? 1 : (t - pts) / 1e6 > lat ? 0.3 : 0.05);
@@ -890,18 +1013,18 @@ static void onFrame(pw_buffer* b) {
         return;
     }
     if (lowLat) {
-        // Baja latencia: sin retención artificial de base ni espera a la rejilla lane(); se entrega al instante en cuanto hay un refresco libre
-        // y el resto va a refrescos enteros desde el anterior (como en extrapolación), evitando que KWin junte dos cuadros si la fase deriva.
-        const int64_t gapMin = period ? period : int64_t(llStep);
-        int64_t cur = lastAt && t < lastAt + gapMin ? lastAt + gapMin : t;
-        bool pushed = false;
+        // Baja latencia: el primero en cuanto está listo, en el punto seguro de su refresco (slotFor, como en Extrapolación), y el resto a refrescos enteros.
+        // Entregar en el instante crudo caía a veces junto al corte de KWin, que tiraba uno de cada par.
+        const int64_t safe = period ? slotFor(t, dt) : t, gapMin = period ? period : int64_t(llStep);
         for (int k = 1; k <= M; k++) {
-            const int64_t at = pushed ? cur + int64_t(llStep) : cur;
-            const int64_t limit = t + int64_t(llStep * (k - 1)) + (period ? period * (k == M ? 2 : 3) / (k == M ? 1 : 2) : int64_t(dt));
-            if (at > limit) continue; // el juego va más rápido que los refrescos disponibles: saltar generado antes que acumular cola
+            int64_t at = safe + int64_t(llStep * (k - 1));
+            if (at < lastAt + gapMin / 2) {
+                if (k < M) { st.omitted++; continue; } // más cuadros que refrescos
+                at = lastAt + gapMin;
+            }
+            if (at > t + int64_t(llStep * (k - 1)) + 2 * gapMin) { st.omitted++; continue; } // nunca acumular cola
             const float tk = k == M ? 1.0f : float(1.0 - (M - k) * genStepRatio);
-            plan.push_back({ k < M ? ip->generated(s, k) : ip->real(s), lastAt = cur = at, pts, k == M, tk, M, k == M ? realGapMs : 0.0, frameGpuMs });
-            pushed = true;
+            plan.push_back({ k < M ? ip->generated(s, k) : ip->real(s), lastAt = at, pts, k == M, tk, M, k == M ? realGapMs : 0.0, frameGpuMs });
         }
         base = t;
         st.buf += (plan.empty() ? 0 : plan.back().at - t) / 1e6;
@@ -917,11 +1040,12 @@ static void onFrame(pw_buffer* b) {
     int64_t first = 0;
     for (int k = 1; k <= M; k++) {
         const int64_t at = base + int64_t(step * (k - 1));
-        if (hurry && k < M && at < lastAt + period * 3 / 4) continue;
+        if (hurry && k < M && at < lastAt + period * 3 / 4) { st.omitted++; continue; }
         const int64_t a = M > 1 ? snap(at, k == M) : at;
         if (!first) first = a;
         const float tk = k == M ? 1.0f : float(1.0 - (M - k) * (M > 1 ? (1.0 / M) : 0.0));
         if (a) plan.push_back({ k < M ? ip->generated(s, k) : ip->real(s), a, pts, k == M, tk, M, k == M ? realGapMs : 0.0, frameGpuMs });
+        else st.omitted++;
     }
     spare = M > 1 && period && first - t > period * (0.95 + lane() - phase) ? spare + 1 : 0;
     st.buf += (plan.empty() ? 0 : plan.back().at - t) / 1e6;
@@ -1550,6 +1674,11 @@ static void waitForPortal(int game) {
 int main(int argc, char** argv) { // sin argumentos: el atajo; «--juego PID»: lo pone el lanzador; un uuid: la ventana al reiniciarse
     const int game = argc == 3 && !strcmp(argv[1], "--juego") ? atoi(argv[2]) : 0;
     gamePid = game;
+    // Al cambiar flujo o capacidad, execl vuelve con el UUID de la ventana.
+    // Mantener la identidad para telemetría sin repetir waitFor ni el fork.
+    if (argc == 2) {
+        if (const char* pid = getenv("FREEGENERATION_RESTART_PID")) gamePid = atoi(pid);
+    }
     if (game < 0 || (argc > 2 && !game)) die("no se llama a mano: use freegeneration");
     if (argc == 1) toggleInside();
     while (argc != 2) { // este proceso solo espera: devuelve FreeSync acabe como acabe el otro, incluso con kill -9
@@ -1560,6 +1689,7 @@ int main(int argc, char** argv) { // sin argumentos: el atajo; «--juego PID»: 
             int r = 0; while (waitpid(child, &r, 0) < 0 && errno == EINTR) {}
             if (WIFEXITED(r) && WEXITSTATUS(r) == STOPPED) return 0; // FreeSync lo devuelve el que se está parando
             unlink(cache("fps").c_str());
+            unlink(cache("ritmo").c_str());
             freesyncRestore();
             if (game && WIFEXITED(r) && !WEXITSTATUS(r)) continue; // el juego cerró esa ventana: a por la siguiente. Con el atajo muere por señal y no vuelve
             return WIFEXITED(r) ? WEXITSTATUS(r) : 1;
@@ -1619,6 +1749,7 @@ int main(int argc, char** argv) { // sin argumentos: el atajo; «--juego PID»: 
         if (outputOf(*target) != home) freesyncRestore(); // si se mudó de pantalla, no dejar FreeSync apagado en la anterior
         finishBench();
         char self[4096] = {}; if (readlink("/proc/self/exe", self, sizeof self - 1) < 0) exit(1);
+        if (gamePid > 0) setenv("FREEGENERATION_RESTART_PID", std::to_string(gamePid).c_str(), 1);
         execl(self, args[0], target->uuid.c_str(), nullptr); exit(1);
     }, nullptr);
     initVulkan();

@@ -25,7 +25,7 @@ l ./freegeneration FG_Log=1 > "$t/o"; es "ajuste como argumento" "$(ahora) $(tes
 es "ajuste como argumento no crea perfil" "$(ls "$t/.config/freegeneration/perfiles" 2>/dev/null | grep -c 'FG_LOG')" 0
 l env -u FOO ./freegeneration sh -c 'echo "${FREEGENERATION_CLAVE:-vacio}"' > "$t/o"; es "exporta FREEGENERATION_CLAVE" "$(cat "$t/o")" "sh"
 rm -f "$F"
-for v in no=0 rapido=1 Rápido=1 calidad=2 2=2; do l "FG_Scale=${v%=*}" ./freegeneration; es "FG_Scale ${v%=*}" "$(ahora)" "FG_SCALE=${v#*=}"; done; l ./freegeneration true
+for v in no=0 rapido=1 Rápido=1 calidad=2 fgnet=2 maximo=3 máximo=3 hibrido=3 híbrido=3 2=2 3=3; do l "FG_Scale=${v%=*}" ./freegeneration; es "FG_Scale ${v%=*}" "$(ahora)" "FG_SCALE=${v#*=}"; done; l ./freegeneration true
 l ./freegeneration > "$t/o"; es "enseña de serie" "$(tail -n1 "$t/o")" "Ahora: todo de serie"
 rm -f "$t/avisos"; l FG_Multiplier=9 FG_Perf=true FG_Flow_Scale=.5 ./freegeneration echo 'dos  espacios' > "$t/o"
 sleep 0.2; es "con errata, el juego abre" "$r $(cat "$t/o") $(ahora)" "0 dos  espacios FG_FLOW_SCALE=.5 FG_PERFORMANCE=1"; es avisa "$(grep -c FG_Multiplier=9 "$t/avisos")" 1
@@ -173,15 +173,15 @@ put(); assert feet() == normal
 def items(i):  # lo que crea un Repeater no sale en findChildren
     yield i
     for c in i.childItems(): yield from items(c)
-def click(name):
-    item = next(c for c in items(win.contentItem()) if c.isVisible() and c.property("text") == name and c.metaObject().indexOfSignal("clicked()") >= 0)
+def click(name, root=None):
+    item = next(c for c in items(root or win.contentItem()) if c.isVisible() and c.property("text") == name and c.metaObject().indexOfSignal("clicked()") >= 0)
     QTest.mouseClick(win, Qt.MouseButton.LeftButton, pos=item.mapToScene(QPointF(item.width() / 2, item.height() / 2)).toPoint())
 assert b.seen == "limpio" and "en línea" in b.why  # que no se encuentre anticheat no promete nada
 click("Dentro del juego"); assert b.p["FG_INSIDE"] == 1; b.store(); assert v.load("42")["FG_INSIDE"] == "1"
 click("Dentro del juego"); click("Gastar menos GPU"); assert b.p["FG_INSIDE"] == 0 and b.p["FG_PERFORMANCE"] == 0; b.store(); assert v.load("42")["FG_INSIDE"] == "0"
 click("Suavizar (más retraso)"); assert b.p["FG_SMOOTH"] == 1
 click("+"); assert b.p["FG_FPS_LIMIT"] == 51
-more = win.findChild(QObject, "more"); more.open(); QTest.qWait(400); click("Calidad"); assert b.p["FG_SCALE"] == 2; click("No"); assert b.p["FG_SCALE"] == 0; click("Rápido"); b.store(); assert v.load("42")["FG_SCALE"] == "1"; more.close(); QTest.qWait(400)
+more = win.findChild(QObject, "more"); more.open(); QTest.qWait(400); click("Calidad", more.property("contentItem")); assert b.p["FG_SCALE"] == 2; click("Híbrido", more.property("contentItem")); assert b.p["FG_SCALE"] == 3; click("No"); assert b.p["FG_SCALE"] == 0; click("Rápido"); b.store(); assert v.load("42")["FG_SCALE"] == "1"; more.close(); QTest.qWait(400)
 click("Maximizar"); assert win.visibility() == v.QWindow.Visibility.Maximized; click("Restaurar"); assert win.visibility() == v.QWindow.Visibility.Windowed  # sin barra de título, los botones son suyos
 b.set("FG_FLOW_SCALE", 0.3); b.set("FG_MULTIPLIER", 4); b.pick(1)  # cambiar de juego guarda lo pendiente
 p = v.load("42"); assert p["FG_FLOW_SCALE"] == "0.3" and p["FG_MULTIPLIER"] == "4" and p["FG_LOG"] == "1" and p["FG_FPS_LIMIT"] == "51" and p["FG_SMOOTH"] == "1", p
@@ -198,9 +198,9 @@ b.setScreenHz(144); assert b.rate["real"] == int(144 * 0.98 / 2) and b.rate["sho
 b.set("FG_MULTIPLIER", 4); b.set("FG_FPS_LIMIT", hz // 2); r = b.rate; assert (r["real"], r["shown"]) == (hz // 4, hz // 4 * 4) and "frena" in r["note"], r  # nunca promete más que la pantalla
 b.set("FG_SMOOTH", 1); r = b.rate; assert (r["real"], r["shown"]) == (hz // 2, hz) and r["note"] and "frena" not in r["note"], r
 b.forget(); (v.PROFILES / "42").write_text("FG_MULTIPLIER=dos\nFG_FPS_LIMIT=auto\n\nbasura\n"); b.pick(0); assert b.p["FG_MULTIPLIER"] == 2 and b.p["FG_FPS_LIMIT"] == 0
-(v.PROFILES / "42").write_text("FG_INSIDE=solo\nFG_SCALE=calidad\nFG_PERFORMANCE=true\nFG_FLOW_SCALE=0,75\n"); b.pick(0)
-assert b.p["FG_INSIDE"] == 1 and b.p["FG_SCALE"] == 2 and b.p["FG_PERFORMANCE"] == 1 and b.p["FG_FLOW_SCALE"] == 0.75, b.p
-b.set("FG_SMOOTH", 1); b.store(); assert v.load("42")["FG_INSIDE"] == "solo" and v.load("42")["FG_SCALE"] == "2"  # preserva «solo»
+(v.PROFILES / "42").write_text("FG_INSIDE=solo\nFG_SCALE=hibrido\nFG_PERFORMANCE=true\nFG_FLOW_SCALE=0,75\n"); b.pick(0)
+assert b.p["FG_INSIDE"] == 1 and b.p["FG_SCALE"] == 3 and b.p["FG_PERFORMANCE"] == 1 and b.p["FG_FLOW_SCALE"] == 0.75, b.p
+b.set("FG_SMOOTH", 1); b.store(); assert v.load("42")["FG_INSIDE"] == "solo" and v.load("42")["FG_SCALE"] == "3"  # preserva «solo»
 b.set("FG_INSIDE", 0); b.store(); assert v.load("42")["FG_INSIDE"] == "0"
 # FG_SHARPEN: 0-1 con dos decimales; apagado y sin tocar no ensucia el perfil
 assert b.p["FG_SHARPEN"] == 0 and "FG_SHARPEN" not in v.load("42") and b.values()["FG_SHARPEN"] == "0.0"
@@ -260,11 +260,14 @@ b.set("FG_EXTRAPOLATE", 1); b.set("FG_INSIDE", 1); b.set("FG_ADAPTIVE", 0); QTes
 lost, seen = explained(hud); assert not lost, lost
 b.set("FG_ADAPTIVE", 2); QTest.qWait(200); lost, more_seen = explained(hud); assert not lost, lost; seen |= more_seen
 def sharp(root, top=None): return [i for i in items(top or root.contentItem()) if i.property("key") == "FG_SHARPEN"]
-for inside in (0, 1):  # Nitidez: gris y bloqueada por fuera, libre por dentro; su explicación sale en las dos ventanas
+for page in (2, 1):
+    hud.setProperty("page", page); QTest.qWait(200)
+    lost, more_seen = explained(hud); assert not lost, lost; seen |= more_seen
+for inside in (0, 1):  # RCAS disponible en ambos modos
     b.set("FG_INSIDE", inside); QTest.qWait(200)
-    s = sharp(hud); assert len(s) == 1 and s[0].isEnabled() == bool(inside) and (dim(s[0]) < 1) == (not inside), ("hud", inside, s)
+    s = sharp(hud); assert len(s) == 1 and s[0].isEnabled() and dim(s[0]) == 1, ("hud", inside, s)
     lost, more_seen = explained(hud, s[0]); assert not lost and "FG_SHARPEN" in more_seen, (lost, more_seen); seen |= more_seen
-    more.open(); QTest.qWait(400); s = sharp(win, more.property("contentItem")); assert len(s) == 1 and s[0].isEnabled() == bool(inside) and (dim(s[0]) < 1) == (not inside), ("ventana", inside, s)
+    more.open(); QTest.qWait(400); s = sharp(win, more.property("contentItem")); assert len(s) == 1 and s[0].isEnabled() and dim(s[0]) == 1, ("ventana", inside, s)
     lost, more_seen = explained(win, s[0]); more.close(); QTest.qWait(400); assert not lost and "FG_SHARPEN" in more_seen, (lost, more_seen); seen |= more_seen
 lost, more_seen = explained(win); assert not lost, lost; seen |= more_seen
 more.open(); QTest.qWait(400); lost, more_seen = explained(win, more.property("contentItem")); more.close(); QTest.qWait(400)
@@ -451,6 +454,8 @@ void fill(double fps, double goal, double jit, double refresh) {
 int main() {
     for (double fps : { 50, 60, 88, 100, 134, 150, 165 }) { fill(fps, 176.4, 0, 0); fill(fps, 176.4, 0.1, 0); fill(fps, 176.4, 0, 1000 / 180.0); }
     fill(134, 141, 0.05, 0);
+    const double hz180 = 1000 / 180.0;
+    assert(lowLatencyGap(hz180, hz180) == hz180 && lowLatencyGap(1000 / 90.0, hz180) > hz180 && lowLatencyGap(1000 / 90.0, hz180) < 1000 / 90.0 && lowLatencyGap(4, hz180) == 4 && lowLatencyGap(10, 0) == 6.7); // baja latencia en Windows
     assert(!fillGaps(1, true) && fillGaps(1.1, false) && fillGaps(1.03, true) && !fillGaps(1.03, false));
     for (int M = 2; M <= 4; M++) for (double base : { 8.0, 12.5, 16.7, 25.0 }) {
         assert(smooth(base, 0, 0, M, 0) < base / M * 1.01);                    // parejo sigue parejo
@@ -509,4 +514,5 @@ int main() {
 C
 l FG_Multiplier=3 FG_Flow_Scale=0.25 FG_Performance=1 FG_UI_Threshold=0 FG_Adaptive_FG=true FG_Target_FPS=141 FG_FreeSync=0 FG_FPS_Limit=72 FG_Smooth=1 FG_Log=1 ./freegeneration
 c++ -std=c++17 -Wall -Wextra -I.. "$t/p.cpp" -o "$t/p" && HOME="$t" "$t/p" || mal=1
+c++ -std=c++17 -Wall -Wextra test_pacing.cpp -o "$t/ritmo" && "$t/ritmo" || mal=1
 [ $mal = 0 ] && echo Bien || exit 1

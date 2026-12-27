@@ -25,11 +25,25 @@ foreach(e Median Layers)
   list(APPEND spv ${o})
 endforeach()
 include_directories(${CMAKE_CURRENT_BINARY_DIR})
-foreach(e Easu Rcas CunnyLuma Cunny0 Cunny1 Cunny2 Cunny3 Cunny4 CunnyUneH CunnyUneV) # escaladores, solo por fuera
+foreach(e Easu Rcas) # FSR 1 (MIT); Rcas.h también lo usa rcas_vk.h con el símbolo spvRcas
   set(o ${CMAKE_CURRENT_BINARY_DIR}/${e}.h)
   set(x ${CMAKE_CURRENT_SOURCE_DIR}/escala/${e}.comp)
   add_custom_command(OUTPUT ${o} DEPENDS ${x} escala/ffx_a.h escala/ffx_fsr1.h VERBATIM COMMAND ${GLSLANG} --quiet --target-env vulkan1.2 -V -S comp --vn spv${e} ${x} -o ${o})
   list(APPEND escala ${o})
+endforeach()
+foreach(e fgnet_down_h fgnet_down_v fgnet_rcas) # FGNet v2 auxiliares (MIT)
+  set(o ${CMAKE_CURRENT_BINARY_DIR}/${e}.h)
+  set(x ${CMAKE_CURRENT_SOURCE_DIR}/escala/${e}.comp)
+  add_custom_command(OUTPUT ${o} DEPENDS ${x} VERBATIM COMMAND ${GLSLANG} --quiet --target-env vulkan1.2 -V -S comp --vn spv_${e}_fp32 ${x} -o ${o})
+  list(APPEND escala ${o})
+endforeach()
+foreach(e fgnet_p1 fgnet_p2 fgnet_p3 fgnet_p4_2x fgnet_p4_y2x fgtemp_spatial fgtemp_accum fgtemp_rcas)
+  set(x ${CMAKE_CURRENT_SOURCE_DIR}/escala/${e}.comp)
+  set(o32 ${CMAKE_CURRENT_BINARY_DIR}/${e}_fp32.h)
+  set(o16 ${CMAKE_CURRENT_BINARY_DIR}/${e}_fp16.h)
+  add_custom_command(OUTPUT ${o32} DEPENDS ${x} VERBATIM COMMAND ${GLSLANG} --quiet --target-env vulkan1.2 -V -S comp --vn spv_${e}_fp32 ${x} -o ${o32})
+  add_custom_command(OUTPUT ${o16} DEPENDS ${x} VERBATIM COMMAND ${GLSLANG} --quiet --target-env vulkan1.2 -DFG_FP16 -V -S comp --vn spv_${e}_fp16 ${x} -o ${o16})
+  list(APPEND escala ${o32} ${o16})
 endforeach()
 
 set(hud_spv ${CMAKE_CURRENT_BINARY_DIR}/HudOverlay.h)
@@ -39,7 +53,7 @@ add_custom_command(OUTPUT ${hud_spv} DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/hud.com
 add_library(freegeneration_capa MODULE layer.cpp ${spv} ${hud_spv} ${CMAKE_CURRENT_BINARY_DIR}/Rcas.h)
 # Sin -static-libgcc: Wine mata hilos con pthread_exit y dos copias del desenrollador acaban en abort() al cerrar el juego.
 target_link_libraries(freegeneration_capa PRIVATE Vulkan::Headers Threads::Threads -static-libstdc++ -Wl,--no-undefined -Wl,--exclude-libs,ALL)
-add_executable(video video.cpp ${spv})
+add_executable(video video.cpp ${spv} ${CMAKE_CURRENT_BINARY_DIR}/Rcas.h)
 target_link_libraries(video PRIVATE Vulkan::Vulkan)
 add_dependencies(video freegeneration_capa) # con make -j, los dos generarían los mismos .h a la vez
 
@@ -48,7 +62,7 @@ find_package(PkgConfig REQUIRED)
 pkg_check_modules(PW REQUIRED IMPORTED_TARGET libpipewire-0.3 wayland-client libdrm dbus-1)
 pkg_get_variable(WP wayland-protocols pkgdatadir)
 set(P ${CMAKE_CURRENT_SOURCE_DIR}/protocolos)
-foreach(x zkde-screencast=${P}/zkde-screencast-unstable-v1.xml plasma-window=${P}/plasma-window-management.xml layer-shell=${P}/wlr-layer-shell-unstable-v1.xml
+foreach(x zkde-screencast=${P}/zkde-screencast-unstable-v1.xml plasma-window=${P}/plasma-window-management.xml plasma-shell=${P}/plasma-shell.xml layer-shell=${P}/wlr-layer-shell-unstable-v1.xml
           color-management=${P}/color-management-v1.xml tearing-control=${P}/tearing-control-v1.xml
           xdg-shell=${WP}/stable/xdg-shell/xdg-shell.xml xdg-output=${WP}/unstable/xdg-output/xdg-output-unstable-v1.xml
           viewporter=${WP}/stable/viewporter/viewporter.xml presentation-time=${WP}/stable/presentation-time/presentation-time.xml)

@@ -18,7 +18,7 @@ struct Settings {
     float flow = 0.5f;      // resolución del flujo óptico respecto al juego: 0,25 a 1
     bool perf = false;      // más barato, algo peor
     float ui = 0.5f;        // protección del HUD: 0 nada, 1 máxima
-    int scale = 0;                         // solo Linux por fuera: 0 no, 1 rápido (FSR 1), 2 calidad (CuNNy)
+    int scale = 0;                         // 0 no, 1 rápido (FSR 1 / Lanczos3), 2 calidad (FGNet), 3 máximo (Híbrido: FGNet + FGTemp)
     int adaptive = 0;       // 1: elige el multiplicador entero que más se acerca al objetivo. 2 (solo Linux): el juego va suelto y solo se generan los cuadros que faltan
     int target = 0;         // objetivo de adaptive, en fps; 0 = los Hz de la pantalla
     int limit = 0;          // fps del juego, sin contar los generados; 0 = automático. Solo lo aplica la capa de Linux
@@ -49,7 +49,7 @@ struct Settings {
         else if (is("FG_SMOOTH", 0, 1, true)) smooth = v;
         else if (is("FG_LOW_LATENCY", 0, 1, true)) lowLatency = v;
         else if (is("FG_EXTRAPOLATE", 0, 1, true)) extrapolate = v;
-        else if (is("FG_SCALE", 0, 2, true)) scale = (int)v;
+        else if (is("FG_SCALE", 0, 3, true)) scale = (int)v;
         else if (is("FG_SHOW_FPS", 0, 1, true)) showFps = v;
         else if (is("FG_SHARPEN", 0, 1, false)) sharpen = v;
         else if (is("FG_LOG", 0, 1, true)) log = v;
@@ -72,6 +72,9 @@ inline int adaptiveMultiplier(double ratio, int current) {
 
 // FG_Adaptive=2: ¿le faltan cuadros al juego para llegar al objetivo? Con margen, para no entrar y salir cuando va justo.
 inline bool fillGaps(double ratio, bool on) { return ratio > (on ? 1.02 : 1.05); }
+
+// FG_Low_Latency en Windows: separación entre cuadros. Más corta, pero nunca menos de un refresco (caerían dos en el mismo y uno se perdería) ni más que el paso normal.
+inline double lowLatencyGap(double step, double refresh) { return std::min(step, std::max(step * 0.67, refresh)); }
 
 // FG_Smooth: las imágenes salen a paso fijo aunque los cuadros del juego lleguen a destiempo, y cada una se calcula para el instante en que se verá.
 // Todo en ms, con el origen que quiera quien llama.

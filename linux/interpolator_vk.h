@@ -76,7 +76,9 @@ private:
     VkPipeline pipe[SHADERS] = {};
     VkSampler smp = VK_NULL_HANDLE;
     VkDescriptorPool pool = VK_NULL_HANDLE;
+    VkDeviceSize allocated = 0;
     VkDeviceMemory mem = VK_NULL_HANDLE;
+    int capacity = MAXM - 1, history = 0;
     Tex color[SLOTS], out[SLOTS][MAXM - 1], hud, layers;
     std::vector<Level> lv;
     std::vector<Tex*> all;
@@ -140,7 +142,8 @@ public:
     // hdr: 0 = SDR, 1 = HDR10, 2 = scRGB (HDR en fg.hlsl).
     // useFp16: usa variantes SPIR-V con OpCapability Float16 en los pases ALU pesados (requiere shaderFloat16).
     VkResult init(const DevFns& fns, VkDevice device, const VkPhysicalDeviceMemoryProperties& mp, VkFormat fmt, uint32_t w, uint32_t h, float flowScale,
-                  const std::vector<uint32_t>& writers = {}, uint32_t hdr = 0, bool useFp16 = false) {
+                  const std::vector<uint32_t>& writers = {}, uint32_t hdr = 0, bool useFp16 = false, int outputs = MAXM - 1) {
+        capacity = std::clamp(outputs, 0, MAXM - 1);
         f = &fns; dev = device;
         VkSamplerCreateInfo si{ VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO };
         si.magFilter = si.minFilter = VK_FILTER_LINEAR;
@@ -187,7 +190,7 @@ public:
         const VkImageUsageFlags cp = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
         for (int s = 0; s < SLOTS; s++) {
             FG_VK(make(color[s], w, h, fmt, VK_IMAGE_USAGE_SAMPLED_BIT | cp, writers));
-            for (auto& o : out[s]) FG_VK(make(o, w, h, fmt, rw | cp));
+            for (int k = 0; k < capacity; k++) FG_VK(make(out[s][k], w, h, fmt, rw | cp));
         }
         FG_VK(make(hud, w, h, VK_FORMAT_R16_SFLOAT, rw));
         uint32_t lw = std::max(16u, (uint32_t)(w * flowScale)), lh = std::max(16u, (uint32_t)(h * flowScale));
@@ -211,13 +214,14 @@ public:
         if (!bits) return VK_ERROR_FEATURE_NOT_PRESENT;
         VkMemoryAllocateInfo mi{ VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, total, memoryType(mp, bits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) };
         FG_VK(f->AllocateMemory(dev, &mi, nullptr, &mem));
+        allocated = total;
         for (size_t i = 0; i < all.size(); i++) {
             FG_VK(f->BindImageMemory(dev, all[i]->i, mem, at[i]));
             VkImageViewCreateInfo vi{ VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, nullptr, 0, all[i]->i, VK_IMAGE_VIEW_TYPE_2D, all[i]->f, {}, { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 } };
             FG_VK(f->CreateImageView(dev, &vi, nullptr, &all[i]->v));
         }
 
-        const uint32_t sets = SLOTS * ((uint32_t)lv.size() * 5 + 7 + MAXM - 1);
+        const uint32_t sets = SLOTS * ((uint32_t)lv.size() * 5 + 7 + capacity);
         VkDescriptorPoolSize ps[] = { { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, sets * 6 }, { VK_DESCRIPTOR_TYPE_SAMPLER, sets }, { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, sets } };
         VkDescriptorPoolCreateInfo di{ VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0, sets, 3, ps };
         FG_VK(f->CreateDescriptorPool(dev, &di, nullptr, &pool));
@@ -235,10 +239,10 @@ public:
             const Consts full{ (float)w, (float)h, (float)lv[0].luma[0].w, (float)lv[0].luma[0].h };
             Tex* prev = &color[(s + SLOTS - 1) % SLOTS];
             flow[s].emplace_back();
-            FG_VK(pass(flow[s].back(), HUD, full, true, hud, { prev, &color[s], &lv[0].flow[0], &lv[0].flow[1] }));
+            FG_VK(pass(flow[s].back(), HUD, full, true, hud, { prev, &color[s], &lv[0].flow[0], &lv[0].flow[1], nullptr, &color[(s + SLOTS - 2) % SLOTS] }));
             flow[s].emplace_back();
             FG_VK(pass(flow[s].back(), LAYERS, { (float)layers.w, (float)layers.h, full.lw, full.lh }, false, layers, { &lv[0].luma[(s + SLOTS - 1) % SLOTS], &lv[0].luma[s], &lv[0].flow[0], &lv[0].flow[1] }));
-            for (int k = 0; k < MAXM - 1; k++)
+            for (int k = 0; k < capacity; k++)
                 FG_VK(pass(gen[s][k], RENDER, full, false, out[s][k], { prev, &color[s], &lv[0].flow[0], &lv[0].flow[1], &hud, &layers }));
         }
         return VK_SUCCESS;
@@ -256,8 +260,12 @@ public:
         const size_t l = lv.size();
         for (size_t i = 0; i < (needFlow ? flow[s].size() : l); i++) {
             if (perf && i >= 5 * l && i < 5 * l + 4) continue; // sin segunda vuelta
-            Pass p = flow[s][i]; p.c.opt = p.shader == HUD ? hud : perf; run(c, p);
+            Pass p = flow[s][i];
+            p.c.opt = p.shader == HUD ? hud : perf;
+            if (p.shader == HUD) p.c.t = history >= 2 ? 1.f : 0.f;
+            run(c, p);
         }
+        history = needFlow ? std::min(history + 1, 2) : 1;
         barrier(*f, c);
     }
 
@@ -265,8 +273,8 @@ public:
     // t en (0,1): interpolación; t = 1: cuadro real; t > 1: extrapolación hacia adelante.
     // Seguro en un command buffer separado para first > 0 (tras semáforo/barrera desde recordFlow).
     void recordGen(VkCommandBuffer c, int s, int first, int count, const float* t, bool perf) {
-        if (count <= 0 || first < 0 || first >= MAXM - 1) return;
-        const int end = std::min(first + count, MAXM - 1);
+        if (count <= 0 || first < 0 || first >= capacity) return;
+        const int end = std::min(first + count, capacity);
         for (int idx = first; idx < end; idx++) {
             Pass p = gen[s][idx]; p.c.t = t[idx - first]; p.c.opt = perf; run(c, p);
         }
@@ -288,7 +296,14 @@ public:
     }
 
     VkImage real(int s) const { return color[s].i; }
+    VkDeviceSize bytes() const { return allocated; }
+    int outputs() const { return capacity; }
     VkImage generated(int s, int k) const { return out[s][k - 1].i; } // k = 1 … M-1
+    VkImage flowFwd() const { return lv.empty() ? VK_NULL_HANDLE : lv[0].flow[0].i; }
+    VkImage flowBwd() const { return lv.empty() ? VK_NULL_HANDLE : lv[0].flow[1].i; }
+    VkImage hudMask() const { return hud.i; }
+    uint32_t lumaW() const { return lv.empty() ? 0 : lv[0].luma[0].w; }
+    uint32_t lumaH() const { return lv.empty() ? 0 : lv[0].luma[0].h; }
 
     ~Interpolator() {
         if (!dev) return;

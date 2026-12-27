@@ -271,7 +271,7 @@ public:
         return S_OK;
     }
 
-    // Reutiliza interTex (donde Interpolator::render o CunnyScaler escribió) y escribe el resultado en backbufferUav.
+    // Reutiliza interTex (donde Interpolator::render escribió) y escribe el resultado en backbufferUav.
     void apply(ID3D11UnorderedAccessView* backbufferUav) {
         if (!ready) return;
         if (rcasOnly) {

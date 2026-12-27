@@ -1,0 +1,273 @@
+// MIT License - FGTemp Temporal-Spatial Accumulation Pass (100% original MIT implementation)
+// Reuses freegeneration's bidirectional optical flow (flowFwd: prev->cur, flowBwd: cur->prev,
+// in lumaSize pixels) and HUD mask.
+//
+// Fast single-pass design:
+//  - 5-tap Catmull-Rom history reprojection using flowBwd (+ sign: pPrev = pCur + flowBwd_out).
+//  - Forward-backward consistency |F1(x) + F0(x + F1(x))| and 1-cell flow boundary guard.
+//  - Tight output-space 3x3 YCoCg variance clipping (adaptive gamma in [0.75, 1.25])
+//    with photometric alignment guard that prevents slow-pan blur/smearing on high-frequency foliage.
+//  - Strict HUD mask protection (hud > 0.25 => temporal weight 0).
+#version 460
+#ifdef FG_FP16
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#endif
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(constant_id = 0) const uint HDR = 0u; // 0 = SDR, 1 = HDR10 (PQ), 2 = scRGB
+
+layout(binding = 0) uniform sampler2D uSrcLow;
+layout(binding = 1) uniform sampler2D uSpatialHi;
+layout(binding = 2) uniform sampler2D uHistPrev;
+layout(binding = 3) uniform sampler2D uFlowFwd;
+layout(binding = 4) uniform sampler2D uFlowBwd;
+layout(binding = 5) uniform sampler2D uHudMask;
+layout(binding = 6) uniform writeonly image2D uOutHist;
+
+layout(push_constant) uniform PC {
+    vec2  inSize;
+    vec2  outSize;
+    vec2  lumaSize;
+    vec2  flowUvScale; // lumaSize / (CELL * flowTexSize)
+    uint  flags;       // bit0 = reset/cut, bit1 = hasFlow, bit2 = hasHud
+    float alphaMin;    // stable subpixel accumulation floor (default 0.14)
+    float alphaMax;    // fast/uncertain motion ceiling (default 0.28)
+    float pad0;
+} pc;
+
+const float PQ_SCALE = 1.72;
+const float CUT_THRESHOLD = 59400.0; // 6e4 * 0.99 from fg.hlsl
+
+vec3 enc(vec3 c) {
+    if (HDR == 1u) return c * PQ_SCALE;
+    if (HDR == 2u) {
+        vec3 s = sqrt(min(abs(c), vec3(125.0)) * (80.0 / 203.0));
+        return mix(s, -s, lessThan(c, vec3(0.0)));
+    }
+    return c;
+}
+
+vec3 dec(vec3 c) {
+    if (HDR == 1u) return c / PQ_SCALE;
+    if (HDR == 2u) return c * abs(c) * (203.0 / 80.0);
+    return clamp(c, 0.0, 1.0);
+}
+
+vec3 rgbToYCoCg(vec3 c) {
+    float co = c.r - c.b;
+    float tmp = c.b + 0.5 * co;
+    float cg = c.g - tmp;
+    float y = tmp + 0.5 * cg;
+    return vec3(y, co, cg);
+}
+
+vec3 yCoCgToRgb(vec3 ycc) {
+    float tmp = ycc.x - 0.5 * ycc.z;
+    float g = ycc.z + tmp;
+    float b = tmp - 0.5 * ycc.y;
+    float r = b + ycc.y;
+    return vec3(r, g, b);
+}
+
+// 5-tap Catmull-Rom history lookup (sharp subpixel reprojection without bilinear blur).
+vec3 sampleCatmullRom5(sampler2D tex, vec2 p, vec2 texSize) {
+    vec2 tc = floor(p - 0.5) + 0.5;
+    vec2 f = p - tc;
+    vec2 f2 = f * f;
+
+    vec2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f));
+    vec2 w1 = 1.0 + f2 * (1.5 * f - 2.5);
+    vec2 w2 = f * (0.5 + f * (2.0 - 1.5 * f));
+    vec2 w3 = f2 * (0.5 * f - 0.5);
+
+    vec2 w12 = w1 + w2;
+    vec2 invSize = 1.0 / texSize;
+    vec2 m = (tc + w2 / max(w12, vec2(1e-5))) * invSize;
+    vec2 a = (tc - 1.0) * invSize;
+    vec2 b = (tc + 2.0) * invSize;
+
+    vec3 mid = textureLod(tex, m, 0.0).rgb;
+    float wx12y12 = w12.x * w12.y;
+    float wx12y0  = w12.x * w0.y;
+    float wx0y12  = w0.x  * w12.y;
+    float wx3y12  = w3.x  * w12.y;
+    float wx12y3  = w12.x * w3.y;
+
+    vec3 sum = mid * wx12y12
+             + textureLod(tex, vec2(m.x, a.y), 0.0).rgb * wx12y0
+             + textureLod(tex, vec2(a.x, m.y), 0.0).rgb * wx0y12
+             + textureLod(tex, vec2(b.x, m.y), 0.0).rgb * wx3y12
+             + textureLod(tex, vec2(m.x, b.y), 0.0).rgb * wx12y3;
+    float wTot = wx12y12 + wx12y0 + wx0y12 + wx3y12 + wx12y3;
+    vec3 res = sum / max(wTot, 1e-5);
+    return enc(max(res, HDR == 2u ? min(mid, vec3(0.0)) : vec3(0.0)));
+}
+
+// Clip ray toward box center against AABB [boxMin, boxMax] in YCoCg space.
+vec3 clipAABB(vec3 boxMin, vec3 boxMax, vec3 target) {
+    vec3 center = 0.5 * (boxMax + boxMin);
+    vec3 extents = 0.5 * (boxMax - boxMin) + vec3(1e-4);
+    vec3 d = target - center;
+    vec3 rel = abs(d / extents);
+    float maxComp = max(rel.x, max(rel.y, rel.z));
+    return (maxComp > 1.0) ? (center + d / maxComp) : target;
+}
+
+void main() {
+    ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 outLim = ivec2(pc.outSize);
+    if (gid.x >= outLim.x || gid.y >= outLim.y) return;
+
+    vec3 curSpatial = enc(texelFetch(uSpatialHi, gid, 0).rgb);
+
+    bool resetCut = (pc.flags & 1u) != 0u;
+    bool hasFlow  = (pc.flags & 2u) != 0u;
+    bool hasHud   = (pc.flags & 4u) != 0u;
+
+    if (resetCut || !hasFlow) {
+        imageStore(uOutHist, gid, vec4(dec(curSpatial), 1.0));
+        return;
+    }
+
+    vec2 cutSig = texelFetch(uFlowFwd, ivec2(0, 0), 0).xy;
+    bool isSceneCut = (cutSig.x >= CUT_THRESHOLD && cutSig.y < 0.5);
+    bool isStaticPause = (cutSig.x >= CUT_THRESHOLD && cutSig.y >= 0.5);
+    if (isSceneCut) {
+        imageStore(uOutHist, gid, vec4(dec(curSpatial), 1.0));
+        return;
+    }
+
+    vec2 pOut = vec2(gid) + 0.5;
+    vec2 invOut = 1.0 / pc.outSize;
+    vec2 uvOut = pOut * invOut;
+
+    // HUD mask protection: sample current + 1-LR-texel cross max.
+    float hud = 0.0;
+    if (hasHud) {
+        vec2 hudTexel = 0.75 / pc.inSize;
+        hud = textureLod(uHudMask, uvOut, 0.0).r;
+        hud = max(hud, textureLod(uHudMask, uvOut + vec2( hudTexel.x, 0.0), 0.0).r);
+        hud = max(hud, textureLod(uHudMask, uvOut + vec2(-hudTexel.x, 0.0), 0.0).r);
+        hud = max(hud, textureLod(uHudMask, uvOut + vec2(0.0,  hudTexel.y), 0.0).r);
+        hud = max(hud, textureLod(uHudMask, uvOut + vec2(0.0, -hudTexel.y), 0.0).r);
+        if (hud > 0.25) {
+            imageStore(uOutHist, gid, vec4(dec(curSpatial), 1.0));
+            return;
+        }
+    }
+
+    // Sample flowBwd (cur -> prev) in lumaSize pixels and scale to output pixels.
+    vec2 flowScaleOut = pc.outSize / pc.lumaSize;
+    vec2 flowTexSize = vec2(textureSize(uFlowBwd, 0));
+    vec2 uvFlowCur = uvOut * pc.flowUvScale;
+    vec2 fBwdLuma = textureLod(uFlowBwd, uvFlowCur, 0.0).xy;
+    vec2 vBwdOut = fBwdLuma * flowScaleOut;
+
+    vec2 pPrev = pOut + vBwdOut;
+    if (pPrev.x < 0.5 || pPrev.x > pc.outSize.x - 0.5 || pPrev.y < 0.5 || pPrev.y > pc.outSize.y - 0.5) {
+        imageStore(uOutHist, gid, vec4(dec(curSpatial), 1.0));
+        return;
+    }
+
+    // Flow boundary discontinuity in 1-cell cross neighborhood of flowBwd.
+    vec2 cellStep = 1.0 / flowTexSize;
+    vec2 fbL = textureLod(uFlowBwd, uvFlowCur + vec2(-cellStep.x, 0.0), 0.0).xy;
+    vec2 fbR = textureLod(uFlowBwd, uvFlowCur + vec2( cellStep.x, 0.0), 0.0).xy;
+    vec2 fbU = textureLod(uFlowBwd, uvFlowCur + vec2(0.0, -cellStep.y), 0.0).xy;
+    vec2 fbD = textureLod(uFlowBwd, uvFlowCur + vec2(0.0,  cellStep.y), 0.0).xy;
+    float flowGradOut = max(
+        max(length((fbL - fBwdLuma) * flowScaleOut), length((fbR - fBwdLuma) * flowScaleOut)),
+        max(length((fbU - fBwdLuma) * flowScaleOut), length((fbD - fBwdLuma) * flowScaleOut))
+    );
+
+    // Forward-backward consistency: |F1(x) + F0(x + F1(x))|
+    vec2 uvFlowPrev = (pPrev * invOut) * pc.flowUvScale;
+    vec2 fFwdLuma;
+    if (isStaticPause && uvFlowPrev.x * flowTexSize.x < 1.5 && uvFlowPrev.y * flowTexSize.y < 1.5) {
+        fFwdLuma = -fBwdLuma;
+    } else {
+        fFwdLuma = textureLod(uFlowFwd, uvFlowPrev, 0.0).xy;
+    }
+    float vLenOut = length(vBwdOut);
+    float fbErrOut = length((fBwdLuma + fFwdLuma) * flowScaleOut);
+
+    float fbTol = 0.85 + 0.045 * vLenOut;
+    float fbConf = 1.0 - smoothstep(fbTol * 0.45, fbTol * 1.85, fbErrOut);
+
+    float edgeTol = 1.5 + 0.08 * vLenOut;
+    float edgeDiscont = smoothstep(edgeTol * 0.6, edgeTol * 2.0, flowGradOut);
+
+    // Reproject historyPrev with 5-tap Catmull-Rom.
+    vec3 histRGB = sampleCatmullRom5(uHistPrev, pPrev, pc.outSize);
+
+    // Tight 3x3 YCoCg variance clamping in output space (uSpatialHi) + srcLow anchor.
+    ivec2 outMax = outLim - 1;
+    vec3 m1 = vec3(0.0), m2 = vec3(0.0);
+    vec3 minHi = vec3( 1e9), maxHi = vec3(-1e9);
+    for (int dy = -1; dy <= 1; dy++) {
+        for (int dx = -1; dx <= 1; dx++) {
+            vec3 c = (dx == 0 && dy == 0)
+                ? curSpatial
+                : enc(texelFetch(uSpatialHi, clamp(gid + ivec2(dx, dy), ivec2(0), outMax), 0).rgb);
+            vec3 ycc = rgbToYCoCg(c);
+            m1 += ycc;
+            m2 += ycc * ycc;
+            minHi = min(minHi, ycc);
+            maxHi = max(maxHi, ycc);
+        }
+    }
+
+    // Anchor with local srcLowRes lookup to verify low-res neighborhood support.
+    vec3 lowYCC = rgbToYCoCg(enc(textureLod(uSrcLow, uvOut, 0.0).rgb));
+
+    vec3 curYCC = rgbToYCoCg(curSpatial);
+    vec3 mean = m1 * (1.0 / 9.0);
+    vec3 sigma = sqrt(max(m2 * (1.0 / 9.0) - mean * mean, vec3(0.0)));
+
+    float trust = fbConf * (1.0 - 0.70 * edgeDiscont);
+    float gamma = mix(0.75, 1.25, trust);
+
+    vec3 varMin = mean - gamma * sigma;
+    vec3 varMax = mean + gamma * sigma;
+    vec3 boxMin = min(max(minHi, varMin), min(curYCC, lowYCC));
+    vec3 boxMax = max(min(maxHi, varMax), max(curYCC, lowYCC));
+
+    vec3 histYCC = rgbToYCoCg(histRGB);
+    vec3 clippedYCC = clipAABB(boxMin, boxMax, histYCC);
+
+    // Measure clipping and photometric alignment mismatch (guards against both disocclusions
+    // and subpixel flow drift blurring high-frequency foliage textures).
+    float clipDist = length(histYCC - clippedYCC) / (length(sigma) + 0.020);
+    float disoccBoost = smoothstep(0.25, 1.05, clipDist);
+
+    float lumaMismatch = abs(histYCC.x - curYCC.x);
+    float alignGuard = smoothstep(0.018, 0.085, lumaMismatch) * smoothstep(0.018, 0.075, sigma.x);
+
+    // Adaptive temporal blend alpha:
+    //   - Stable subpixel motion with clean alignment: alphaMin..alphaMax (0.14..0.28)
+    //   - Photometric misalignment on dense high-frequency texture: responsive boost (~0.55..0.72)
+    //   - Disocclusion / low FB confidence / flow boundary / HUD: -> 1.0
+    float aMin = pc.alphaMin > 0.0 ? pc.alphaMin : 0.14;
+    float aMax = pc.alphaMax > 0.0 ? pc.alphaMax : 0.28;
+    float speedFactor = smoothstep(0.5, 10.0, vLenOut);
+    float alpha = mix(aMin, aMax, speedFactor);
+
+    float staticFactor = 1.0 - smoothstep(0.02, 0.12, vLenOut);
+    alpha = mix(alpha, max(alpha, 0.25), staticFactor);
+
+    // Preserve high-frequency contrast when history diverges slightly due to subpixel flow bias.
+    alpha = mix(alpha, 0.72, alignGuard);
+
+    float reject = max(1.0 - fbConf, max(edgeDiscont * 0.80, disoccBoost * 0.90));
+    alpha = mix(alpha, 1.0, clamp(reject, 0.0, 1.0));
+
+    if (hasHud && hud > 0.12) {
+        alpha = mix(alpha, 1.0, smoothstep(0.12, 0.25, hud));
+    }
+
+    vec3 outCol = mix(yCoCgToRgb(clippedYCC), curSpatial, alpha);
+    if (any(isnan(outCol)) || any(isinf(outCol))) outCol = curSpatial;
+
+    imageStore(uOutHist, gid, vec4(dec(outCol), 1.0));
+}

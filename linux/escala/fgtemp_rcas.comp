@@ -1,0 +1,82 @@
+// MIT License - FGTemp Contrast-Adaptive Sharpening (100% original MIT implementation)
+// 5-tap cross adaptive edge sharpener: sharpens edge ramps cleanly (including high-contrast
+// black/white text and HUD), suppresses isolated-peak noise, and guarantees zero overshoot
+// via strict local [min5, max5] envelope clamping.
+#version 460
+#ifdef FG_FP16
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#endif
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(constant_id = 0) const uint HDR = 0u; // 0 = SDR, 1 = HDR10 (PQ), 2 = scRGB
+
+layout(binding = 0) uniform sampler2D uIn;
+layout(binding = 1) uniform writeonly image2D uOut;
+
+layout(push_constant) uniform PC {
+    vec2  outSize;
+    float sharp; // [0.0, 1.0]
+    float pad0;
+} pc;
+
+const float PQ_SCALE = 1.72;
+
+vec3 enc(vec3 c) {
+    if (HDR == 1u) return c * PQ_SCALE;
+    if (HDR == 2u) {
+        vec3 s = sqrt(min(abs(c), vec3(125.0)) * (80.0 / 203.0));
+        return mix(s, -s, lessThan(c, vec3(0.0)));
+    }
+    return c;
+}
+
+vec3 dec(vec3 c) {
+    if (HDR == 1u) return c / PQ_SCALE;
+    if (HDR == 2u) return c * abs(c) * (203.0 / 80.0);
+    return clamp(c, 0.0, 1.0);
+}
+
+float luma(vec3 c) {
+    return dot(c, HDR == 1u ? vec3(0.2627, 0.6780, 0.0593) : vec3(0.299, 0.587, 0.114));
+}
+
+void main() {
+    ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 lim = ivec2(pc.outSize) - 1;
+    if (gid.x > lim.x || gid.y > lim.y) return;
+
+    vec3 cRaw = texelFetch(uIn, gid, 0).rgb;
+    if (pc.sharp <= 0.01) {
+        imageStore(uOut, gid, vec4(cRaw, 1.0));
+        return;
+    }
+
+    vec3 c = enc(cRaw);
+    vec3 n = enc(texelFetch(uIn, clamp(gid + ivec2( 0, -1), ivec2(0), lim), 0).rgb);
+    vec3 s = enc(texelFetch(uIn, clamp(gid + ivec2( 0,  1), ivec2(0), lim), 0).rgb);
+    vec3 w = enc(texelFetch(uIn, clamp(gid + ivec2(-1,  0), ivec2(0), lim), 0).rgb);
+    vec3 e = enc(texelFetch(uIn, clamp(gid + ivec2( 1,  0), ivec2(0), lim), 0).rgb);
+
+    float lC = luma(c);
+    float lN = luma(n), lS = luma(s), lW = luma(w), lE = luma(e);
+    float lMin4 = min(min(lN, lS), min(lW, lE));
+    float lMax4 = max(max(lN, lS), max(lW, lE));
+    float span4 = lMax4 - lMin4;
+
+    // Edge-ramp weight: high inside edge transitions (min4 < lC < max4), low on isolated noise peaks.
+    float inRamp = (span4 > 1e-4) ? clamp(min(lC - lMin4, lMax4 - lC) / (0.28 * span4), 0.0, 1.0) : 0.0;
+    // Gentle contrast adaptation: stronger on clean medium/high-contrast edges, softer on flat noise.
+    float contrast = smoothstep(0.015, 0.12, span4);
+    float strength = clamp(pc.sharp, 0.0, 1.0);
+    float k = -0.20 * strength * contrast * mix(0.20, 1.0, inRamp);
+
+    vec3 sharpCol = (c + k * (n + s + w + e)) / (1.0 + 4.0 * k);
+
+    // Strict local 5-tap envelope guarantees zero halo/ringing on text and HUD.
+    vec3 cMin = min(c, min(min(n, s), min(w, e)));
+    vec3 cMax = max(c, max(max(n, s), max(w, e)));
+    sharpCol = clamp(sharpCol, cMin, cMax);
+
+    imageStore(uOut, gid, vec4(dec(sharpCol), 1.0));
+}

@@ -121,4 +121,10 @@ public:
     void render(float t, ID3D11UnorderedAccessView* out) {
         run(RENDER, out, full(t, (float)perf), { color[1 - cur].s.Get(), color[cur].s.Get(), lv[0].flow[0].s.Get(), lv[0].flow[1].s.Get(), hud.s.Get(), layers.s.Get() });
     }
+
+    ID3D11ShaderResourceView* flowFwdSrv() const { return lv.empty() ? nullptr : lv[0].flow[0].s.Get(); }
+    ID3D11ShaderResourceView* flowBwdSrv() const { return lv.empty() ? nullptr : lv[0].flow[1].s.Get(); }
+    ID3D11ShaderResourceView* hudMaskSrv() const { return hud.s.Get(); }
+    UINT lumaW() const { return lv.empty() ? 0 : lv[0].luma[0].w; }
+    UINT lumaH() const { return lv.empty() ? 0 : lv[0].luma[0].h; }
 };

@@ -6,7 +6,7 @@
 #include "ajustes.h"
 #include "bench.h"
 #include "windows/scaler.h"
-#include "windows/cunny.h"
+#include "windows/fgnet_d3d11.h"
 #include "windows/hud.h"
 #include <dwmapi.h>
 #include <dxgi1_4.h>
@@ -73,7 +73,7 @@ static std::atomic<float> g_ui{ g_env.ui };
 static std::atomic<int>   g_adaptive{ g_env.adaptive };
 static std::atomic<int>   g_targetFps{ g_env.target };
 static std::atomic<int>   g_smooth{ g_envExtrap ? 0 : (g_env.smooth ? 1 : 0) };
-static std::atomic<int>   g_scaleMode{ std::clamp(g_env.scale, 0, 2) };
+static std::atomic<int>   g_scaleMode{ std::clamp(g_env.scale, 0, 3) };
 static std::atomic<int>   g_lowLatency{ readEnvBool("FG_LOW_LATENCY") };
 static std::atomic<int>   g_extrapolate{ g_envExtrap };
 static std::atomic<float> g_sharpen{ readEnvFloat("FG_SHARPEN", 0.0f, 0.0f, 1.0f) };
@@ -196,11 +196,13 @@ struct Engine {
     ComPtr<ID3D11Device> dev;
     ComPtr<ID3D11DeviceContext> ctx;
     ComPtr<IDXGISwapChain1> swap;
+    ComPtr<ID3D11Texture2D> backTex;
     ComPtr<ID3D11UnorderedAccessView> back;
     std::unique_ptr<Interpolator> ip;
     FastScaler scaler;
     FastScaler rcasOnly;
-    CunnyScaler cunny;
+    FGNetD3D11 fgnet;
+    FGTempD3D11 fgtemp;
     Capture cap;
     InGameHud hud;
     fg_bench::Recorder bench;
@@ -257,6 +259,7 @@ struct Engine {
         usingSmoothPlan = false;
         usingExtrapolate = false;
         usingLowLatency = false;
+        fgtemp.resetHistory();
     }
 
     DXGI_FORMAT swapFormat() const {
@@ -299,6 +302,7 @@ struct Engine {
     HRESULT createOrResizeSwap(SIZE targetOut) {
         if (targetOut.cx < 64 || targetOut.cy < 64) return E_INVALIDARG;
         back.Reset();
+        backTex.Reset();
         const DXGI_FORMAT fmt = swapFormat();
         if (swap) {
             FG_TRY(swap->ResizeBuffers(0, (UINT)targetOut.cx, (UINT)targetOut.cy, fmt, flags));
@@ -339,6 +343,7 @@ struct Engine {
         ComPtr<ID3D11Texture2D> bb;
         FG_TRY(swap->GetBuffer(0, IID_PPV_ARGS(&bb)));
         FG_TRY(dev->CreateUnorderedAccessView(bb.Get(), nullptr, &back));
+        backTex = bb;
         outSize = targetOut;
         return S_OK;
     }
@@ -366,42 +371,81 @@ struct Engine {
         capSize = newCapSize;
         updateCropFromWindow();
         rcasOnly.reset();
-        scaleModeUsed = g_scaleMode.load();
+        scaleModeUsed = std::clamp(g_scaleMode.load(), 0, 3);
         SIZE desiredOut = computeTargetOutputSize(scaleModeUsed);
         FG_TRY(createOrResizeSwap(desiredOut));
-        if (scaleModeUsed && (outSize.cx > srcSize.cx || outSize.cy > srcSize.cy)) {
-            const DXGI_FORMAT sFmt = hdrActive ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_R8G8B8A8_UNORM;
-            const double fit = std::min((double)outSize.cx / (double)srcSize.cx, (double)outSize.cy / (double)srcSize.cy);
-            scaler.reset();
-            cunny.reset();
+        scaler.reset();
+        fgnet.reset();
+        fgtemp.reset();
+        const DXGI_FORMAT sFmt = hdrActive ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_R8G8B8A8_UNORM;
+        const bool wantScaleUp = scaleModeUsed && (outSize.cx > srcSize.cx || outSize.cy > srcSize.cy);
+        const double fit = wantScaleUp ? std::min((double)outSize.cx / (double)srcSize.cx, (double)outSize.cy / (double)srcSize.cy) : 1.0;
+        if (wantScaleUp) {
             HRESULT hrScale = E_FAIL;
-            if (scaleModeUsed == 2 && fit > 1.3) {
-                HRSRC cr = FindResourceW(g_dll, MAKEINTRESOURCEW(2), RT_RCDATA);
-                HGLOBAL cres = cr ? LoadResource(g_dll, cr) : nullptr;
-                const char* chlsl = cres ? (const char*)LockResource(cres) : nullptr;
-                DWORD chlslSize = cr ? SizeofResource(g_dll, cr) : 0;
-                if (chlsl && chlslSize) {
-                    hrScale = cunny.init(dev.Get(), (UINT)srcSize.cx, (UINT)srcSize.cy,
-                                         (UINT)outSize.cx, (UINT)outSize.cy, sFmt, hdrActive, chlsl, chlslSize);
+            if ((scaleModeUsed == 2 || scaleModeUsed == 3) && fit > 1.2) {
+                HRSRC nr = FindResourceW(g_dll, MAKEINTRESOURCEW(2), RT_RCDATA);
+                HGLOBAL nres = nr ? LoadResource(g_dll, nr) : nullptr;
+                const char* nhlsl = nres ? (const char*)LockResource(nres) : nullptr;
+                DWORD nhlslSize = nr ? SizeofResource(g_dll, nr) : 0;
+                if (nhlsl && nhlslSize) {
+                    hrScale = fgnet.init(dev.Get(), (UINT)srcSize.cx, (UINT)srcSize.cy,
+                                         (UINT)outSize.cx, (UINT)outSize.cy, sFmt, hdrActive, nhlsl, nhlslSize,
+                                         scaleModeUsed == 2);
+                    if (SUCCEEDED(hrScale)) fgnet.setSharpness(std::clamp(g_sharpen.load(), 0.0f, 1.0f));
                 }
             }
             if (FAILED(hrScale)) {
-                cunny.reset();
+                fgnet.reset();
                 const float initSharp = g_sharpen.load() > 0.01f ? std::clamp(g_sharpen.load(), 0.0f, 1.0f) : 0.85f;
                 hrScale = scaler.init(dev.Get(), (UINT)srcSize.cx, (UINT)srcSize.cy,
                                       (UINT)outSize.cx, (UINT)outSize.cy, sFmt, hdrActive, initSharp);
+                if (SUCCEEDED(hrScale)) scaleModeUsed = 1;
             }
             if (FAILED(hrScale)) {
                 scaler.reset();
-                cunny.reset();
+                fgnet.reset();
                 scaleModeUsed = 0;
                 FG_TRY(createOrResizeSwap(srcSize));
             }
-        } else {
-            scaler.reset();
-            cunny.reset();
         }
-        return buildFlow();
+        FG_TRY(buildFlow());
+        if (scaleModeUsed == 3 && fgnet.isReady() && ip) {
+            HRSRC tr = FindResourceW(g_dll, MAKEINTRESOURCEW(3), RT_RCDATA);
+            HGLOBAL tres = tr ? LoadResource(g_dll, tr) : nullptr;
+            const char* thlsl = tres ? (const char*)LockResource(tres) : nullptr;
+            DWORD thlslSize = tr ? SizeofResource(g_dll, tr) : 0;
+            HRESULT hrTemp = E_FAIL;
+            if (thlsl && thlslSize) {
+                hrTemp = fgtemp.init(dev.Get(), (UINT)srcSize.cx, (UINT)srcSize.cy,
+                                     (UINT)outSize.cx, (UINT)outSize.cy, ip->lumaW(), ip->lumaH(),
+                                     sFmt, hdrActive, thlsl, thlslSize);
+            }
+            if (FAILED(hrTemp)) {
+                fgtemp.reset();
+                HRSRC nr = FindResourceW(g_dll, MAKEINTRESOURCEW(2), RT_RCDATA);
+                HGLOBAL nres = nr ? LoadResource(g_dll, nr) : nullptr;
+                const char* nhlsl = nres ? (const char*)LockResource(nres) : nullptr;
+                DWORD nhlslSize = nr ? SizeofResource(g_dll, nr) : 0;
+                if (nhlsl && nhlslSize &&
+                    SUCCEEDED(fgnet.init(dev.Get(), (UINT)srcSize.cx, (UINT)srcSize.cy,
+                                         (UINT)outSize.cx, (UINT)outSize.cy, sFmt, hdrActive, nhlsl, nhlslSize, true))) {
+                    fgnet.setSharpness(std::clamp(g_sharpen.load(), 0.0f, 1.0f));
+                    scaleModeUsed = 2;
+                } else {
+                    fgnet.reset();
+                    const float initSharp = g_sharpen.load() > 0.01f ? std::clamp(g_sharpen.load(), 0.0f, 1.0f) : 0.85f;
+                    if (SUCCEEDED(scaler.init(dev.Get(), (UINT)srcSize.cx, (UINT)srcSize.cy,
+                                              (UINT)outSize.cx, (UINT)outSize.cy, sFmt, hdrActive, initSharp))) {
+                        scaleModeUsed = 1;
+                    } else {
+                        scaler.reset();
+                        scaleModeUsed = 0;
+                        FG_TRY(createOrResizeSwap(srcSize));
+                    }
+                }
+            }
+        }
+        return S_OK;
     }
 
     void toggleHud(bool fromApi) {
@@ -582,7 +626,7 @@ struct Engine {
             return false;
         }
         RECT r{}, own{};
-        if (scaler.isReady() || cunny.isReady()) {
+        if (scaler.isReady() || fgnet.isReady()) {
             MONITORINFO mi{}; mi.cbSize = sizeof(mi);
             if (!GetMonitorInfoW(MonitorFromWindow(g_target, MONITOR_DEFAULTTONEAREST), &mi)) return true;
             r = mi.rcMonitor;
@@ -618,13 +662,19 @@ struct Engine {
 
     void renderAndPresent(float t) {
         ID3D11UnorderedAccessView* finalOut = back.Get();
-        ID3D11UnorderedAccessView* targetUav = cunny.isReady()
-            ? cunny.inputUav()
+        ID3D11UnorderedAccessView* targetUav = fgnet.isReady()
+            ? fgnet.inputUav()
             : (scaler.isReady() ? scaler.inputUav() : (rcasOnly.isReady() ? rcasOnly.inputUav() : finalOut));
         ip->render(t, targetUav);
-        if (cunny.isReady()) {
-            cunny.apply(rcasOnly.isReady() ? rcasOnly.inputUav() : finalOut);
-            if (rcasOnly.isReady()) rcasOnly.apply(finalOut);
+        if (fgnet.isReady() && fgtemp.isReady()) {
+            const bool isRealFrame = (std::fabs(t - 1.0f) < 0.001f);
+            ID3D11Texture2D* baseTex = fgnet.run(false);
+            fgtemp.present(fgnet.inputSrv(), baseTex, fgnet.baseSrv(),
+                           ip->flowFwdSrv(), ip->flowBwdSrv(), ip->hudMaskSrv(),
+                           isRealFrame, std::clamp(g_sharpen.load(), 0.0f, 1.0f),
+                           backTex.Get(), finalOut);
+        } else if (fgnet.isReady()) {
+            fgnet.present(backTex.Get(), finalOut);
         } else if (scaler.isReady()) {
             scaler.apply(finalOut);
         } else if (rcasOnly.isReady()) {
@@ -653,12 +703,16 @@ struct Engine {
         }
 
         // Cambios en vivo desde la GUI / API externa
-        const int wantScale = std::clamp(g_scaleMode.load(), 0, 2);
+        const int wantScale = std::clamp(g_scaleMode.load(), 0, 3);
         if (wantScale != scaleModeUsed) {
             tex.Reset(); cap.release();
             return buildSize(capSize);
         }
         if (std::fabs(flowScale - g_flowScale.load()) > 1e-4f) {
+            if (fgtemp.isReady()) {
+                tex.Reset(); cap.release();
+                return buildSize(capSize);
+            }
             FG_TRY(buildFlow());
         }
         ip->perf = g_perf.load() != 0;
@@ -666,7 +720,7 @@ struct Engine {
 
         // Nitidez RCAS en vivo: modo ligero RCAS-only sin coste cuando FG_SHARPEN <= 0.01.
         const float wantSharp = std::clamp(g_sharpen.load(), 0.0f, 1.0f);
-        const bool needRcas = (wantSharp > 0.01f) && !scaler.isReady();
+        const bool needRcas = (wantSharp > 0.01f) && !scaler.isReady() && !fgnet.isReady();
         if (needRcas && (!rcasOnly.isReady() || rcasOnly.outW() != (UINT)outSize.cx || rcasOnly.outH() != (UINT)outSize.cy)) {
             const DXGI_FORMAT sFmt = hdrActive ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_R8G8B8A8_UNORM;
             if (FAILED(rcasOnly.initRcas(dev.Get(), (UINT)outSize.cx, (UINT)outSize.cy, sFmt, hdrActive, wantSharp))) {
@@ -677,6 +731,7 @@ struct Engine {
         }
         if (rcasOnly.isReady()) rcasOnly.setSharpness(wantSharp);
         if (scaler.isReady()) scaler.setSharpness(wantSharp > 0.01f ? wantSharp : 0.85f);
+        if (fgnet.isReady()) fgnet.setSharpness(wantSharp);
 
         // Actualizar recorte del área cliente si el usuario movió/cambió el borde de la ventana
         SIZE oldSrc = srcSize;
@@ -804,8 +859,8 @@ struct Engine {
 
         // Extrapolación experimental (t=1.0 inmediato, luego t=1+k/M) y modo clásico (normal o baja latencia VRR).
         while (step < steps) {
-            const double paceScale = usingLowLatency ? 0.67 : 1.0;
-            const INT64 target100 = base + (INT64)(dt100 * step / steps * paceScale);
+            const double gap100 = usingLowLatency ? lowLatencyGap(dt100 / steps, monitorHz > 1.0 ? 1e7 / monitorHz : 0.0) : dt100 / steps;
+            const INT64 target100 = base + (INT64)(gap100 * step);
             if (!waitUntil(target100)) return S_OK;
             const float t = usingExtrapolate
                 ? (step == 0 ? 1.0f : 1.0f + (float)step / steps)
@@ -868,7 +923,9 @@ struct Engine {
         g_statTearing = 0;
         scaler.reset();
         rcasOnly.reset();
-        cunny.reset();
+        fgnet.reset();
+        fgtemp.reset();
+        backTex.Reset();
         cap.stop();
         if (wnd) DestroyWindow(wnd);
         UnregisterClassW(L"FreegenerationOverlay", g_dll);
@@ -952,8 +1009,8 @@ FG_API void SetTargetFps(int fps) { g_targetFps = std::min(std::max(fps, 0), 100
 // Suavizado de ritmo (FG_Smooth): 0 apagado, 1 encendido (ignorado si FG_EXTRAPOLATE=1).
 FG_API void SetSmooth(int s) { g_smooth = (s && !g_extrapolate.load()) ? 1 : 0; }
 
-// Escalado (FG_Scale): 0 no, 1 rápido (Lanczos3 + RCAS), 2 calidad (CuNNy 3x12 DS).
-FG_API void SetScale(int s) { g_scaleMode = std::clamp(s, 0, 2); }
+// Escalado (FG_Scale): 0 no, 1 rápido (Lanczos3 + RCAS), 2 calidad (FGNet v2), 3 híbrido (FGNet v2 + FGTemp).
+FG_API void SetScale(int s) { g_scaleMode = std::clamp(s, 0, 3); }
 
 // Pausa o reanuda la interpolación sin detener el Engine ni el atajo Insert.
 FG_API void SetPaused(int p) { g_paused = p ? 1 : 0; }
