@@ -9,6 +9,7 @@
 #include "plasma-window.h"
 #define namespace namespace_ // el protocolo usa una palabra reservada de C++
 #include "layer-shell.h"
+#include "plasma-shell.h"
 #undef namespace
 #include "xdg-shell.h"
 #include "xdg-output.h"
@@ -55,6 +56,7 @@ static zkde_screencast_unstable_v1* caster;
 static org_kde_plasma_window_management* wm;
 static zwlr_layer_shell_v1* shell;
 static xdg_wm_base* xdgBase;
+static org_kde_plasma_shell* plasma;
 static zxdg_output_manager_v1* outMgr;
 static wp_viewporter* porter;
 static wp_presentation* presentation;
@@ -149,6 +151,7 @@ static const wl_registry_listener regL = {
         else if (is(zkde_screencast_unstable_v1_interface)) bind(caster, zkde_screencast_unstable_v1_interface, 4);
         else if (is(org_kde_plasma_window_management_interface) && v >= 18) bind(wm, org_kde_plasma_window_management_interface, 18);
         else if (is(zwlr_layer_shell_v1_interface)) bind(shell, zwlr_layer_shell_v1_interface, 4);
+        else if (is(org_kde_plasma_shell_interface) && v >= 6) bind(plasma, org_kde_plasma_shell_interface, 6);
         else if (is(xdg_wm_base_interface)) { bind(xdgBase, xdg_wm_base_interface, 2); xdg_wm_base_add_listener(xdgBase, &xdgBaseL, nullptr); }
         else if (is(zxdg_output_manager_v1_interface)) bind(outMgr, zxdg_output_manager_v1_interface, 3);
         else if (is(wp_viewporter_interface)) bind(porter, wp_viewporter_interface, 1);
@@ -173,6 +176,7 @@ static wl_surface* surf;
 static zwlr_layer_surface_v1* layer;
 static xdg_surface* xdgSurf;
 static xdg_toplevel* xdgTop;
+static org_kde_plasma_surface* plasmaSurf;
 static wp_viewport* view;
 static wp_tearing_control_v1* tearingCtrl;
 static Output* home;
@@ -195,8 +199,9 @@ static void arm(spa_source* t, int64_t inNs) {
 }
 
 static void place() {
-    if (scaled || !layer || !target || !home) return; // ya cubre la pantalla o no hay ventana KDE
-    zwlr_layer_surface_v1_set_margin(layer, target->y - home->y, 0, 0, target->x - home->x);
+    if (!target || !home) return; // no hay ventana KDE
+    if (plasmaSurf) org_kde_plasma_surface_set_position(plasmaSurf, scaled ? home->x : target->x, scaled ? home->y : target->y);
+    else if (layer && !scaled) zwlr_layer_surface_v1_set_margin(layer, target->y - home->y, 0, 0, target->x - home->x);
 }
 
 static void applyTearing(bool asyncHint) {
@@ -238,6 +243,7 @@ static void destroyOverlay() {
     if (tearingCtrl) { wp_tearing_control_v1_destroy(tearingCtrl); tearingCtrl = nullptr; }
     if (view) { wp_viewport_destroy(view); view = nullptr; }
     if (layer) { zwlr_layer_surface_v1_destroy(layer); layer = nullptr; }
+    if (plasmaSurf) { org_kde_plasma_surface_destroy(plasmaSurf); plasmaSurf = nullptr; }
     if (xdgTop) { xdg_toplevel_destroy(xdgTop); xdgTop = nullptr; }
     if (xdgSurf) { xdg_surface_destroy(xdgSurf); xdgSurf = nullptr; }
     if (surf) { wl_surface_destroy(surf); surf = nullptr; }
@@ -303,14 +309,31 @@ static void makeLayer() {
     scaled = scaleUsed && target->w > 0 && target->hh > 0 && std::min(home->w / (double)target->w, home->hh / (double)target->hh) > 1.01;
     layerW = scaled ? home->w : homeW; layerH = scaled ? home->hh : homeH;
     surf = wl_compositor_create_surface(comp);
-    layer = zwlr_layer_shell_v1_get_layer_surface(shell, surf, home->h, ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY, "freegeneration");
-    static const zwlr_layer_surface_v1_listener l = {
-        [](void*, zwlr_layer_surface_v1* s, uint32_t serial, uint32_t, uint32_t) { zwlr_layer_surface_v1_ack_configure(s, serial); configured = true; },
-        [](void*, zwlr_layer_surface_v1*) { exit(0); } };
-    zwlr_layer_surface_v1_add_listener(layer, &l, nullptr);
-    zwlr_layer_surface_v1_set_size(layer, layerW, layerH);
-    zwlr_layer_surface_v1_set_anchor(layer, ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT);
-    zwlr_layer_surface_v1_set_exclusive_zone(layer, -1);
+    if (plasma && xdgBase) {
+        // Aviso crítico: KWin lo pone sobre el juego a pantalla completa y bajo los indicadores del sistema (volumen, brillo). La capa OVERLAY los tapa.
+        xdgSurf = xdg_wm_base_get_xdg_surface(xdgBase, surf);
+        xdgTop = xdg_surface_get_toplevel(xdgSurf);
+        static const xdg_surface_listener sl = {
+            [](void*, xdg_surface* s, uint32_t serial) { xdg_surface_ack_configure(s, serial); configured = true; } };
+        static const xdg_toplevel_listener tl = { [](auto...) {}, [](void*, xdg_toplevel*) { exit(0); } };
+        xdg_surface_add_listener(xdgSurf, &sl, nullptr);
+        xdg_toplevel_add_listener(xdgTop, &tl, nullptr);
+        xdg_toplevel_set_title(xdgTop, "freegeneration");
+        xdg_toplevel_set_app_id(xdgTop, "freegeneration");
+        plasmaSurf = org_kde_plasma_shell_get_surface(plasma, surf);
+        org_kde_plasma_surface_set_role(plasmaSurf, ORG_KDE_PLASMA_SURFACE_ROLE_CRITICALNOTIFICATION); // tampoco recibe el foco
+        org_kde_plasma_surface_set_skip_taskbar(plasmaSurf, 1);
+        org_kde_plasma_surface_set_skip_switcher(plasmaSurf, 1);
+    } else {
+        layer = zwlr_layer_shell_v1_get_layer_surface(shell, surf, home->h, ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY, "freegeneration");
+        static const zwlr_layer_surface_v1_listener l = {
+            [](void*, zwlr_layer_surface_v1* s, uint32_t serial, uint32_t, uint32_t) { zwlr_layer_surface_v1_ack_configure(s, serial); configured = true; },
+            [](void*, zwlr_layer_surface_v1*) { exit(0); } };
+        zwlr_layer_surface_v1_add_listener(layer, &l, nullptr);
+        zwlr_layer_surface_v1_set_size(layer, layerW, layerH);
+        zwlr_layer_surface_v1_set_anchor(layer, ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT);
+        zwlr_layer_surface_v1_set_exclusive_zone(layer, -1);
+    }
     place();
     wl_region* none = wl_compositor_create_region(comp); // ratón y teclado siguen yendo al juego
     wl_surface_set_input_region(surf, none);
@@ -769,7 +792,7 @@ static void build() {
 static void restart() { hide(); arm(restartTimer, 300'000'000); }
 
 static void targetChanged() {
-    if (!layer || !target) return;
+    if (!surf || !target) return;
     if (target->w != homeW || target->hh != homeH || outputOf(*target) != home) { restart(); return; }
     place(); wl_surface_commit(surf);
     if (!inFront(*target) && swap) hide();

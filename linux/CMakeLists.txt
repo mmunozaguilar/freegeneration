@@ -48,7 +48,7 @@ find_package(PkgConfig REQUIRED)
 pkg_check_modules(PW REQUIRED IMPORTED_TARGET libpipewire-0.3 wayland-client libdrm dbus-1)
 pkg_get_variable(WP wayland-protocols pkgdatadir)
 set(P ${CMAKE_CURRENT_SOURCE_DIR}/protocolos)
-foreach(x zkde-screencast=${P}/zkde-screencast-unstable-v1.xml plasma-window=${P}/plasma-window-management.xml layer-shell=${P}/wlr-layer-shell-unstable-v1.xml
+foreach(x zkde-screencast=${P}/zkde-screencast-unstable-v1.xml plasma-window=${P}/plasma-window-management.xml plasma-shell=${P}/plasma-shell.xml layer-shell=${P}/wlr-layer-shell-unstable-v1.xml
           color-management=${P}/color-management-v1.xml tearing-control=${P}/tearing-control-v1.xml
           xdg-shell=${WP}/stable/xdg-shell/xdg-shell.xml xdg-output=${WP}/unstable/xdg-output/xdg-output-unstable-v1.xml
           viewporter=${WP}/stable/viewporter/viewporter.xml presentation-time=${WP}/stable/presentation-time/presentation-time.xml)
