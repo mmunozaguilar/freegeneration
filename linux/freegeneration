@@ -4,6 +4,7 @@
 # freegeneration N [programa…]            atajo de FG_Multiplier=N.
 # freegeneration ventana                 abre la ventana de ajustes, con un perfil por juego. Lo que diga la línea de Steam manda sobre el perfil.
 # freegeneration hud [--in-game]         abre o cierra el menú HUD flotante (con --in-game o sin entorno gráfico, alterna ~/.cache/freegeneration/hud-toggle).
+# freegeneration bench [--last]          inicia/detiene la grabación CSV en el juego abierto (o muestra el último resumen con --last).
 # freegeneration freesync                 activa o desactiva apagar FreeSync mientras interpola (lo devuelve al apagar). Viene desactivado.
 # Al abrir un programa se enciende solo cuando su ventana lleva unos 2 s delante; Ctrl+Alt+S apaga y enciende. Si el programa usa MangoHud (MANGOHUD=1): le añade los fps en pantalla y, si nadie puso fps_limit,
 # limita el juego a Hz de la pantalla principal (o FG_Target_FPS) / FG_Multiplier (con FG_Adaptive=1, siempre / 2; con 2, sin límite por fuera). Todo por variables: no edita MangoHud.conf.
@@ -90,7 +91,24 @@ case "$1" in
     fi
     : > "$d/hud-toggle"
     exit $? ;;
-  -h|--help) echo "$uso"; echo; echo "Comandos: ventana | hud [--in-game] | freesync | anticheat | N [programa...]"; exit ;;
+  bench)
+    shift
+    case "${1:-}" in
+      --last|last|ultimo|último)
+        if [ -r "$d/bench-last" ]; then
+          txt=$(head -n1 "$d/bench-last")
+          if [ -r "$txt" ]; then cat "$txt"; exit 0; fi
+        fi
+        echo "freegeneration: aún no hay ningún benchmark guardado en $d/bench" >&2
+        exit 1 ;;
+      ''|toggle)
+        : > "$d/bench-toggle"
+        exit $? ;;
+      *)
+        echo "uso: freegeneration bench [--last]" >&2
+        exit 2 ;;
+    esac ;;
+  -h|--help) echo "$uso"; echo; echo "Comandos: ventana | hud [--in-game] | bench [--last] | freesync | anticheat | N [programa...]"; exit ;;
   *[!0-9]*|'') ;;
   *) n=$1; shift ;;
 esac
@@ -147,7 +165,7 @@ fi
 printf '%s\n' "$a" | grep . > "$d/ajustes.nuevo"; mv "$d/ajustes.nuevo" "$d/ajustes" || exit 1
 [ "$juego" ] || exit 0
 export DISABLE_LSFGVK=1 # si no, interpolarían los dos
-rm -f "$d/fps" "$d/parado" "$d/dentro" "$d/motivo" "$d/fallo" # restos de un juego que se cerró a lo bruto
+rm -f "$d/fps" "$d/parado" "$d/dentro" "$d/motivo" "$d/fallo" "$d/bench-toggle" # restos de un juego que se cerró a lo bruto
 hercios() {
   h=
   if command -v kscreen-doctor >/dev/null 2>&1; then

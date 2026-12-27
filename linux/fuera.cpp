@@ -3,6 +3,7 @@
 // Wayland (GNOME, Hyprland, Sway, Cosmic) usa XDG Desktop Portal (ScreenCast) con wlr-layer-shell o xdg-shell.
 #include "escala_vk.h"
 #include "../ajustes.h"
+#include "../bench.h"
 #include "zkde-screencast.h"
 #include "plasma-window.h"
 #define namespace namespace_ // el protocolo usa una palabra reservada de C++
@@ -423,8 +424,10 @@ struct Blit { VkCommandBuffer c; VkSemaphore acquired; VkFence done; int fps = 0
 static constexpr int RING = 8;
 static Blit ring[RING]; static uint32_t turn;
 static VkSwapchainKHR swap; static std::vector<VkImage> screen; static std::vector<VkSemaphore> ready;
-struct Item { VkImage img; int64_t at, pts; bool real; };
+struct Item { VkImage img; int64_t at, pts; bool real; float t = 1.0f; int mult = 1; double realGap = 0.0; double gpuMs = 0.0; };
 static std::deque<Item> plan; // cuadros por mostrar, en orden
+static fg_bench::Recorder bench;
+static int64_t benchPollAt = 0;
 static uint64_t frame; static int64_t lastPts, base; static double dt;
 static bool visible;
 
@@ -441,7 +444,7 @@ static double lane() { return early() || phase > cut + 0.3 ? phase : cut + 0.3; 
 // FG_SHOW_FPS: los fps que salen por la pantalla, arriba a la derecha. Un trozo del búfer por elemento de ring: así no se pinta sobre lo que la GPU está leyendo.
 static int fpsNow; // 0: aún no se sabe
 static struct { VkBuffer buf; VkDeviceMemory mem; uint8_t* map; VkDeviceSize each; uint32_t s, w, h; } label; // s: píxeles por punto de la letra
-static constexpr int LABEL = 8; // letras: «1000 FPS»
+static constexpr int LABEL = 12; // letras: «1000 FPS REC»
 
 static void buildLabel() {
     label.s = std::max(1u, screenH / 288); label.w = (LABEL * 4 + 1) * label.s; label.h = 7 * label.s;
@@ -457,17 +460,25 @@ static void buildLabel() {
 static void dropLabel() { vkDestroyBuffer(dev, label.buf, nullptr); vkFreeMemory(dev, label.mem, nullptr); label = {}; }
 
 static void drawLabel(Blit& b, VkImage to) {
-    char text[16]; const int n = snprintf(text, sizeof text, "%d FPS", std::min(fpsNow, 9999));
+    const bool rec = bench.active();
+    char text[20];
+    int n = 0;
+    if (rec && fpsNow) n = snprintf(text, sizeof text, "%d FPS REC", std::min(fpsNow, 999));
+    else if (rec) n = snprintf(text, sizeof text, "REC");
+    else n = snprintf(text, sizeof text, "%d FPS", std::min(fpsNow, 9999));
+    const int tag = (std::min(fpsNow, 9999) << 1) | (rec ? 1 : 0);
     const uint32_t w = (n * 4 + 1) * label.s, edge = 2 * label.s;
     if (w + edge > screenW || label.h + edge > screenH) return;
     const VkDeviceSize at = (&b - ring) * label.each;
-    if (b.fps != fpsNow) {
-        b.fps = fpsNow;
+    if (b.fps != tag) {
+        b.fps = tag;
         static const uint16_t digits[] = { 075557, 026227, 071747, 071717, 055711, 074717, 074757, 071111, 075757, 075717 }; // 3x5, una cifra octal por fila
         for (uint32_t y = 0; y < label.h; y++) for (uint32_t x = 0; x < w; x++) {
             const int row = int(y / label.s) - 1, col = int(x / label.s) - 1;
             const char k = col >= 0 ? text[std::min(col / 4, n - 1)] : ' ';
-            const int g = k >= '0' && k <= '9' ? digits[k - '0'] : k == 'F' ? 074744 : k == 'P' ? 075744 : k == 'S' ? 074717 : 0;
+            const int g = k >= '0' && k <= '9' ? digits[k - '0']
+                        : k == 'F' ? 074744 : k == 'P' ? 075744 : k == 'S' ? 074717
+                        : k == 'R' ? 075765 : k == 'E' ? 074747 : k == 'C' ? 074447 : 0;
             const bool on = row >= 0 && row < 5 && col >= 0 && col % 4 < 3 && g >> (14 - row * 3 - col % 4) & 1;
             const size_t i = size_t(y) * w + x; // blanco de 203 nits en HDR, como el de los menús
             if (curFmt == VK_FORMAT_R16G16B16A16_SFLOAT) ((uint64_t*)(label.map + at))[i] = !on ? 0x3C00000000000000 : curHdr ? 0x3C00411441144114 : 0x3C003C003C003C00;
@@ -492,7 +503,48 @@ static void report(int64_t t) {
         st.late / std::max(st.in, 1), st.gpu / std::max(st.in, 1), st.buf / std::max(st.in, 1), st.comp / std::max(st.nlat, 1), phase, cut, st.flags & WP_PRESENTATION_FEEDBACK_KIND_ZERO_COPY ? ", directo" : "");
     int64_t p = st.prev; st = {}; st.t0 = t; st.prev = p;
 }
-struct Sent { int64_t pts, at; };
+static void finishBench() {
+    if (!bench.active()) return;
+    const auto res = bench.stop();
+    if (res.ok) {
+        LOG("benchmark guardado: %s (%.1f -> %.1f fps, 1%% low %.1f, p99 %.2f ms, jitter %.2f ms)",
+            res.txtPath.c_str(), res.summary.realFps, res.summary.outFps,
+            res.summary.low1Fps, res.summary.p99Ms, res.summary.pacingJitterMs);
+    } else {
+        LOG("benchmark detenido sin muestras válidas o sin permiso de escritura");
+    }
+}
+
+static void pollBenchTrigger(const Settings& cfg) {
+    const int64_t tNow = now();
+    if (tNow < benchPollAt) return;
+    benchPollAt = tNow + 200'000'000;
+    if (unlink(cache("bench-toggle").c_str()) != 0) return;
+    if (bench.active()) {
+        finishBench();
+        return;
+    }
+    fg_bench::Meta meta{};
+    meta.mode = portalMode ? "fuera_portal" : "fuera";
+    meta.game = target ? target->title : "portal";
+    meta.width = W;
+    meta.height = H;
+    meta.hz = period > 0 ? (1e9 / period) : 0.0;
+    meta.mult = cfg.mult;
+    meta.adaptive = cfg.adaptive;
+    meta.targetFps = cfg.target;
+    meta.smooth = cfg.smooth;
+    meta.lowLatency = cfg.lowLatency;
+    meta.extrapolate = cfg.extrapolate;
+    meta.perf = cfg.perf;
+    meta.flow = cfg.flow;
+    meta.fp16 = float16;
+    meta.hdr = curHdr > 0;
+    bench.start(meta, tNow / 1e6);
+    LOG("benchmark CSV iniciado («freegeneration bench» para detener)");
+}
+
+struct Sent { int64_t pts, at; bool isReal; float t; int mult; double realGap; double gpuMs; };
 static void measure(const Item& it) { // KWin dice cuándo salió de verdad por la pantalla el próximo commit
     if (!presentation) return;
     static const wp_presentation_feedback_listener l = {
@@ -509,13 +561,21 @@ static void measure(const Item& it) { // KWin dice cuándo salió de verdad por 
             if (early() || phase > 0.7) retryAt = 0;
             else if (!retryAt) retryAt = t + retryGap;
             else if (t > retryAt) { cut = phase + 0.11; lateRun = 0; retryAt = 0; retryGap = std::min<int64_t>(retryGap * 2, 64'000'000'000); }
-            if (st.prev) { double g = (t - st.prev) / 1e6; if (g < 200) { st.shown++; st.sum += g; st.sum2 += g * g; st.worst = std::max(st.worst, g); } }
-            if (pts) { double e = (t - pts) / 1e6; st.lat += e; st.comp += (t - s.at) / 1e6; st.latMax = std::max(st.latMax, e); st.nlat++; }
+            double gMs = -1.0;
+            if (st.prev) { double g = (t - st.prev) / 1e6; if (g < 200) { gMs = g; st.shown++; st.sum += g; st.sum2 += g * g; st.worst = std::max(st.worst, g); } }
+            const double e2eMs = pts ? (t - pts) / 1e6 : 0.0;
+            if (pts) { st.lat += e2eMs; st.comp += (t - s.at) / 1e6; st.latMax = std::max(st.latMax, e2eMs); st.nlat++; }
+            if (bench.active()) bench.record(t / 1e6, gMs, s.isReal ? s.realGap : 0.0, s.gpuMs, s.isReal, s.t, s.mult, false, e2eMs);
             st.prev = t; st.flags = flags;
             wp_presentation_feedback_destroy(p); report(t);
         },
-        [](void* d, struct wp_presentation_feedback* p) { delete (Sent*)d; st.lost++; wp_presentation_feedback_destroy(p); } };
-    wp_presentation_feedback_add_listener(wp_presentation_feedback(presentation, surf), &l, new Sent{ it.real ? it.pts : 0, now() });
+        [](void* d, struct wp_presentation_feedback* p) {
+            const Sent s = *(Sent*)d; delete (Sent*)d;
+            st.lost++;
+            if (bench.active()) bench.record(now() / 1e6, 0.0, s.isReal ? s.realGap : 0.0, s.gpuMs, s.isReal, s.t, s.mult, true, 0.0);
+            wp_presentation_feedback_destroy(p);
+        } };
+    wp_presentation_feedback_add_listener(wp_presentation_feedback(presentation, surf), &l, new Sent{ it.real ? it.pts : 0, now(), it.real, it.t, it.mult, it.realGap, it.gpuMs });
 }
 
 // Todos los cuadros se entregan en el mismo punto del refresco: en cuanto suelen estar listos, pero lejos del corte de KWin.
@@ -563,7 +623,7 @@ static void show(const Item& it) {
             c.dstOffset = { int32_t(screenW - upW) / 2, int32_t(screenH - upH) / 2, 0 }; c.extent = { upW, upH, 1 };
         }
         f.CmdCopyImage(b.c, img, VK_IMAGE_LAYOUT_GENERAL, screen[i], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &c);
-        if (fpsNow && settings().showFps) drawLabel(b, screen[i]);
+        if ((fpsNow && settings().showFps) || bench.active()) drawLabel(b, screen[i]);
     } else {
         VkClearColorValue zero{}; VkImageSubresourceRange all{ VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
         vkCmdClearColorImage(b.c, screen[i], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &zero, 1, &all);
@@ -572,6 +632,9 @@ static void show(const Item& it) {
     submit(b.c, b.acquired, ready[i], b.done);
     setOpaque(it.img != VK_NULL_HANDLE);
     measure(it);
+    if (!presentation && it.img && bench.active()) {
+        bench.record(now() / 1e6, -1.0, it.real ? it.realGap : 0.0, it.gpuMs, it.real, it.t, it.mult, false, 0.0);
+    }
     VkPresentInfoKHR pi{ VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, nullptr, 1, &ready[i], 1, &swap, &i, nullptr };
     VK(vkQueuePresentKHR(queue, &pi));
     visible = it.img;
@@ -723,6 +786,7 @@ static VkImage import(pw_buffer* b) { // la primera vez que llega cada búfer
 
 static void onFrame(pw_buffer* b) {
     const Settings cfg = settings();
+    pollBenchTrigger(cfg);
     if (cfg.flow != flowScale || cfg.scale != scaleUsed || cfg.lowLatency != lowLatUsed) { if (!restarting) { restarting = true; restart(); } return; }
     auto h = (spa_meta_header*)spa_buffer_find_meta_data(b->buffer, SPA_META_Header, sizeof(spa_meta_header));
     const int64_t pts = h && h->pts > 0 ? h->pts : now();
@@ -771,6 +835,7 @@ static void onFrame(pw_buffer* b) {
     const bool smooth = !extrap && (cfg.smooth || fill) && M > 1;
     const bool lowLat = !extrap && !smooth && cfg.lowLatency && M > 1 && dt > 0;
     const double llStep = !lowLat ? step : period ? std::max(1.0, std::round(step * 0.65 / period)) * period : step * 0.65; // separación entre cuadros en pantalla
+    const double realGapMs = steady ? (gap / 1e6) : 0.0;
     if (extrap) {
         // Extrapolación: termina la copia primero, muestra el cuadro real al instante (k = 0, t = 1.0f) y programa M-1 extrapolados (t > 1) después.
         flow.live = false;
@@ -779,25 +844,26 @@ static void onFrame(pw_buffer* b) {
         const int64_t tCopy = now();
         plan.clear();
         lastAt = tCopy;
-        show({ ip->real(s), tCopy, pts, true });
+        show({ ip->real(s), tCopy, pts, true, 1.0f, M, realGapMs, 0.0 });
         float tEx[Smoother::MAX];
         for (int k = 1; k < M; k++) tEx[k - 1] = 1.0f + float(k) / M;
         begin(c);
         ip->record(c, s, M - 1, tEx, cfg.perf, 2 * cfg.ui);
         submit(c, VK_NULL_HANDLE, VK_NULL_HANDLE, slot[s].done);
         wait(slot[s].done);
-        const int64_t t = now(); st.gpu += (t - t0) / 1e6;
+        const int64_t t = now(); const double frameGpuMs = (t - t0) / 1e6; st.gpu += frameGpuMs;
         aim(t);
         lat += ((t - pts) / 1e6 - lat) * (lat == 0 ? 1 : (t - pts) / 1e6 > lat ? 0.3 : 0.05);
         for (int k = 1; k < M; k++) {
             // Refrescos enteros desde su real, no por la rejilla: el real no pasa por ella y, a medio refresco del generado, KWin junta los dos y tira uno.
-            plan.push_back({ ip->generated(s, k), lastAt = tCopy + int64_t(step * k), pts, false });
+            plan.push_back({ ip->generated(s, k), lastAt = tCopy + int64_t(step * k), pts, false, tEx[k - 1], M, 0.0, frameGpuMs });
         }
         base = tCopy;
         st.buf += (plan.empty() ? 0 : plan.back().at - t) / 1e6;
         tick();
         return;
     }
+    const double genStepRatio = M > 1 ? std::min(llStep / dt, 1.0 / M) : 0.0;
     if (smooth) {
         if (flow.live && flow.next) flow.next = (grid(birth + int64_t(flow.next * 1e6)) - birth) / 1e6;
         n = flow.plan((pts - birth) / 1e6, lat, M, period / 1e6, o, fill ? std::max(goal, double(period)) / 1e6 : 0);
@@ -806,17 +872,17 @@ static void onFrame(pw_buffer* b) {
     } else {
         flow.live = false;
         // En baja latencia llStep acerca los generados al real (0,65 del reparto, a refrescos enteros) y calcula cada t para su instante real en pantalla.
-        ip->record(c, s, M, cfg.perf, 2 * cfg.ui, M > 1 ? std::min(llStep / dt, 1.0 / M) : 0);
+        ip->record(c, s, M, cfg.perf, 2 * cfg.ui, genStepRatio);
     }
     submit(c, VK_NULL_HANDLE, VK_NULL_HANDLE, slot[s].done);
     wait(slot[s].done);
-    const int64_t t = now(); st.gpu += (t - t0) / 1e6;
+    const int64_t t = now(); const double frameGpuMs = (t - t0) / 1e6; st.gpu += frameGpuMs;
     aim(t);
     lat += ((t - pts) / 1e6 - lat) * (lat == 0 ? 1 : (t - pts) / 1e6 > lat ? 0.3 : 0.05);
     if (smooth) {
         for (int k = 0, made = 0; k < n; k++) {
             const bool real = o[k].t == 1;
-            plan.push_back({ real ? ip->real(s) : ip->generated(s, ++made), lastAt = birth + int64_t(o[k].at * 1e6), pts, real });
+            plan.push_back({ real ? ip->real(s) : ip->generated(s, ++made), lastAt = birth + int64_t(o[k].at * 1e6), pts, real, o[k].t, n, real ? realGapMs : 0.0, frameGpuMs });
         }
         base = t;
         st.buf += (plan.empty() ? 0 : plan.back().at - t) / 1e6;
@@ -833,7 +899,8 @@ static void onFrame(pw_buffer* b) {
             const int64_t at = pushed ? cur + int64_t(llStep) : cur;
             const int64_t limit = t + int64_t(llStep * (k - 1)) + (period ? period * (k == M ? 2 : 3) / (k == M ? 1 : 2) : int64_t(dt));
             if (at > limit) continue; // el juego va más rápido que los refrescos disponibles: saltar generado antes que acumular cola
-            plan.push_back({ k < M ? ip->generated(s, k) : ip->real(s), lastAt = cur = at, pts, k == M });
+            const float tk = k == M ? 1.0f : float(1.0 - (M - k) * genStepRatio);
+            plan.push_back({ k < M ? ip->generated(s, k) : ip->real(s), lastAt = cur = at, pts, k == M, tk, M, k == M ? realGapMs : 0.0, frameGpuMs });
             pushed = true;
         }
         base = t;
@@ -853,7 +920,8 @@ static void onFrame(pw_buffer* b) {
         if (hurry && k < M && at < lastAt + period * 3 / 4) continue;
         const int64_t a = M > 1 ? snap(at, k == M) : at;
         if (!first) first = a;
-        if (a) plan.push_back({ k < M ? ip->generated(s, k) : ip->real(s), a, pts, k == M });
+        const float tk = k == M ? 1.0f : float(1.0 - (M - k) * (M > 1 ? (1.0 / M) : 0.0));
+        if (a) plan.push_back({ k < M ? ip->generated(s, k) : ip->real(s), a, pts, k == M, tk, M, k == M ? realGapMs : 0.0, frameGpuMs });
     }
     spare = M > 1 && period && first - t > period * (0.95 + lane() - phase) ? spare + 1 : 0;
     st.buf += (plan.empty() ? 0 : plan.back().at - t) / 1e6;
@@ -1499,6 +1567,7 @@ int main(int argc, char** argv) { // sin argumentos: el atajo; «--juego PID»: 
         break;
     }
     if (!game) toggle();
+    std::atexit(finishBench);
     for (auto v : { "DISABLE_LSFGVK", "DISABLE_MANGOHUD", "DISABLE_FREEGENERATION" }) setenv(v, "1", 1); // que ninguna otra capa se enganche a nuestros cuadros
     pw_init(&argc, &argv);
     dpy = wl_display_connect(nullptr);
@@ -1548,6 +1617,7 @@ int main(int argc, char** argv) { // sin argumentos: el atajo; «--juego PID»: 
             return;
         }
         if (outputOf(*target) != home) freesyncRestore(); // si se mudó de pantalla, no dejar FreeSync apagado en la anterior
+        finishBench();
         char self[4096] = {}; if (readlink("/proc/self/exe", self, sizeof self - 1) < 0) exit(1);
         execl(self, args[0], target->uuid.c_str(), nullptr); exit(1);
     }, nullptr);

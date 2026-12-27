@@ -4,6 +4,7 @@
 #include "interpolator.h"
 #include "capture.h"
 #include "ajustes.h"
+#include "bench.h"
 #include "windows/scaler.h"
 #include "windows/cunny.h"
 #include "windows/hud.h"
@@ -91,8 +92,11 @@ static void copyProfileLabel(wchar_t* out, int n) {
     ReleaseSRWLockShared(&g_labelLock);
 }
 
-static constexpr int  ID_HOTKEY_HUD    = 1;
-static constexpr UINT WM_FG_TOGGLE_HUD = WM_APP + 10;
+static constexpr int  ID_HOTKEY_HUD      = 1;
+static constexpr int  ID_HOTKEY_BENCH    = 2;
+static constexpr UINT WM_FG_TOGGLE_HUD   = WM_APP + 10;
+static constexpr UINT WM_FG_TOGGLE_BENCH = WM_APP + 11;
+static std::atomic<int> g_benchActive{ 0 };
 
 // Estadísticas expuestas vía GetStats y HUD in-game.
 static std::atomic<int>   g_statActive{ 0 };
@@ -199,7 +203,10 @@ struct Engine {
     CunnyScaler cunny;
     Capture cap;
     InGameHud hud;
+    fg_bench::Recorder bench;
     bool hotkeyReg = false;
+    bool benchKeyReg = false;
+    double lastRealGapMs = 0.0;
     HANDLE arrived = nullptr, timer = nullptr;
 
     SIZE capSize{};       // tamaño de la textura capturada por WGC
@@ -410,6 +417,42 @@ struct Engine {
         hud.show(g_target);
     }
 
+    void finishBench() {
+        if (!bench.active()) return;
+        const auto res = bench.stop();
+        g_benchActive = 0;
+        if (res.ok) {
+            char msg[512];
+            std::snprintf(msg, sizeof msg, "freegeneration: benchmark guardado: %s (%.1f -> %.1f fps, 1%% low %.1f, p99 %.2f ms)\n",
+                          res.txtPath.c_str(), res.summary.realFps, res.summary.outFps, res.summary.low1Fps, res.summary.p99Ms);
+            OutputDebugStringA(msg);
+        }
+    }
+
+    void toggleBench() {
+        if (bench.active()) {
+            finishBench();
+            return;
+        }
+        fg_bench::Meta meta{};
+        meta.mode = "windows";
+        meta.width = static_cast<uint32_t>(outSize.cx > 0 ? outSize.cx : srcSize.cx);
+        meta.height = static_cast<uint32_t>(outSize.cy > 0 ? outSize.cy : srcSize.cy);
+        meta.hz = monitorHz;
+        meta.mult = g_mult.load();
+        meta.adaptive = g_adaptive.load();
+        meta.targetFps = g_targetFps.load();
+        meta.smooth = g_smooth.load() != 0;
+        meta.lowLatency = g_lowLatency.load() != 0;
+        meta.extrapolate = g_extrapolate.load() != 0;
+        meta.perf = g_perf.load() != 0;
+        meta.flow = g_flowScale.load();
+        meta.hdr = hdrActive;
+        bench.start(meta, now() / 1e4);
+        g_benchActive = 1;
+        OutputDebugStringA("freegeneration: benchmark CSV iniciado (F7 para detener)\n");
+    }
+
     static LRESULT CALLBACK overlayWndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         if (msg == WM_NCCREATE) {
             auto* cs = reinterpret_cast<CREATESTRUCTW*>(lp);
@@ -421,8 +464,16 @@ struct Engine {
                 self->toggleHud(false);
                 return 0;
             }
+            if (msg == WM_HOTKEY && wp == ID_HOTKEY_BENCH) {
+                self->toggleBench();
+                return 0;
+            }
             if (msg == WM_FG_TOGGLE_HUD) {
                 self->toggleHud(true);
+                return 0;
+            }
+            if (msg == WM_FG_TOGGLE_BENCH) {
+                self->toggleBench();
                 return 0;
             }
         }
@@ -438,6 +489,7 @@ struct Engine {
         SetLayeredWindowAttributes(wnd, 0, 255, LWA_ALPHA); // opaca, pero los clics pasan al juego
         g_overlayWnd.store(wnd, std::memory_order_release);
         hotkeyReg = RegisterHotKey(wnd, ID_HOTKEY_HUD, MOD_NOREPEAT, VK_INSERT) != FALSE;
+        benchKeyReg = RegisterHotKey(wnd, ID_HOTKEY_BENCH, MOD_NOREPEAT, VK_F7) != FALSE;
         g_hudKeyOk = hotkeyReg ? 1 : 0;
 
         HudCallbacks hcb{};
@@ -647,6 +699,7 @@ struct Engine {
         lastCapTime = capTime;
         const bool steady = ++frames > 1 && d100 > 0 && d100 < 1e6; // parones > 100 ms: no se interpola
         const double gapMs = d100 / 1e4;
+        lastRealGapMs = steady ? gapMs : 0.0;
         if (!steady) {
             dt100 = 0;
             meanMs = {};
@@ -739,6 +792,10 @@ struct Engine {
                 renderAndPresent(t);
                 HRESULT hr = swap->Present(0, flags ? DXGI_PRESENT_ALLOW_TEARING : 0);
                 if (FAILED(hr)) return hr;
+                if (bench.active()) {
+                    const bool isReal = (t == 1.0f);
+                    bench.record(now() / 1e4, -1.0, isReal ? lastRealGapMs : 0.0, latMs, isReal, t, planCount, false, 0.0);
+                }
                 setVisible(true);
                 updateStats(false, true);
             }
@@ -757,6 +814,10 @@ struct Engine {
             renderAndPresent(t);
             HRESULT hr = swap->Present(0, flags ? DXGI_PRESENT_ALLOW_TEARING : 0);
             if (FAILED(hr)) return hr;
+            if (bench.active()) {
+                const bool isReal = (t == 1.0f);
+                bench.record(now() / 1e4, -1.0, isReal ? lastRealGapMs : 0.0, latMs, isReal, t, steps, false, 0.0);
+            }
             setVisible(true);
             updateStats(false, true);
         }
@@ -786,10 +847,15 @@ struct Engine {
     }
 
     ~Engine() {
+        finishBench();
         g_overlayWnd.store(nullptr, std::memory_order_release);
         if (wnd && hotkeyReg) {
             UnregisterHotKey(wnd, ID_HOTKEY_HUD);
             hotkeyReg = false;
+        }
+        if (wnd && benchKeyReg) {
+            UnregisterHotKey(wnd, ID_HOTKEY_BENCH);
+            benchKeyReg = false;
         }
         hud.destroy();
         g_paused = 0;
@@ -931,6 +997,13 @@ FG_API void ToggleHud() {
     HWND w = g_overlayWnd.load(std::memory_order_acquire);
     if (w && IsWindow(w)) PostMessageW(w, WM_FG_TOGGLE_HUD, 0, 0);
 }
+
+// Inicia o detiene la grabación de benchmark CSV (equivalente a pulsar F7).
+FG_API void fgToggleBench() {
+    HWND w = g_overlayWnd.load(std::memory_order_acquire);
+    if (w && IsWindow(w)) PostMessageW(w, WM_FG_TOGGLE_BENCH, 0, 0);
+}
+FG_API int fgIsBenchActive() { return g_benchActive.load(); }
 
 // Lee los ajustes actuales en vivo (incluyendo cambios hechos desde el HUD in-game).
 FG_API void GetSettings(int* mult, float* flow, int* perf, float* ui, int* adaptive,

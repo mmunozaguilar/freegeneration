@@ -179,7 +179,7 @@ inline HudSettings readSettingsFresh() {
 
 class HudInput {
 public:
-    enum Action { ACT_TOGGLE = 0, ACT_CLOSE, ACT_UP, ACT_DOWN, ACT_LEFT, ACT_RIGHT, ACT_ENTER, ACT_COUNT };
+    enum Action { ACT_TOGGLE = 0, ACT_CLOSE, ACT_UP, ACT_DOWN, ACT_LEFT, ACT_RIGHT, ACT_ENTER, ACT_BENCH, ACT_COUNT };
 
 private:
     using FnOpenDisplay = void* (*)(const char*);
@@ -288,6 +288,7 @@ private:
         kc[ACT_RIGHT][1]  = pKs(x11Dpy, 0xff98UL); // XK_KP_Right
         kc[ACT_ENTER][0]  = pKs(x11Dpy, 0xff0dUL); // XK_Return
         kc[ACT_ENTER][1]  = pKs(x11Dpy, 0xff8dUL); // XK_KP_Enter
+        kc[ACT_BENCH][0]  = pKs(x11Dpy, 0xffc4UL); // XK_F7
 
         char keys[32] = {};
         pXQueryKeymap(x11Dpy, keys);
@@ -367,10 +368,16 @@ public:
         bool any = false;
         for (int a = 0; a < ACT_COUNT; a++) out[a] = false;
 
-        // Ruta 3: trigger atómico por archivo ~/.cache/freegeneration/hud-toggle
+        // Ruta 3: trigger atómico por archivo ~/.cache/freegeneration/hud-toggle y bench-toggle
         if (unlink(cache("hud-toggle").c_str()) == 0) {
             if (tryFire(ACT_TOGGLE, now, 120)) {
                 out[ACT_TOGGLE] = true;
+                any = true;
+            }
+        }
+        if (unlink(cache("bench-toggle").c_str()) == 0) {
+            if (tryFire(ACT_BENCH, now, 250)) {
+                out[ACT_BENCH] = true;
                 any = true;
             }
         }
@@ -385,10 +392,10 @@ public:
             for (int a = 0; a < ACT_COUNT; a++) {
                 const bool down = x11KeyDown(keys, kc[a][0]) || x11KeyDown(keys, kc[a][1]);
                 const bool isArrow = (a == ACT_UP || a == ACT_DOWN || a == ACT_LEFT || a == ACT_RIGHT);
-                const int deb = isArrow ? 90 : 200;
+                const int deb = isArrow ? 90 : 250;
                 if (down && !x11Prev[a]) {
                     x11DownAt[a] = now;
-                    if ((hudOpen || a == ACT_TOGGLE) && tryFire((Action)a, now, deb)) {
+                    if ((hudOpen || a == ACT_TOGGLE || a == ACT_BENCH) && tryFire((Action)a, now, deb)) {
                         out[a] = true;
                         any = true;
                     }
@@ -419,12 +426,13 @@ public:
                     case KEY_RIGHT:   act = ACT_RIGHT; allowRepeat = true; break;
                     case KEY_ENTER:
                     case KEY_KPENTER: act = ACT_ENTER; break;
+                    case KEY_F7:      act = ACT_BENCH; break;
                     default: break;
                 }
                 if (act == ACT_COUNT) continue;
                 if (ev.value == 2 && (!allowRepeat || !hudOpen)) continue;
-                if (!hudOpen && act != ACT_TOGGLE) continue;
-                const int deb = allowRepeat ? 90 : 200;
+                if (!hudOpen && act != ACT_TOGGLE && act != ACT_BENCH) continue;
+                const int deb = allowRepeat ? 90 : 250;
                 if (tryFire(act, now, deb)) {
                     out[act] = true;
                     any = true;
@@ -449,13 +457,16 @@ struct Telemetry {
     bool fifoRelaxed = false;
     float sharpen = 0.0f;
     bool paused = false;
+    bool benchActive = false;
+    double benchSec = 0.0;
+    bool showFps = false;
 };
 
 class HudOverlay {
     static constexpr uint32_t MAX_ROWS = 20;
     static constexpr uint32_t MAX_COLS = 48;
-    static constexpr int NUM_ITEMS = 12;
-    static constexpr uint32_t ROW_COUNT = 4u + static_cast<uint32_t>(NUM_ITEMS); // 16 filas (<= MAX_ROWS)
+    static constexpr int NUM_ITEMS = 13;
+    static constexpr uint32_t ROW_COUNT = 4u + static_cast<uint32_t>(NUM_ITEMS); // 17 filas (<= MAX_ROWS)
     static_assert(ROW_COUNT <= MAX_ROWS, "HudOverlay::ROW_COUNT exceeds MAX_ROWS");
     static constexpr uint32_t MAX_SETS = Interpolator::SLOTS * Interpolator::MAXM + 6;
 
@@ -503,6 +514,7 @@ class HudOverlay {
     HudInput input;
     HudSettings cfg{};
     Clock::time_point nextRefresh{};
+    bool benchToggleReq = false;
 
     static void clearRow(Ubo& u, uint32_t row) {
         if (row >= MAX_ROWS) return;
@@ -644,6 +656,9 @@ class HudOverlay {
                 cfg.base.log = !cfg.base.log;
                 persistSetting("FG_LOG", cfg.base.log ? "1" : "0");
                 break;
+            case 12: // Benchmark CSV (F7)
+                benchToggleReq = true;
+                break;
             default:
                 break;
         }
@@ -722,9 +737,10 @@ class HudOverlay {
         if (tel.presentWait) badges += " PW";
         if (tel.fifoRelaxed) badges += " FR";
         if (tel.sharpen > 0.01f) badges += " RCAS";
+        if (tel.benchActive) badges += " REC";
         putText(u, 2, 13, badges.c_str());
 
-        // Filas 3..14: controles interactivos
+        // Filas 3..15: controles interactivos
         static const char* const LABELS[NUM_ITEMS] = {
             "Estado",
             "Multiplicador",
@@ -737,7 +753,8 @@ class HudOverlay {
             "Flujo (Flow Scale)",
             "Proteccion HUD",
             "Nitidez RCAS",
-            "Log"
+            "Log",
+            "Benchmark CSV"
         };
         char val[32];
         char decorated[40];
@@ -766,6 +783,10 @@ class HudOverlay {
                     break;
                 }
                 case 11: std::snprintf(val, sizeof val, "%s", cfg.base.log ? "Si" : "No"); break;
+                case 12:
+                    if (tel.benchActive) std::snprintf(val, sizeof val, "REC %ds", static_cast<int>(tel.benchSec));
+                    else std::snprintf(val, sizeof val, "Listo (F7)");
+                    break;
                 default: val[0] = '\0'; break;
             }
             if (i == sel) std::snprintf(decorated, sizeof decorated, "< %s >", val);
@@ -773,26 +794,34 @@ class HudOverlay {
             putRight(u, row, MAX_COLS, decorated);
         }
 
-        // Fila 15: ayuda
-        putText(u, numRows - 1u, 0, "Up/Dn:Mover  Lt/Rt:Cambiar  Ins/Esc:Cerrar");
+        // Fila 16: ayuda
+        putText(u, numRows - 1u, 0, "Up/Dn:Mov Lt/Rt:Mod F7:CSV Ins/Esc:Cer");
     }
 
     void buildMiniUbo(Ubo& u, const Telemetry& tel) {
         std::memset(&u, 0, sizeof(u));
-        char txt[32];
+        char fpsTxt[24];
         if (tel.paused) {
             if (tel.outFps > 0.5)
-                std::snprintf(txt, sizeof txt, "%d FPS OFF", static_cast<int>(std::lround(tel.outFps)));
+                std::snprintf(fpsTxt, sizeof fpsTxt, "%d FPS OFF", static_cast<int>(std::lround(tel.outFps)));
             else
-                std::snprintf(txt, sizeof txt, "-- FPS OFF");
+                std::snprintf(fpsTxt, sizeof fpsTxt, "-- FPS OFF");
         } else if (tel.realFps > 0.5 && tel.outFps > 0.5) {
             if (tel.outFps > tel.realFps * 1.15)
-                std::snprintf(txt, sizeof txt, "%d->%d FPS",
+                std::snprintf(fpsTxt, sizeof fpsTxt, "%d->%d FPS",
                               static_cast<int>(std::lround(tel.realFps)), static_cast<int>(std::lround(tel.outFps)));
             else
-                std::snprintf(txt, sizeof txt, "%d FPS", static_cast<int>(std::lround(tel.outFps)));
+                std::snprintf(fpsTxt, sizeof fpsTxt, "%d FPS", static_cast<int>(std::lround(tel.outFps)));
         } else {
-            std::snprintf(txt, sizeof txt, "-- FPS");
+            std::snprintf(fpsTxt, sizeof fpsTxt, "-- FPS");
+        }
+        char txt[44];
+        if (tel.benchActive) {
+            const int secs = std::max(0, static_cast<int>(tel.benchSec));
+            if (tel.showFps) std::snprintf(txt, sizeof txt, "REC %ds | %s", secs, fpsTxt);
+            else std::snprintf(txt, sizeof txt, "REC %ds CSV", secs);
+        } else {
+            std::snprintf(txt, sizeof txt, "%s", fpsTxt);
         }
 
         const size_t len = std::strlen(txt);
@@ -1001,10 +1030,19 @@ public:
 
     bool visible() const { return visibleFlag().load(std::memory_order_relaxed); }
 
+    bool consumeBenchToggle() {
+        if (!benchToggleReq) return false;
+        benchToggleReq = false;
+        return true;
+    }
+
     void pollInput() {
         bool open = visible();
         bool acts[HudInput::ACT_COUNT] = {};
         if (input.poll(open, acts)) {
+            if (acts[HudInput::ACT_BENCH]) {
+                benchToggleReq = true;
+            }
             if (acts[HudInput::ACT_TOGGLE]) {
                 open = !open;
                 visibleFlag().store(open, std::memory_order_relaxed);

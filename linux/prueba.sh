@@ -128,6 +128,14 @@ rm -f "$t/.cache/freegeneration/hud-toggle"
 l FG_HUD_INGAME=1 DISPLAY=:0 ./freegeneration hud; es "FG_HUD_INGAME=1 hud crea hud-toggle" "$r $(test -e "$t/.cache/freegeneration/hud-toggle" && echo si || echo no)" "0 si"
 rm -f "$t/.cache/freegeneration/hud-toggle"
 l ./freegeneration hud; es "hud sin DISPLAY/WAYLAND crea hud-toggle" "$r $(test -e "$t/.cache/freegeneration/hud-toggle" && echo si || echo no)" "0 si"
+# Subcomando bench (toggle y --last)
+rm -f "$t/.cache/freegeneration/bench-toggle" "$t/.cache/freegeneration/bench-last"
+l ./freegeneration bench; es "bench crea bench-toggle" "$r $(test -e "$t/.cache/freegeneration/bench-toggle" && echo si || echo no)" "0 si"
+l ./freegeneration bench --last > "$t/o"; es "bench --last sin datos" "$r" 1
+l ./freegeneration bench raro > "$t/o"; es "bench argumento inválido" "$r" 2
+printf 'resumen de prueba\n' > "$t/b.txt"; printf '%s\n%s\n' "$t/b.txt" "$t/b.csv" > "$t/.cache/freegeneration/bench-last"
+l ./freegeneration bench --last > "$t/o"; es "bench --last imprime resumen" "$r $(cat "$t/o")" "0 resumen de prueba"
+rm -f "$t/.cache/freegeneration/bench-toggle" "$t/.cache/freegeneration/bench-last"
 python3 -m py_compile ventana.py || { mal=1; echo "MAL py_compile ventana.py"; }
 
 if python3 -c 'import PyQt6.QtQuick' 2>/dev/null; then # la ventana, sin mostrarla, contra un Steam de mentira
@@ -393,7 +401,9 @@ else echo "Punto 4 sin probar: falta PyQt6 con QtQuick"; fi
 
 cat > "$t/p.cpp" <<'C'
 #include "ajustes.h"
+#include "bench.h"
 #include <cassert>
+#include <fstream>
 int adaptive(double hz, double fps, int from) { // KWin entrega las capturas en refrescos enteros: 90 fps en 180 Hz son 2, 2, 1 y 3
     FrameMean mean; int m = from, changes = 0; long at = 0;
     for (int i = 1; i < 4000; i++) {
@@ -461,6 +471,39 @@ int main() {
     for (int from = 1; from <= 4; from++) {
         assert(adaptive(180, 90, from) == 2); assert(adaptive(180, 88, from) == 2); assert(adaptive(180, 60, from) == 3); assert(adaptive(180, 45, from) == 4);
         assert(adaptive(180, 20, from) == 4); assert(adaptive(180, 180, from) == 1); assert(adaptive(144, 72, from) == 2); assert(adaptive(180, 72, from) == 2);
+    }
+    // Grabador CSV (bench.h): métricas, percentiles, formato '.' y no colisión
+    {
+        fg_bench::Recorder rec;
+        fg_bench::Meta meta{}; meta.mode = "layer"; meta.game = "demo 1"; meta.width = 2560; meta.height = 1440; meta.hz = 180.0; meta.mult = 2; meta.fp16 = true;
+        assert(!rec.active());
+        rec.start(meta, 1000.0);
+        assert(rec.active());
+        double ts = 1000.0;
+        for (int i = 0; i < 200; i++) {
+            const double dt = (i == 199) ? 25.0 : 8.333; // 1 tirón al final
+            ts += dt;
+            const bool real = (i % 2) == 1;
+            rec.record(ts, i == 0 ? 0.0 : dt, real ? 16.667 : 0.0, 1.8, real, real ? 1.0f : 0.5f, 2, false, 12.5);
+        }
+        rec.record(ts + 1.0, 0.0, 0.0, 1.8, false, 0.5f, 2, true, 0.0); // 1 descartado
+        const auto r1 = rec.stop();
+        assert(!rec.active() && r1.ok);
+        assert(r1.summary.presented == 200 && r1.summary.reals == 100 && r1.summary.generated == 100 && r1.summary.dropped == 1);
+        assert(std::fabs(r1.summary.effectiveMult - 2.0) < 0.01);
+        assert(std::fabs(r1.summary.p50Ms - 8.333) < 0.01 && r1.summary.maxMs > 24.9 && r1.summary.low1Fps < 80.0 && r1.summary.low1Fps > 35.0);
+        assert(r1.summary.stutterPct > 0.4 && r1.summary.stutterPct < 1.0);
+        assert(std::fabs(r1.summary.gpuMeanMs - 1.8) < 0.01 && std::fabs(r1.summary.e2eMeanMs - 12.5) < 0.01);
+        std::ifstream cf(r1.csvPath); std::string hdr, row1;
+        assert(std::getline(cf, hdr) && hdr == "ts_ms,present_ms,real_dt_ms,gpu_ms,is_real,t,mult,dropped,e2e_ms");
+        assert(std::getline(cf, row1) && row1.find("8.333,0.000,") == 0);
+        size_t commas = 0; for (char c : row1) commas += (c == ',');
+        assert(commas == 8 && fg_bench::fileExists(r1.txtPath));
+        // Segunda grabación en el mismo segundo no sobreescribe la primera
+        rec.start(meta, 2000.0);
+        rec.record(2008.0, 8.0, 16.0, 1.5, true, 1.0f, 2, false, 0.0);
+        const auto r2 = rec.stop();
+        assert(r2.ok && r2.csvPath != r1.csvPath && fg_bench::fileExists(r1.csvPath) && fg_bench::fileExists(r2.csvPath));
     }
 }
 C

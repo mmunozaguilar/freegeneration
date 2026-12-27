@@ -2,6 +2,7 @@
 // No lee memoria del juego ni sus vectores de movimiento, y no modifica sus archivos.
 #include "interpolator_vk.h"
 #include "../ajustes.h"
+#include "../bench.h"
 #include "hud_vk.h"
 #include "Rcas.h"
 #include <vulkan/vk_layer.h>
@@ -285,6 +286,8 @@ struct Swap {
     std::unique_ptr<Interpolator> ip;
     RcasPass rcas;
     fg_hud::HudOverlay hud;
+    fg_bench::Recorder bench;
+    uint32_t benchHdr = 0;
     double hudRealFps = 0, hudOutFps = 0;
 
     // Imágenes que ve el juego. La especificación ya obliga al juego a no llamar a la vez a Acquire y Present.
@@ -307,7 +310,7 @@ struct Swap {
     uint32_t turn = 0;
 
     std::thread th; std::mutex m; std::condition_variable cv;
-    struct Pending { int s, n; Smoother::Out o[Smoother::MAX]; bool fixed, split, extrap; Clock::time_point at; }; // fixed: instantes desde `birth`; si no, desde que la GPU termina
+    struct Pending { int s, n; Smoother::Out o[Smoother::MAX]; bool fixed, split, extrap; Clock::time_point at; double realGap; int mult; }; // fixed: instantes desde `birth`; si no, desde que la GPU termina
     const Clock::time_point birth = Clock::now(); Smoother smooth; std::atomic<double> lat{ 0 }, realHz{ 0 }; // lat: ms GPU; realHz: refresco real de esta pantalla
     bool has = false, stop = false, replaced = false, hasTiming = false, fifoRelaxed = false; Pending pending{};
     std::atomic<VkResult> state{ VK_SUCCESS };
@@ -348,6 +351,7 @@ struct Swap {
     VkResult init(const VkSwapchainCreateInfoKHR& ci, VkFormat fmt) {
         ip.reset(new Interpolator);
         const int hm = hdrMode(ci.imageColorSpace);
+        benchHdr = hm > 0 ? static_cast<uint32_t>(hm) : 0u;
         FG_VK(ip->init(f, d->h, d->mp, fmt, w, h, scale, d->families, hm, d->fp16));
         rcas.configure(f, d->h, d->mp, fmt, w, h, (uint32_t)hm);
         hud.configure(f, d->h, d->gdpa, d->mp, fmt, w, h, (uint32_t)hm);
@@ -477,7 +481,7 @@ struct Swap {
         const bool extrap = cfg.extrapolate && M > 1;
         const bool fixed = !extrap && (cfg.smooth || fill) && M > 1;
         const bool lowLat = !extrap && !fixed && cfg.lowLatency && M > 1;
-        Pending p{ s, M, {}, fixed, false, extrap, now };
+        Pending p{ s, M, {}, fixed, false, extrap, now, steady ? gap : 0.0, M };
         if (extrap) {
             smooth.live = false;
             p.o[0] = { 0.0, 1.0f };
@@ -551,10 +555,55 @@ struct Swap {
         }
     }
 
+    void finishBench() {
+        if (!bench.active()) return;
+        const auto res = bench.stop();
+        if (res.ok) {
+            LOG("benchmark guardado: %s (%.1f -> %.1f fps, 1%% low %.1f, p99 %.2f ms, jitter %.2f ms)",
+                res.txtPath.c_str(), res.summary.realFps, res.summary.outFps,
+                res.summary.low1Fps, res.summary.p99Ms, res.summary.pacingJitterMs);
+        } else {
+            LOG("benchmark detenido sin muestras válidas o sin permiso de escritura");
+        }
+    }
+
+    void toggleBench(const Settings& cfg) {
+        if (bench.active()) {
+            finishBench();
+            return;
+        }
+        static const double envHz = number("FREEGENERATION_HZ");
+        const double liveHz = realHz.load(std::memory_order_relaxed);
+        fg_bench::Meta meta{};
+        meta.mode = "layer";
+        meta.game = fg_hud::activeGameKey();
+        meta.width = w;
+        meta.height = h;
+        meta.hz = liveHz > 0 ? liveHz : envHz;
+        meta.mult = cfg.mult;
+        meta.adaptive = cfg.adaptive;
+        meta.targetFps = cfg.target;
+        meta.smooth = cfg.smooth;
+        meta.lowLatency = cfg.lowLatency;
+        meta.extrapolate = cfg.extrapolate;
+        meta.perf = cfg.perf;
+        meta.flow = cfg.flow;
+        meta.fp16 = d->fp16;
+        meta.antiLag = d->antiLag;
+        meta.presentWait = d->presentWait;
+        meta.fifoRelaxed = fifoRelaxed;
+        meta.hdr = benchHdr > 0;
+        bench.start(meta, ms(Clock::now() - birth));
+        LOG("benchmark CSV iniciado (F7 o «freegeneration bench» para detener)");
+    }
+
     // ---- hilo de presentación
     void run() {
         hud.initInput();
-        struct InputGuard { fg_hud::HudOverlay& h; ~InputGuard() { h.shutdownInput(); } } inputGuard{ hud };
+        struct InputGuard {
+            Swap* self;
+            ~InputGuard() { self->finishBench(); self->hud.shutdownInput(); }
+        } inputGuard{ this };
         Clock::time_point t0 = Clock::now(), prev = t0; int real = 0, shown = 0; double sum2 = 0, worst = 0;
         refreshHz();
         for (;;) {
@@ -624,10 +673,20 @@ struct Swap {
                     releaseAll(false);
                 }
                 if (r < 0) break;
-                if (p.fixed && k + 1 < p.n && Clock::now() > base + span(p.o[k + 1].at)) continue; // ya toca la siguiente
+                if (p.fixed && k + 1 < p.n && Clock::now() > base + span(p.o[k + 1].at)) { // ya toca la siguiente
+                    if (bench.active()) {
+                        bench.record(ms(Clock::now() - birth), 0.0, isGen ? 0.0 : p.realGap,
+                                     lat.load(std::memory_order_relaxed), !isGen, p.o[k].t, p.mult, true, 0.0);
+                    }
+                    continue;
+                }
                 preciseSleepUntil(base + span(p.o[k].at));
                 r = show(img);
                 auto t = Clock::now(); double e = ms(t - prev); prev = t; shown++; sum2 += e * e; worst = std::max(worst, e);
+                if (r >= 0 && bench.active()) {
+                    bench.record(ms(t - birth), e, isGen ? 0.0 : p.realGap,
+                                 lat.load(std::memory_order_relaxed), !isGen, p.o[k].t, p.mult, false, 0.0);
+                }
             }
             if (!waitedAll) releaseAll(!waitedFirst);
             if (r != VK_SUCCESS && r != VK_NOT_READY) { std::lock_guard l(m); state = r; }
@@ -653,6 +712,8 @@ struct Swap {
 
     VkResult show(VkImage img) {
         hud.pollInput();
+        const Settings cfg = settings();
+        if (hud.consumeBenchToggle()) toggleBench(cfg);
         // Si hay >1 presentación en vuelo en la swapchain real, esperar a que termine la penúltima para no acumular cola en el compositor.
         if (d->presentWait && d->WaitForPresentKHR && presentId >= 2) {
             const uint64_t waitId = presentId - 1;
@@ -673,13 +734,13 @@ struct Swap {
         } while (a == VK_TIMEOUT || a == VK_NOT_READY);
         if (a < 0) return a;
         FG_VK(begin(b.c));
-        const Settings cfg = settings();
         VkImage src = img;
         if (cfg.sharpen > 0.01f) rcas.record(b.c, img, cfg.sharpen, &src);
         VkImage hudImg = VK_NULL_HANDLE;
         VkRect2D hudRect{};
         const bool drawMenu = hud.visible();
-        const bool drawMini = !drawMenu && cfg.showFps;
+        const bool benchOn = bench.active();
+        const bool drawMini = !drawMenu && (cfg.showFps || benchOn);
         if (drawMenu || drawMini) {
             static const double envHz = number("FREEGENERATION_HZ");
             const double liveHz = realHz.load(std::memory_order_relaxed);
@@ -687,7 +748,9 @@ struct Swap {
                 hudRealFps, hudOutFps, liveHz > 0 ? liveHz : envHz,
                 lat.load(std::memory_order_relaxed),
                 d->fp16, d->antiLag, d->presentWait, fifoRelaxed,
-                cfg.sharpen, cfg.off
+                cfg.sharpen, cfg.off,
+                benchOn, benchOn ? bench.elapsedSec(ms(Clock::now() - birth)) : 0.0,
+                cfg.showFps
             };
             hud.record(b.c, src, tel, drawMini, &hudImg, &hudRect);
         }
