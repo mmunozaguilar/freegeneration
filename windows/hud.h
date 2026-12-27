@@ -144,6 +144,7 @@ enum CtrlId : int {
     ID_SCALE_0    = 3050,
     ID_SCALE_1    = 3051,
     ID_SCALE_2    = 3052,
+    ID_SCALE_3    = 3053,
     ID_CHK_PERF   = 3060,
     ID_CHK_SMOOTH = 3061,
     ID_CHK_LOWLAT = 3062,
@@ -415,7 +416,7 @@ struct HudCallbacks {
     std::atomic<int>*   adaptive  = nullptr; // 0=Fijo, 1=Adaptativo, 2=Rellenar
     std::atomic<int>*   targetFps = nullptr; // 0=auto, 1..1000
     std::atomic<int>*   smooth      = nullptr; // 0/1
-    std::atomic<int>*   scaleMode   = nullptr; // 0=No, 1=Rápido (Lanczos3), 2=Calidad (CuNNy)
+    std::atomic<int>*   scaleMode   = nullptr; // 0=No, 1=Rápido (Lanczos3), 2=Calidad (FGNet v2), 3=Híbrido (FGNet v2 + FGTemp)
     std::atomic<int>*   lowLatency  = nullptr; // 0/1 (FG_LOW_LATENCY)
     std::atomic<int>*   extrapolate = nullptr; // 0/1 (FG_EXTRAPOLATE)
     std::atomic<float>* sharpen     = nullptr; // 0.00..1.00 (FG_SHARPEN)
@@ -611,7 +612,7 @@ private:
     HWND lblUi_ = nullptr;
     HWND slSharp_ = nullptr;
     HWND lblSharp_ = nullptr;
-    HWND btnScale_[3]{};
+    HWND btnScale_[4]{};
     HWND chkPerf_ = nullptr;
     HWND chkSmooth_ = nullptr;
     HWND chkLowLatency_ = nullptr;
@@ -743,12 +744,13 @@ private:
         SendMessageW(slSharp_, fg_hud::WM_HUD_SLIDER_SET_RANGE, 0, 10);
         lblSharp_ = addCtrl(L"STATIC", L"0%", SS_RIGHT, 0, 286, y + 2, 40, 18, fg_hud::ID_LBL_SHARP);
 
-        // Escalado: No | Lanczos3 | CuNNy
+        // Escalado: No | Lanczos | FGNet | Híbrido
         y += 32;
         addCtrl(L"STATIC", L"Escalado", SS_LEFT, 0, 14, y + 4, 96, 18, 0);
-        btnScale_[0] = addCtrl(L"BUTTON", L"No",       BS_OWNERDRAW | WS_TABSTOP, 0, 114, y, 68, 24, fg_hud::ID_SCALE_0);
-        btnScale_[1] = addCtrl(L"BUTTON", L"Lanczos3", BS_OWNERDRAW | WS_TABSTOP, 0, 186, y, 70, 24, fg_hud::ID_SCALE_1);
-        btnScale_[2] = addCtrl(L"BUTTON", L"CuNNy",    BS_OWNERDRAW | WS_TABSTOP, 0, 260, y, 66, 24, fg_hud::ID_SCALE_2);
+        btnScale_[0] = addCtrl(L"BUTTON", L"No",      BS_OWNERDRAW | WS_TABSTOP, 0, 114, y, 38, 24, fg_hud::ID_SCALE_0);
+        btnScale_[1] = addCtrl(L"BUTTON", L"Lanczos", BS_OWNERDRAW | WS_TABSTOP, 0, 156, y, 58, 24, fg_hud::ID_SCALE_1);
+        btnScale_[2] = addCtrl(L"BUTTON", L"FGNet",   BS_OWNERDRAW | WS_TABSTOP, 0, 218, y, 52, 24, fg_hud::ID_SCALE_2);
+        btnScale_[3] = addCtrl(L"BUTTON", L"Híbrido", BS_OWNERDRAW | WS_TABSTOP, 0, 274, y, 52, 24, fg_hud::ID_SCALE_3);
 
         // Checkboxes oscuros
         y += 34;
@@ -838,7 +840,7 @@ private:
         if (btnPause_) InvalidateRect(btnPause_, nullptr, FALSE);
         for (int i = 0; i < 3; ++i) InvalidateRect(btnMode_[i], nullptr, FALSE);
         for (int i = 0; i < 4; ++i) InvalidateRect(btnMult_[i], nullptr, FALSE);
-        for (int i = 0; i < 3; ++i) InvalidateRect(btnScale_[i], nullptr, FALSE);
+        for (int i = 0; i < 4; ++i) InvalidateRect(btnScale_[i], nullptr, FALSE);
         if (btnTgtMinus_) InvalidateRect(btnTgtMinus_, nullptr, FALSE);
         if (btnTgtPlus_) InvalidateRect(btnTgtPlus_, nullptr, FALSE);
         if (btnTgtAuto_) InvalidateRect(btnTgtAuto_, nullptr, FALSE);
@@ -1040,7 +1042,7 @@ private:
         const int paused = loadInt(cb_.paused, 0);
         const int adapt = std::clamp(loadInt(cb_.adaptive, 0), 0, 2);
         const int mult = std::clamp(loadInt(cb_.mult, 2), 1, 4);
-        const int scaleMode = std::clamp(loadInt(cb_.scaleMode, 0), 0, 2);
+        const int scaleMode = std::clamp(loadInt(cb_.scaleMode, 0), 0, 3);
 
         bool selected = false;
         COLORREF bg = fg_hud::kColBtnBg;
@@ -1066,7 +1068,7 @@ private:
                 selected = (adapt == (id - fg_hud::ID_MODE_0));
             } else if (id >= fg_hud::ID_MULT_1 && id <= fg_hud::ID_MULT_4) {
                 selected = (mult == (id - fg_hud::ID_MULT_1 + 1));
-            } else if (id >= fg_hud::ID_SCALE_0 && id <= fg_hud::ID_SCALE_2) {
+            } else if (id >= fg_hud::ID_SCALE_0 && id <= fg_hud::ID_SCALE_3) {
                 selected = (scaleMode == (id - fg_hud::ID_SCALE_0));
             }
 
@@ -1166,6 +1168,7 @@ private:
         case fg_hud::ID_SCALE_0:
         case fg_hud::ID_SCALE_1:
         case fg_hud::ID_SCALE_2:
+        case fg_hud::ID_SCALE_3:
             if (code == BN_CLICKED) {
                 storeInt(cb_.scaleMode, id - fg_hud::ID_SCALE_0);
                 syncFromState();

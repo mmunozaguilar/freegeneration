@@ -42,7 +42,8 @@ TIPS = {
     "FG_UI_THRESHOLD": "Deja quietos los marcadores, el mapa y los textos del juego. Súbala si tiemblan o se deforman; en 0 % no los protege.",
     "FG_SCALE:0": "Deja la imagen al tamaño que la da el juego.",
     "FG_SCALE:1": "Agranda la imagen hasta llenar la pantalla con FSR 1, que gasta poco. El juego debe ir sin bordes y a menos resolución que la pantalla. Solo por fuera.",
-    "FG_SCALE:2": "Agranda la imagen con CuNNy, una red neuronal: más nítida, pero gasta bastante más GPU. El juego debe ir sin bordes y a menos resolución que la pantalla. Solo por fuera.",
+    "FG_SCALE:2": "Agranda la imagen con FGNet, una red neuronal propia FP16 (MIT): más nítida en movimiento y texto/HUD, con menos memoria que CuNNy. El juego debe ir sin bordes y a menos resolución que la pantalla. Solo por fuera.",
+    "FG_SCALE:3": "Agranda la imagen con modo Híbrido (FGNet + acumulación temporal reutilizando el flujo óptico y la máscara de HUD): máxima nitidez y menor parpadeo/ghosting. El juego debe ir sin bordes y a menos resolución que la pantalla. Solo por fuera.",
     "FG_FREESYNC": "Apaga FreeSync en la pantalla mientras se generan cuadros y lo devuelve al acabar. Pruébelo si la pantalla parpadea. Vale desde la próxima vez que se encienda. Solo por fuera.",
     "FG_SHOW_FPS": "Pone arriba a la derecha los fps que salen al monitor, con los generados incluidos. Solo por fuera.",
     "FG_LOG": "Apunta medidas cada segundo en el registro del sistema, para buscar fallos. Déjelo apagado para jugar.",
@@ -622,7 +623,7 @@ class Backend(QObject):
 
     def read(self, notify=True):
         self._disk = p = load(self.key)
-        aliases = {"true": 1, "false": 0, "solo": 1, "no": 0, "rapido": 1, "rápido": 1, "calidad": 2}
+        aliases = {"true": 1, "false": 0, "solo": 1, "no": 0, "rapido": 1, "rápido": 1, "calidad": 2, "fgnet": 2, "maximo": 3, "máximo": 3, "hibrido": 3, "híbrido": 3}
         def number(name, default, low, high, words=()):
             raw = p.get(name)
             if raw is None: return default
@@ -636,7 +637,7 @@ class Backend(QObject):
                   "FG_SMOOTH": int(number("FG_SMOOTH", 0, 0, 1, ("true", "false"))), "FG_LOW_LATENCY": int(number("FG_LOW_LATENCY", 0, 0, 1, ("true", "false"))),
                   "FG_EXTRAPOLATE": int(number("FG_EXTRAPOLATE", 0, 0, 1, ("true", "false"))),
                   "FG_FLOW_SCALE": number("FG_FLOW_SCALE", 0.5, 0.25, 1), "FG_UI_THRESHOLD": number("FG_UI_THRESHOLD", 0.5, 0, 1), "FG_SHARPEN": round(number("FG_SHARPEN", 0.0, 0, 1), 2),
-                  "FG_SCALE": int(number("FG_SCALE", 0, 0, 2, ("no", "rapido", "rápido", "calidad"))), "FG_MANGOHUD": int(number("FG_MANGOHUD", 0, 0, 1, ("true", "false"))), "FG_FREESYNC": int(number("FG_FREESYNC", freesync(), 0, 1, ("true", "false"))),
+                  "FG_SCALE": int(number("FG_SCALE", 0, 0, 3, ("no", "rapido", "rápido", "calidad", "fgnet", "maximo", "máximo", "hibrido", "híbrido"))), "FG_MANGOHUD": int(number("FG_MANGOHUD", 0, 0, 1, ("true", "false"))), "FG_FREESYNC": int(number("FG_FREESYNC", freesync(), 0, 1, ("true", "false"))),
                   "FG_LOG": int(number("FG_LOG", 0, 0, 1, ("true", "false")))}
         self._fps = self.p["FG_MANGOHUD"]  # sin tocarlo va con MangoHud, que también se enciende con MANGOHUD=1 en Steam: con el juego abierto manda lo que puso el lanzador
         if running() == self.key:

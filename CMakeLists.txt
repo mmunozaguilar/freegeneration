@@ -9,7 +9,7 @@ else()
   add_compile_options(-Wall -Wextra)
   add_link_options(-static)
 endif()
-set_source_files_properties(fg.rc PROPERTIES OBJECT_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/fg.hlsl)
+set_source_files_properties(fg.rc PROPERTIES OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/fg.hlsl;${CMAKE_CURRENT_SOURCE_DIR}/windows/fgnet.hlsl;${CMAKE_CURRENT_SOURCE_DIR}/windows/fgtemp.hlsl")
 
 add_library(freegeneration SHARED dllmain.cpp fg.rc)
 target_link_libraries(freegeneration PRIVATE d3d11 dxgi d3dcompiler runtimeobject dwmapi ole32 uuid)

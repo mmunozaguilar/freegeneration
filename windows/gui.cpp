@@ -175,7 +175,7 @@ struct ProfileSettings {
     float ui = 0.50f;   // 0.0..1.0
     int perf = 0;       // 0/1
     int smooth = 0;     // 0/1
-    int scale = 0;      // 0=no, 1=rapido, 2=calidad
+    int scale = 0;      // 0=no, 1=rapido, 2=calidad (FGNet), 3=hibrido (FGNet+FGTemp)
     int lowLatency = 0; // 0/1 (FG_LOW_LATENCY)
     int extrapolate = 0;// 0/1 (FG_EXTRAPOLATE)
     float sharpen = 0.0f;// 0.0..1.0 (FG_SHARPEN)
@@ -291,7 +291,7 @@ static ProfileSettings readProfileSettings(const std::wstring& path, const wchar
     s.targetFps = std::clamp((int)GetPrivateProfileIntW(section, L"FG_TARGET_FPS", def.targetFps, path.c_str()), 0, 1000);
     s.perf = GetPrivateProfileIntW(section, L"FG_PERFORMANCE", def.perf, path.c_str()) ? 1 : 0;
     s.smooth = GetPrivateProfileIntW(section, L"FG_SMOOTH", def.smooth, path.c_str()) ? 1 : 0;
-    s.scale = std::clamp((int)GetPrivateProfileIntW(section, L"FG_SCALE", def.scale, path.c_str()), 0, 2);
+    s.scale = std::clamp((int)GetPrivateProfileIntW(section, L"FG_SCALE", def.scale, path.c_str()), 0, 3);
     s.lowLatency = GetPrivateProfileIntW(section, L"FG_LOW_LATENCY", def.lowLatency, path.c_str()) ? 1 : 0;
     s.extrapolate = GetPrivateProfileIntW(section, L"FG_EXTRAPOLATE", def.extrapolate, path.c_str()) ? 1 : 0;
 
@@ -800,7 +800,7 @@ static void syncConfigFromDll() {
     next.ui = std::clamp(ui, 0.0f, 1.0f);
     next.perf = perf ? 1 : 0;
     next.smooth = smooth ? 1 : 0;
-    next.scale = std::clamp(scale, 0, 2);
+    next.scale = std::clamp(scale, 0, 3);
     next.lowLatency = g_dll.fgGetLowLatency ? (g_dll.fgGetLowLatency() ? 1 : 0) : cur.lowLatency;
     next.extrapolate = g_dll.fgGetExtrapolate ? (g_dll.fgGetExtrapolate() ? 1 : 0) : cur.extrapolate;
     next.sharpen = g_dll.fgGetSharpen ? std::clamp(g_dll.fgGetSharpen(), 0.0f, 1.0f) : cur.sharpen;
@@ -1005,7 +1005,7 @@ static void syncControlsFromConfig() {
         : L"Suavizar ritmo de salida (FG_Smooth)");
     SendMessageW(g_chkLowLat, BM_SETCHECK, s.lowLatency ? BST_CHECKED : BST_UNCHECKED, 0);
     SendMessageW(g_chkExtrap, BM_SETCHECK, extrapOn ? BST_CHECKED : BST_UNCHECKED, 0);
-    SendMessageW(g_cbScale, CB_SETCURSEL, std::clamp(s.scale, 0, 2), 0);
+    SendMessageW(g_cbScale, CB_SETCURSEL, std::clamp(s.scale, 0, 3), 0);
 
     if (isProfile) {
         const auto& prof = g_profiles[static_cast<size_t>(g_selectedProfileIdx - 1)];
@@ -1068,7 +1068,7 @@ static void readControlsToConfig() {
         EnableWindow(g_chkSmooth, TRUE);
         SetWindowTextW(g_chkSmooth, L"Suavizar ritmo de salida (FG_Smooth)");
     }
-    s.scale = std::clamp((int)SendMessageW(g_cbScale, CB_GETCURSEL, 0, 0), 0, 2);
+    s.scale = std::clamp((int)SendMessageW(g_cbScale, CB_GETCURSEL, 0, 0), 0, 3);
 
     if (isProfile) {
         g_profiles[static_cast<size_t>(g_selectedProfileIdx - 1)].autoActivate =
@@ -1475,10 +1475,11 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
         y += 30;
         addCtrl(L"STATIC", L"Escalado:", SS_LEFT, 0, 16, y + 3, 130, 18, 0);
-        g_cbScale = addCtrl(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP, 0, 156, y, 228, 100, IDC_SCALE_COMBO);
+        g_cbScale = addCtrl(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP, 0, 156, y, 228, 130, IDC_SCALE_COMBO);
         SendMessageW(g_cbScale, CB_ADDSTRING, 0, (LPARAM)L"No (tamaño nativo)");
         SendMessageW(g_cbScale, CB_ADDSTRING, 0, (LPARAM)L"Rápido (Lanczos3 + RCAS)");
-        SendMessageW(g_cbScale, CB_ADDSTRING, 0, (LPARAM)L"Calidad (CuNNy 3x12 DS)");
+        SendMessageW(g_cbScale, CB_ADDSTRING, 0, (LPARAM)L"Calidad (FGNet v2)");
+        SendMessageW(g_cbScale, CB_ADDSTRING, 0, (LPARAM)L"Híbrido (FGNet v2 + temporal)");
 
         y += 32;
         g_chkPerf = addCtrl(L"BUTTON", L"Modo rendimiento (más rápido, algo menos preciso)", BS_AUTOCHECKBOX | WS_TABSTOP, 0, 16, y, 368, 20, IDC_PERF_CHK);

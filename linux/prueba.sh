@@ -25,7 +25,7 @@ l ./freegeneration FG_Log=1 > "$t/o"; es "ajuste como argumento" "$(ahora) $(tes
 es "ajuste como argumento no crea perfil" "$(ls "$t/.config/freegeneration/perfiles" 2>/dev/null | grep -c 'FG_LOG')" 0
 l env -u FOO ./freegeneration sh -c 'echo "${FREEGENERATION_CLAVE:-vacio}"' > "$t/o"; es "exporta FREEGENERATION_CLAVE" "$(cat "$t/o")" "sh"
 rm -f "$F"
-for v in no=0 rapido=1 Rápido=1 calidad=2 2=2; do l "FG_Scale=${v%=*}" ./freegeneration; es "FG_Scale ${v%=*}" "$(ahora)" "FG_SCALE=${v#*=}"; done; l ./freegeneration true
+for v in no=0 rapido=1 Rápido=1 calidad=2 fgnet=2 maximo=3 máximo=3 hibrido=3 híbrido=3 2=2 3=3; do l "FG_Scale=${v%=*}" ./freegeneration; es "FG_Scale ${v%=*}" "$(ahora)" "FG_SCALE=${v#*=}"; done; l ./freegeneration true
 l ./freegeneration > "$t/o"; es "enseña de serie" "$(tail -n1 "$t/o")" "Ahora: todo de serie"
 rm -f "$t/avisos"; l FG_Multiplier=9 FG_Perf=true FG_Flow_Scale=.5 ./freegeneration echo 'dos  espacios' > "$t/o"
 sleep 0.2; es "con errata, el juego abre" "$r $(cat "$t/o") $(ahora)" "0 dos  espacios FG_FLOW_SCALE=.5 FG_PERFORMANCE=1"; es avisa "$(grep -c FG_Multiplier=9 "$t/avisos")" 1
@@ -173,7 +173,7 @@ click("Dentro del juego"); assert b.p["FG_INSIDE"] == 1; b.store(); assert v.loa
 click("Dentro del juego"); click("Gastar menos GPU"); assert b.p["FG_INSIDE"] == 0 and b.p["FG_PERFORMANCE"] == 0; b.store(); assert v.load("42")["FG_INSIDE"] == "0"
 click("Suavizar (más retraso)"); assert b.p["FG_SMOOTH"] == 1
 click("+"); assert b.p["FG_FPS_LIMIT"] == 51
-more = win.findChild(QObject, "more"); more.open(); QTest.qWait(400); click("Calidad", more.property("contentItem")); assert b.p["FG_SCALE"] == 2; click("No"); assert b.p["FG_SCALE"] == 0; click("Rápido"); b.store(); assert v.load("42")["FG_SCALE"] == "1"; more.close(); QTest.qWait(400)
+more = win.findChild(QObject, "more"); more.open(); QTest.qWait(400); click("Calidad", more.property("contentItem")); assert b.p["FG_SCALE"] == 2; click("Híbrido", more.property("contentItem")); assert b.p["FG_SCALE"] == 3; click("No"); assert b.p["FG_SCALE"] == 0; click("Rápido"); b.store(); assert v.load("42")["FG_SCALE"] == "1"; more.close(); QTest.qWait(400)
 click("Maximizar"); assert win.visibility() == v.QWindow.Visibility.Maximized; click("Restaurar"); assert win.visibility() == v.QWindow.Visibility.Windowed  # sin barra de título, los botones son suyos
 b.set("FG_FLOW_SCALE", 0.3); b.set("FG_MULTIPLIER", 4); b.pick(1)  # cambiar de juego guarda lo pendiente
 p = v.load("42"); assert p["FG_FLOW_SCALE"] == "0.3" and p["FG_MULTIPLIER"] == "4" and p["FG_LOG"] == "1" and p["FG_FPS_LIMIT"] == "51" and p["FG_SMOOTH"] == "1", p
@@ -190,9 +190,9 @@ b.setScreenHz(144); assert b.rate["real"] == int(144 * 0.98 / 2) and b.rate["sho
 b.set("FG_MULTIPLIER", 4); b.set("FG_FPS_LIMIT", hz // 2); r = b.rate; assert (r["real"], r["shown"]) == (hz // 4, hz // 4 * 4) and "frena" in r["note"], r  # nunca promete más que la pantalla
 b.set("FG_SMOOTH", 1); r = b.rate; assert (r["real"], r["shown"]) == (hz // 2, hz) and r["note"] and "frena" not in r["note"], r
 b.forget(); (v.PROFILES / "42").write_text("FG_MULTIPLIER=dos\nFG_FPS_LIMIT=auto\n\nbasura\n"); b.pick(0); assert b.p["FG_MULTIPLIER"] == 2 and b.p["FG_FPS_LIMIT"] == 0
-(v.PROFILES / "42").write_text("FG_INSIDE=solo\nFG_SCALE=calidad\nFG_PERFORMANCE=true\nFG_FLOW_SCALE=0,75\n"); b.pick(0)
-assert b.p["FG_INSIDE"] == 1 and b.p["FG_SCALE"] == 2 and b.p["FG_PERFORMANCE"] == 1 and b.p["FG_FLOW_SCALE"] == 0.75, b.p
-b.set("FG_SMOOTH", 1); b.store(); assert v.load("42")["FG_INSIDE"] == "solo" and v.load("42")["FG_SCALE"] == "2"  # preserva «solo»
+(v.PROFILES / "42").write_text("FG_INSIDE=solo\nFG_SCALE=hibrido\nFG_PERFORMANCE=true\nFG_FLOW_SCALE=0,75\n"); b.pick(0)
+assert b.p["FG_INSIDE"] == 1 and b.p["FG_SCALE"] == 3 and b.p["FG_PERFORMANCE"] == 1 and b.p["FG_FLOW_SCALE"] == 0.75, b.p
+b.set("FG_SMOOTH", 1); b.store(); assert v.load("42")["FG_INSIDE"] == "solo" and v.load("42")["FG_SCALE"] == "3"  # preserva «solo»
 b.set("FG_INSIDE", 0); b.store(); assert v.load("42")["FG_INSIDE"] == "0"
 # FG_SHARPEN: 0-1 con dos decimales; apagado y sin tocar no ensucia el perfil
 assert b.p["FG_SHARPEN"] == 0 and "FG_SHARPEN" not in v.load("42") and b.values()["FG_SHARPEN"] == "0.0"

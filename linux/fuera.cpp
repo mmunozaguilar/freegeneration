@@ -346,7 +346,7 @@ static void makeLayer() {
 
 // ---------------------------------------------------------------- Vulkan
 
-static bool float16; // lo pide CuNNy
+static bool float16; // lo piden FGNet v2 y FGHíbrido
 static uint32_t gpuVendor, gpuDevice;
 static VkInstance inst; static VkPhysicalDevice pd; static VkDevice dev; static VkQueue queue; static uint32_t fam;
 static DevFns f; static VkPhysicalDeviceMemoryProperties mp;
@@ -635,7 +635,7 @@ static void show(const Item& it) {
         const auto display = settings();
         const float sharp = display.sharpen;
         if (up) {
-            VK(up->record(b.c, it.img, &img, sharp));
+            VK(up->record(b.c, it.img, it.real, ip->flowFwd(), ip->flowBwd(), ip->hudMask(), &img, sharp));
             VkClearColorValue black{ { 0, 0, 0, 1 } }; VkImageSubresourceRange all{ VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
             vkCmdClearColorImage(b.c, screen[i], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1, &all);
             barrier(f, b.c);
@@ -661,6 +661,7 @@ static void hide() {
     unlink(cache("ritmo").c_str());
     st = {}; trend = {}; lostAt = 0;
     plan.clear(); frame = 0; dt = 0; lastAt = 0; lateRun = 0; fpsNow = 0;
+    if (up) up->resetHistory();
     if (visible) { show({}); unlink(cache("fps").c_str()); }
 }
 
@@ -746,11 +747,15 @@ static void build() {
         if (fit > 1.01) {
             screenW = std::max(W, tgtW); screenH = std::max(H, tgtH);
             upW = std::min<uint32_t>(std::lround(W * fit), screenW); upH = std::min<uint32_t>(std::lround(H * fit), screenH);
-            const bool quality = scaleUsed == 2 && fit > 1.3 && float16; // la red dobla la imagen: para agrandar poco no compensa
-            if (scaleUsed == 2 && !quality) LOG("FG_Scale: va con «rapido», %s", float16 ? "agranda menos de 1,3 veces" : "la GPU no puede con «calidad»");
+            int upMode = scaleUsed;
+            if (upMode >= 2 && (!float16 || fit <= 1.2)) {
+                LOG("FG_Scale: va con «rapido», %s", float16 ? "agranda menos de 1,2 veces" : "la GPU no admite FP16");
+                upMode = 1;
+            }
             up.reset(new Escala);
-            VK(up->init(f, dev, mp, curFmt, quality, W, H, upW, upH, curHdr));
-            LOG("agranda %ux%u a %ux%u, %s%s", W, H, upW, upH, quality ? "calidad" : "rápido", curHdr == 1 ? ", HDR10" : curHdr == 2 ? ", scRGB" : "");
+            VK(up->init(f, dev, mp, curFmt, upMode, W, H, upW, upH, ip->lumaW(), ip->lumaH(), curHdr, float16));
+            const char* modeName = upMode == 3 ? "híbrido (FGNet+FGTemp)" : upMode == 2 ? "calidad (FGNet)" : "rápido (FSR 1)";
+            LOG("agranda %ux%u a %ux%u, %s%s", W, H, upW, upH, modeName, curHdr == 1 ? ", HDR10" : curHdr == 2 ? ", scRGB" : "");
         } else LOG("FG_Scale: el juego ya llena la pantalla, no hay nada que agrandar. Póngalo en una ventana sin bordes y más pequeña");
     }
     buildLabel();

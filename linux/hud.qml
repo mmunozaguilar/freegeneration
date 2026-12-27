@@ -620,11 +620,11 @@ Window {
                         width: parent.width
                         spacing: 6
                         Repeater {
-                            model: ["No", "Rápido", "Calidad"]
+                            model: ["No", "Rápido", "FGNet", "Híbrido"]
                             Chip {
                                 required property int index
                                 required property string modelData
-                                width: Math.floor((scaleRow.width - 12) / 3)
+                                width: Math.floor((scaleRow.width - 18) / 4)
                                 text: modelData
                                 of: "FG_SCALE:" + index
                                 active: (win.p.FG_SCALE ?? 0) === index

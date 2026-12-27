@@ -635,7 +635,7 @@ ApplicationWindow {
                     Row {
                         spacing: 10 * win.u
                         Repeater {
-                            model: ["No", "Rápido", "Calidad"]
+                            model: ["No", "Rápido", "Calidad", "Híbrido"]
                             PlainButton {
                                 required property int index
                                 required property string modelData
@@ -646,7 +646,7 @@ ApplicationWindow {
                             }
                         }
                     }
-                    Text { width: parent.width; wrapMode: Text.Wrap; color: win.soft; font.family: win.font.family; font.pixelSize: 13 * win.u; text: "Ponga el juego sin bordes y a menos resolución que la pantalla. Calidad gasta bastante más GPU. Solo por fuera, mejor con mando: el cursor no coincide." }
+                    Text { width: parent.width; wrapMode: Text.Wrap; color: win.soft; font.family: win.font.family; font.pixelSize: 13 * win.u; text: "Ponga el juego sin bordes y a menos resolución que la pantalla. Calidad (FGNet) y Híbrido (FGNet + temporal) gastan más GPU. Solo por fuera, mejor con mando: el cursor no coincide." }
                 }
                 Column {
                     width: parent.width; spacing: 8 * win.u; visible: backend.screens.length > 2

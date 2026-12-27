@@ -299,6 +299,11 @@ public:
     VkDeviceSize bytes() const { return allocated; }
     int outputs() const { return capacity; }
     VkImage generated(int s, int k) const { return out[s][k - 1].i; } // k = 1 … M-1
+    VkImage flowFwd() const { return lv.empty() ? VK_NULL_HANDLE : lv[0].flow[0].i; }
+    VkImage flowBwd() const { return lv.empty() ? VK_NULL_HANDLE : lv[0].flow[1].i; }
+    VkImage hudMask() const { return hud.i; }
+    uint32_t lumaW() const { return lv.empty() ? 0 : lv[0].luma[0].w; }
+    uint32_t lumaH() const { return lv.empty() ? 0 : lv[0].luma[0].h; }
 
     ~Interpolator() {
         if (!dev) return;

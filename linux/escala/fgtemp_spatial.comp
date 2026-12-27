@@ -1,0 +1,150 @@
+// MIT License - FGTemp Spatial Base Pass (100% original MIT implementation)
+// Single-loop rotated-separable 16-tap (4x4) Keys-cubic directional upscaler:
+//   - Axis-aligned edges, text, corners: exact separable Keys-cubic (a = -0.60),
+//     matching Lanczos sharpness on text & HUD without radial distortion.
+//   - Coherent diagonal edges/wires: rotates kernel axes into (tangent, normal)
+//     frame via bilinear structure tensor to eliminate staircasing.
+//   - Soft anti-ringing limits overshoot to a controlled fraction of local 2x2 contrast.
+#version 460
+#ifdef FG_FP16
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#define H3 f16vec3
+#else
+#define H3 vec3
+#endif
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(constant_id = 0) const uint HDR = 0u; // 0 = SDR, 1 = HDR10 (PQ), 2 = scRGB
+
+layout(binding = 0) uniform sampler2D uSrcLow;
+layout(binding = 1) uniform writeonly image2D uOut;
+
+layout(push_constant) uniform PC {
+    vec2 inSize;
+    vec2 outSize;
+} pc;
+
+const float PQ_SCALE = 1.72;
+
+vec3 enc(vec3 c) {
+    if (HDR == 1u) return c * PQ_SCALE;
+    if (HDR == 2u) {
+        vec3 s = sqrt(min(abs(c), vec3(125.0)) * (80.0 / 203.0));
+        return mix(s, -s, lessThan(c, vec3(0.0)));
+    }
+    return c;
+}
+
+vec3 dec(vec3 c) {
+    if (HDR == 1u) return c / PQ_SCALE;
+    if (HDR == 2u) return c * abs(c) * (203.0 / 80.0);
+    return clamp(c, 0.0, 1.0);
+}
+
+float luma(vec3 c) {
+    return dot(c, HDR == 1u ? vec3(0.2627, 0.6780, 0.0593) : vec3(0.299, 0.587, 0.114));
+}
+
+H3 fetchLow(ivec2 p, ivec2 lim) {
+    return H3(enc(texelFetch(uSrcLow, clamp(p, ivec2(0), lim), 0).rgb));
+}
+
+float cubic1D(float x, float a) {
+    float ax = abs(x);
+    if (ax >= 2.0) return 0.0;
+    if (ax < 1.0) {
+        return ((a + 2.0) * ax - (a + 3.0)) * ax * ax + 1.0;
+    }
+    float t = 2.0 - ax;
+    return a * (ax - 1.0) * t * t;
+}
+
+void main() {
+    ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 outLim = ivec2(pc.outSize);
+    if (gid.x >= outLim.x || gid.y >= outLim.y) return;
+
+    ivec2 inLim = ivec2(pc.inSize) - 1;
+    vec2 p = (vec2(gid) + 0.5) * (pc.inSize / pc.outSize) - 0.5;
+    ivec2 p0 = ivec2(floor(p));
+    vec2 f = p - vec2(p0);
+
+    H3 t[16];
+    float yv[16];
+    for (int j = 0; j < 4; j++) {
+        for (int i = 0; i < 4; i++) {
+            int idx = j * 4 + i;
+            t[idx] = fetchLow(p0 + ivec2(i - 1, j - 1), inLim);
+            yv[idx] = luma(vec3(t[idx]));
+        }
+    }
+
+    // Structure tensor at central 2x2 texels to detect coherent diagonal edges.
+    vec2 g00 = vec2((yv[6]  - yv[4])  * 0.5, (yv[9]  - yv[1])  * 0.5);
+    vec2 g10 = vec2((yv[7]  - yv[5])  * 0.5, (yv[10] - yv[2])  * 0.5);
+    vec2 g01 = vec2((yv[10] - yv[8])  * 0.5, (yv[13] - yv[5])  * 0.5);
+    vec2 g11 = vec2((yv[11] - yv[9])  * 0.5, (yv[14] - yv[6])  * 0.5);
+
+    float w00 = (1.0 - f.x) * (1.0 - f.y);
+    float w10 = f.x * (1.0 - f.y);
+    float w01 = (1.0 - f.x) * f.y;
+    float w11 = f.x * f.y;
+
+    float jxx = w00 * g00.x * g00.x + w10 * g10.x * g10.x + w01 * g01.x * g01.x + w11 * g11.x * g11.x;
+    float jyy = w00 * g00.y * g00.y + w10 * g10.y * g10.y + w01 * g01.y * g01.y + w11 * g11.y * g11.y;
+    float jxy = w00 * g00.x * g00.y + w10 * g10.x * g10.y + w01 * g01.x * g01.y + w11 * g11.x * g11.y;
+
+    float trace = jxx + jyy;
+    float diff = jxx - jyy;
+    float disc = sqrt(diff * diff + 4.0 * jxy * jxy);
+    float coherence = disc / (trace + 1e-6);
+    float diagRatio = abs(2.0 * jxy) / (disc + 1e-6);
+    float dirBlend = smoothstep(0.50, 0.90, coherence)
+                   * smoothstep(0.30, 0.78, diagRatio)
+                   * smoothstep(0.025, 0.12, sqrt(trace));
+
+    vec3 res;
+    if (dirBlend <= 0.05) {
+        // Fast exact separable 2D Keys-cubic path (no diagonal rotation overhead).
+        const float aIso = -0.60;
+        float wx0 = cubic1D(-1.0 - f.x, aIso);
+        float wx1 = cubic1D( 0.0 - f.x, aIso);
+        float wx2 = cubic1D( 1.0 - f.x, aIso);
+        float wx3 = cubic1D( 2.0 - f.x, aIso);
+        res  = (vec3(t[ 0]) * wx0 + vec3(t[ 1]) * wx1 + vec3(t[ 2]) * wx2 + vec3(t[ 3]) * wx3) * cubic1D(-1.0 - f.y, aIso);
+        res += (vec3(t[ 4]) * wx0 + vec3(t[ 5]) * wx1 + vec3(t[ 6]) * wx2 + vec3(t[ 7]) * wx3) * cubic1D( 0.0 - f.y, aIso);
+        res += (vec3(t[ 8]) * wx0 + vec3(t[ 9]) * wx1 + vec3(t[10]) * wx2 + vec3(t[11]) * wx3) * cubic1D( 1.0 - f.y, aIso);
+        res += (vec3(t[12]) * wx0 + vec3(t[13]) * wx1 + vec3(t[14]) * wx2 + vec3(t[15]) * wx3) * cubic1D( 2.0 - f.y, aIso);
+    } else {
+        // Single-pass rotated-separable anisotropic kernel aligned to the diagonal edge.
+        vec2 raw = (diff >= 0.0) ? vec2(diff + disc, 2.0 * jxy) : vec2(2.0 * jxy, disc - diff);
+        vec2 normal = raw * inversesqrt(max(dot(raw, raw), 1e-12));
+        vec2 tangent = vec2(-normal.y, normal.x);
+        float invStretch = 1.0 / mix(1.0, 1.35, dirBlend);
+        float invNarrow  = 1.0 / mix(1.0, 0.80, dirBlend);
+
+        vec3 acc = vec3(0.0);
+        float wSum = 0.0;
+        for (int j = 0; j < 4; j++) {
+            float dy = float(j - 1) - f.y;
+            for (int i = 0; i < 4; i++) {
+                vec2 d = vec2(float(i - 1) - f.x, dy);
+                float u = dot(d, tangent) * invStretch;
+                float v = dot(d, normal)  * invNarrow;
+                float w = cubic1D(u, -0.52) * cubic1D(v, -0.60);
+                acc += vec3(t[j * 4 + i]) * w;
+                wSum += w;
+            }
+        }
+        res = (abs(wSum) > 1e-5) ? (acc / wSum) : (vec3(t[5]) * w00 + vec3(t[6]) * w10 + vec3(t[9]) * w01 + vec3(t[10]) * w11);
+    }
+
+    vec3 c00 = vec3(t[5]), c10 = vec3(t[6]), c01 = vec3(t[9]), c11 = vec3(t[10]);
+    vec3 cMin = min(min(c00, c10), min(c01, c11));
+    vec3 cMax = max(max(c00, c10), max(c01, c11));
+    vec3 margin = (cMax - cMin) * 0.14;
+    res = clamp(res, cMin - margin, cMax + margin);
+
+    imageStore(uOut, gid, vec4(dec(res), 1.0));
+}
