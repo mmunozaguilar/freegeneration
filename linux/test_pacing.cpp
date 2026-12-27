@@ -2,6 +2,8 @@
 #include "pacing.h"
 #include <cassert>
 #include <cstdio>
+#include <deque>
+#include <random>
 
 // A dos refrescos por real, un paso de tres deja un hueco y uno de uno
 // obliga a competir con el último generado. Medir los dos por separado.
@@ -28,7 +30,58 @@ static Run replay(int hz, int distance, int spikeEvery, int duration) {
     return r;
 }
 
+// KWin toma lo último entregado «take» refrescos antes de cada vblank y tira lo que quedó pisado.
+struct Shown { double fps = 0, lost = 0, wait = 0; }; // por segundo; wait en refrescos
+static Shown compose(DeliveryCut& c, double take, int64_t& v, int seconds, int settle) {
+    const int64_t p = 5'555'556;
+    static std::mt19937 rng(1);
+    std::normal_distribution<double> kwin(0, 0.05), ours(0, 0.03);
+    std::deque<double> queued; // instante de entrega, en refrescos
+    Shown r; int n = 0;
+    for (const int64_t end = v + seconds * 180, from = v + settle * 180; v < end; ++v) {
+        queued.push_back(v + 2 + c.lane() + ours(rng)); // se decide dos refrescos antes de entregar
+        std::sort(queued.begin(), queued.end());
+        const double latch = v + 1 - take - kwin(rng);
+        double last = -1;
+        while (!queued.empty() && queued.front() <= latch) {
+            if (last >= 0) { c.lost(int64_t(last * p), v * p); r.lost += v >= from; }
+            last = queued.front(); queued.pop_front();
+        }
+        if (last < 0) continue;
+        c.shown(v + 1 - last, (v + 1) * p);
+        if (v >= from) { r.fps++; r.wait += v + 1 - last; n++; }
+    }
+    r.wait /= std::max(n, 1); r.fps /= seconds - settle; r.lost /= seconds - settle;
+    return r;
+}
+
+static void testCut() {
+    // Con KWin tardando más, su toma puede caer justo sobre la entrega: hay que apartarse, sea cual sea la fase.
+    for (double phase : {0.05, 0.3, 0.55, 0.85, 0.98})
+        for (int i = 6; i <= 36; ++i) {
+            DeliveryCut c; c.phase = phase; int64_t v = 0;
+            const Shown r = compose(c, i * 0.05, v, 20, 1);
+            if (r.fps < 178 || r.lost > 2) std::printf("fase %.2f toma %.2f: %.1f fps, %.1f tirados/s\n", phase, i * 0.05, r.fps, r.lost);
+            assert(r.fps >= 178 && r.lost <= 2);
+        }
+    // Al volver KWin a lo normal, la espera también vuelve.
+    for (double phase : {0.05, 0.3, 0.55, 0.85, 0.98}) {
+        DeliveryCut c; c.phase = phase; int64_t v = 0;
+        const Shown before = compose(c, 0.5, v, 20, 10);
+        compose(c, 1.15, v, 5, 1);
+        const Shown after = compose(c, 0.5, v, 120, 20);
+        std::printf("fase %.2f, espera en KWin: %.2f refrescos, tras un atasco %.2f\n", phase, before.wait, after.wait);
+        assert(after.lost <= 2 && after.wait - before.wait < 0.2);
+    }
+    // Un descarte suelto no mueve la entrega.
+    DeliveryCut c; c.phase = 0.85;
+    const double lane = c.lane();
+    c.lost(1'000'000'000, 1'000'000'000);
+    assert(c.lane() == lane);
+}
+
 int main() {
+    testCut();
     DeliveryTrend trend;
     for (int i = 0; i < 40; i++) trend.observe(0.8);
     trend.observe(1.9);

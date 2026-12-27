@@ -56,3 +56,40 @@ struct SlotClock {
         return last = zero + n * period + period / 2;
     }
 };
+
+// En qué punto del refresco (0-1) se entregan los cuadros (phase) y en cuál empieza KWin a componer (cut): lo entregado después sale un refresco más tarde.
+struct DeliveryCut {
+    double phase = 0, cut = 0.5;
+    double lateRun = 0; // cuadros tarde hace poco (se olvidan en 20 a tiempo): uno suelto (GPU, KWin) no mueve el corte; varios salteados, sí
+    int64_t retryAt = 0, retryGap = 2'000'000'000; // cuándo volver a probar si se llega antes del corte
+    // Con KWin tardando más de un refresco, cut no dice dónde está su toma: si tira cuadros seguidos, es que cae sobre la entrega, y esta se atrasa «dodge».
+    double dodge = 0, streak = 0;
+    int64_t movedAt = 0, restUntil = 0, rest = 2'000'000'000;
+
+    // Si no se llega antes del corte, se entrega bien pasado: sale en el mismo refresco y no baila.
+    bool early() const { return phase <= cut - 0.1; }
+    double lane() const { return early() ? phase : std::max(phase, cut + 0.3) + dodge; }
+
+    // e: refrescos que tardó en verse un cuadro mostrado en t.
+    void shown(double e, int64_t t) {
+        streak = std::max(0.0, streak - 0.02);
+        // Vuelve poco a poco, para no saltarse un refresco; si la toma sigue ahí, la roza y se aparta otra vez.
+        if (dodge > 0 && t > restUntil && (dodge = std::max(0.0, dodge - 0.001)) == 0) rest = 2'000'000'000;
+        if (e > 0 && e < 1) { lateRun = std::max(0.0, lateRun - 0.05); if (early()) cut = std::max(cut, 1 - e); } // llegó a tiempo: el corte es posterior
+        else if (e >= 1 && e < 2) { if (++lateRun > 1.5) cut = std::min(cut, 2 - e); } // dos tarde casi juntos: el corte es anterior (un tropiezo suelto no lo baja)
+        else lateRun = 0;
+        // KWin mueve el corte según lo que tarda en componer: un tropiezo suelto no puede costar un refresco para siempre. Cada prueba espera el doble.
+        if (early() || phase > 0.7) retryAt = 0;
+        else if (!retryAt) retryAt = t + retryGap;
+        else if (t > retryAt) { cut = phase + 0.11; lateRun = 0; retryAt = 0; retryGap = std::min<int64_t>(retryGap * 2, 64'000'000'000); }
+    }
+    // KWin tiró un cuadro entregado en at. Los que ya estaban en cola al apartarse no cuentan.
+    void lost(int64_t at, int64_t t) {
+        if (at < movedAt) return;
+        if (++streak <= 1.5 && !(dodge > 0 && t > restUntil)) return; // al volver, uno basta: ya está rozando la toma
+        streak = 0; movedAt = t + 20'000'000;
+        if (early()) { cut = phase; return; } // no se llegaba antes del corte
+        dodge += 0.3; if (dodge >= 1) dodge -= 1;
+        restUntil = t + rest; rest = std::min<int64_t>(rest * 2, 64'000'000'000);
+    }
+};

@@ -464,9 +464,7 @@ static uint64_t frame; static int64_t lastPts, base; static double dt;
 static bool visible;
 
 static int64_t vblank, period, lastAt; // último refresco conocido y su duración
-// En qué punto del refresco (0-1) se entregan los cuadros, y en cuál empieza KWin a componer: lo entregado después sale un refresco más tarde.
-static double phase, cut = 0.5;
-static double lateRun; // cuadros tarde hace poco (se olvidan en 20 a tiempo): uno suelto (GPU, KWin) no mueve el corte; varios salteados, sí
+static DeliveryCut delivery;
 // Extrapolación y Baja latencia: refrescos que pasan, como mínimo, entre entregar un cuadro y verlo. KWin lo cambia con la carga, así que cada cuadro visto lo corrige en los dos sentidos.
 static DeliveryTrend trend;
 static double lead = 0.3, slow; static int64_t lostAt;
@@ -476,11 +474,6 @@ static void learn(double e) { // e: refrescos que tardó un cuadro en verse; sie
     else if (e - 1 <= lead) slow = std::max(0.0, slow - 0.05);
     else if (++slow > 1.5) { lead = e - 1; slow = 0; } // dos tarde casi juntos; uno suelto es un tropiezo
 }
-static int64_t retryAt, retryGap = 2'000'000'000; // cuándo volver a probar si se llega antes del corte
-
-// Si no se llega antes del corte, se entrega bien pasado: sale en el mismo refresco y no baila.
-static bool early() { return phase <= cut - 0.1; }
-static double lane() { return early() || phase > cut + 0.3 ? phase : cut + 0.3; }
 
 // FG_SHOW_FPS: los fps que salen por la pantalla, arriba a la derecha. Un trozo del búfer por elemento de ring: así no se pinta sobre lo que la GPU está leyendo.
 static int fpsNow; // 0: aún no se sabe
@@ -564,7 +557,7 @@ static void report(int64_t t) {
     }
     if (settings().log) LOG("%.1f -> %.1f fps en pantalla (%d descartados), intervalo %.2f +- %.2f ms, peor %.2f; captura -> pantalla %.1f ms, peor %.1f (llega %.1f, GPU %.1f, cola %.1f, KWin %.1f, entrega %.2f, corte %.2f)%s; huecos %d, omitidos %d, reemplazados %d, timeouts %d", st.in / s, st.shown / s, st.lost, mean,
         std::sqrt(std::max(0.0, st.sum2 / n - mean * mean)), st.worst, st.lat / std::max(st.nlat, 1), st.latMax,
-        st.late / std::max(st.in, 1), st.gpu / std::max(st.in, 1), st.buf / std::max(st.in, 1), st.comp / std::max(st.nlat, 1), phase, settings().extrapolate || (settings().lowLatency && !settings().smooth) ? 1 - lead : cut, st.flags & WP_PRESENTATION_FEEDBACK_KIND_ZERO_COPY ? ", directo" : "",
+        st.late / std::max(st.in, 1), st.gpu / std::max(st.in, 1), st.buf / std::max(st.in, 1), st.comp / std::max(st.nlat, 1), delivery.lane(), settings().extrapolate || (settings().lowLatency && !settings().smooth) ? 1 - lead : delivery.cut, st.flags & WP_PRESENTATION_FEEDBACK_KIND_ZERO_COPY ? ", directo" : "",
         st.gaps, st.omitted, st.replaced, st.timeouts);
     int64_t p = st.prev; st = {}; st.t0 = t; st.prev = p;
 }
@@ -622,13 +615,7 @@ static void measure(const Item& it) { // KWin dice cuándo salió de verdad por 
             const double e = period ? double(t - s.at) / period : 0;
             if (lostAt && period) learn(double(t - lostAt) / period); // el que KWin tiró habría salido con este: también dice dónde está el corte
             lostAt = 0; learn(e); trend.observe(e);
-            if (e > 0 && e < 1) { lateRun = std::max(0.0, lateRun - 0.05); if (early()) cut = std::max(cut, 1 - e); } // llegó a tiempo: el corte es posterior
-            else if (e >= 1 && e < 2) { if (++lateRun > 1.5) cut = std::min(cut, 2 - e); } // dos tarde casi juntos: el corte es anterior (un tropiezo suelto no lo baja)
-            else lateRun = 0;
-            // KWin mueve el corte según lo que tarda en componer: un tropiezo suelto no puede costar un refresco para siempre. Cada prueba espera el doble.
-            if (early() || phase > 0.7) retryAt = 0;
-            else if (!retryAt) retryAt = t + retryGap;
-            else if (t > retryAt) { cut = phase + 0.11; lateRun = 0; retryAt = 0; retryGap = std::min<int64_t>(retryGap * 2, 64'000'000'000); }
+            delivery.shown(e, t);
             double gMs = -1.0;
             if (st.prev && t > st.prev && t - st.prev < 200'000'000) {
                 const double g = (t - st.prev) / 1e6;
@@ -646,6 +633,7 @@ static void measure(const Item& it) { // KWin dice cuándo salió de verdad por 
         [](void* d, struct wp_presentation_feedback* p) {
             const Sent s = *(Sent*)d; delete (Sent*)d;
             if (!lostAt) lostAt = s.at;
+            delivery.lost(s.at, now());
             st.lost++;
             if (bench.active()) bench.record(now() / 1e6, 0.0, s.isReal ? s.realGap : 0.0, s.gpuMs, s.isReal, s.t, s.mult, true, 0.0);
             wp_presentation_feedback_destroy(p);
@@ -656,14 +644,14 @@ static void measure(const Item& it) { // KWin dice cuándo salió de verdad por 
 // Todos los cuadros se entregan en el mismo punto del refresco: en cuanto suelen estar listos, pero lejos del corte de KWin.
 static void aim(int64_t t) {
     if (!period) return;
-    double e = double(t - vblank) / period - phase; e -= std::round(e);
-    phase += e > 0 ? e : std::max(e, -0.002);
-    phase -= std::floor(phase);
+    double e = double(t - vblank) / period - delivery.phase; e -= std::round(e);
+    delivery.phase += e > 0 ? e : std::max(e, -0.002);
+    delivery.phase -= std::floor(delivery.phase);
 }
 // El punto de entrega más cercano.
 static int64_t grid(int64_t at) {
     if (!period) return at;
-    const double p = lane();
+    const double p = delivery.lane();
     return vblank + std::llround(double(at - vblank) / period - p) * period + int64_t(period * p);
 }
 static SlotClock slots;
@@ -725,7 +713,7 @@ static void show(const Item& it) {
 static void hide() {
     unlink(cache("ritmo").c_str());
     st = {}; trend = {}; lostAt = 0;
-    plan.clear(); frame = 0; dt = 0; lastAt = 0; lateRun = 0; fpsNow = 0;
+    plan.clear(); frame = 0; dt = 0; lastAt = 0; delivery.lateRun = 0; fpsNow = 0;
     if (up) up->resetHistory();
     if (visible) { show({}); unlink(cache("fps").c_str()); }
 }
@@ -758,7 +746,7 @@ static void submitShowing(VkCommandBuffer c, VkFence done) {
 
 static void resetPortalView(bool dropOverlay) {
     if (dev) VK(f.DeviceWaitIdle(dev));
-    plan.clear(); frame = 0; dt = 0; lastAt = 0; lateRun = 0; visible = false; turn = 0;
+    plan.clear(); frame = 0; dt = 0; lastAt = 0; delivery.lateRun = 0; visible = false; turn = 0;
     setOpaque(false); swapAlpha = false;
     for (auto s : ready) f.DestroySemaphore(dev, s, nullptr);
     ready.clear(); screen.clear();
@@ -1047,7 +1035,7 @@ static void onFrame(pw_buffer* b) {
         if (a) plan.push_back({ k < M ? ip->generated(s, k) : ip->real(s), a, pts, k == M, tk, M, k == M ? realGapMs : 0.0, frameGpuMs });
         else st.omitted++;
     }
-    spare = M > 1 && period && first - t > period * (0.95 + lane() - phase) ? spare + 1 : 0;
+    spare = M > 1 && period && first - t > period * (0.95 + delivery.lane() - delivery.phase) ? spare + 1 : 0;
     st.buf += (plan.empty() ? 0 : plan.back().at - t) / 1e6;
     tick();
 }
