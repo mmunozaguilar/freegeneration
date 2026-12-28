@@ -356,11 +356,17 @@ public:
         const uint32_t gxOut = (outW_ + 15u) / 16u, gyOut = (outH_ + 15u) / 16u;
         barrier(*f_, cmd);
         f_->CmdPushConstants(cmd, pl_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc, &pc);
+#ifdef FG_SCALE_BENCH
+        uint32_t query = 3;
+#endif
         auto run = [&](VkPipeline p, VkDescriptorSet ds, uint32_t gx, uint32_t gy) {
             f_->CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, p);
             f_->CmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pl_, 0, 1, &ds, 0, nullptr);
             f_->CmdDispatch(cmd, gx, gy, 1);
             barrier(*f_, cmd);
+#ifdef FG_SCALE_BENCH
+            if (fgProfilePool) vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, fgProfilePool, query++);
+#endif
         };
         run(pipeP1_, ss->p1, gxIn, gyIn);
         run(pipeP2_, dsP2_, gxIn, gyIn);

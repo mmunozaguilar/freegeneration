@@ -338,6 +338,12 @@ void TemporalAccum(uint3 id : SV_DispatchThreadID) {
 
     float reject = max(1.0 - fbConf, max(edgeDiscont * 0.80, disoccBoost * 0.90));
     alpha = lerp(alpha, 1.0, saturate(reject));
+    // At 2x, prefer the current CNN sample on moving, mismatched detail.
+    if (all(outSize == 2.0 * inSize) && hud <= 0.12) {
+        float moving = smoothstep(0.5, 3.0, vLenOut);
+        float mismatch = smoothstep(0.012, 0.055, lumaMismatch);
+        alpha = lerp(alpha, 1.0, moving * mismatch);
+    }
     if (hasHud && hud > 0.12) alpha = lerp(alpha, 1.0, smoothstep(0.12, 0.25, hud));
 
     float3 outCol = lerp(yCoCgToRgb(clippedYCC), curSpatial, alpha);

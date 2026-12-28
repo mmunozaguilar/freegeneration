@@ -1,4 +1,7 @@
 // MIT License - adapted from bench_hibrido.cpp, fg-upscaler
+#include <vulkan/vulkan.h>
+#define FG_SCALE_BENCH
+static VkQueryPool fgProfilePool = VK_NULL_HANDLE;
 #include "escala_vk.h"
 #include <algorithm>
 #include <cmath>
@@ -177,6 +180,11 @@ int main(int argc, char** argv) {
     VkQueue q = VK_NULL_HANDLE;
     vkGetDeviceQueue(dev, fam, 0, &q);
 
+    const bool profile = mode == 2 && std::getenv("FG_PROFILE") != nullptr;
+    const bool resize = outW != 2 * inW || outH != 2 * inH;
+    const uint32_t passCount = profile ? 4u + (resize ? 2u : 0u) + (sharp > 0.01f ? 1u : 0u) : 0u;
+    const uint32_t queryCount = 3 + passCount;
+    double passMs[7]{};
     std::vector<double> flowMs, incMs, totalMs;
 
     bool usedFp16 = false;
@@ -234,9 +242,10 @@ int main(int argc, char** argv) {
         VkQueryPoolCreateInfo qpi{};
         qpi.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
         qpi.queryType = VK_QUERY_TYPE_TIMESTAMP;
-        qpi.queryCount = 3;
+        qpi.queryCount = queryCount;
         check(vkCreateQueryPool(dev, &qpi, nullptr, &qp), "vkCreateQueryPool");
 
+        if (profile) fgProfilePool = qp;
         flowMs.reserve(frames);
         incMs.reserve(frames);
         totalMs.reserve(frames);
@@ -261,7 +270,7 @@ int main(int argc, char** argv) {
             inCopy.imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
             inCopy.imageExtent = { inW, inH, 1 };
             vkCmdCopyBufferToImage(cmd, inBuf, ip.real(s), VK_IMAGE_LAYOUT_GENERAL, 1, &inCopy);
-            vkCmdResetQueryPool(cmd, qp, 0, 3);
+            vkCmdResetQueryPool(cmd, qp, 0, queryCount);
             barrier(f, cmd);
 
             // Stage 1: Optical flow + HUD mask (Interpolator)
@@ -287,13 +296,18 @@ int main(int argc, char** argv) {
             check(vkQueueSubmit(q, 1, &si, VK_NULL_HANDLE), "vkQueueSubmit");
             check(vkQueueWaitIdle(q), "vkQueueWaitIdle");
 
-            uint64_t ts[3]{};
-            check(vkGetQueryPoolResults(dev, qp, 0, 3, sizeof ts, ts, sizeof(uint64_t),
+            uint64_t ts[10]{};
+            check(vkGetQueryPoolResults(dev, qp, 0, queryCount, queryCount * sizeof(uint64_t), ts, sizeof(uint64_t),
                                         VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT), "vkGetQueryPoolResults");
 
             if (k >= 4) {
                 const uint64_t mask = UINT64_MAX >> (64 - qf[fam].timestampValidBits);
                 const double ms = pp.limits.timestampPeriod / 1e6;
+                for (uint32_t j = 0; j < passCount; ++j) {
+                    const auto start = j == 0 ? ts[1] : ts[2 + j];
+                    const unsigned index = j == 4 && !resize ? 6 : j;
+                    passMs[index] += ((ts[3 + j] - start) & mask) * ms;
+                }
                 flowMs.push_back(((ts[1] - ts[0]) & mask) * ms);
                 incMs.push_back(((ts[2] - ts[1]) & mask) * ms);
                 totalMs.push_back(((ts[2] - ts[0]) & mask) * ms);
@@ -319,6 +333,11 @@ int main(int argc, char** argv) {
 
     const double gpuMean   = meanOf(incMs);
     const double gpuP95    = percentile(incMs, 0.95);
+    if (profile) {
+        const char* labels[] = {"p1", "p2", "p3", "p4", "down_h", "down_v", "rcas"};
+        for (unsigned i = 0; i < 7; ++i)
+            std::fprintf(stderr, "%s=%.6f ms\n", labels[i], passMs[i] / incMs.size());
+    }
     std::printf(R"({"gpu_ms":%.6f,"p95_ms":%.6f,"flow_ms":%.6f,"total_ms":%.6f,"device":"%s","driver":%u,"fp16_enabled":%s})",
         gpuMean, gpuP95, meanOf(flowMs), meanOf(totalMs), jsonEscape(pp.deviceName).c_str(),
         pp.driverVersion, usedFp16 ? "true" : "false");

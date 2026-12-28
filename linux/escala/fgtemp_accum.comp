@@ -262,6 +262,12 @@ void main() {
     float reject = max(1.0 - fbConf, max(edgeDiscont * 0.80, disoccBoost * 0.90));
     alpha = mix(alpha, 1.0, clamp(reject, 0.0, 1.0));
 
+    // At 2x, prefer the current CNN sample on moving, mismatched detail.
+    if (all(equal(pc.outSize, 2.0 * pc.inSize)) && hud <= 0.12) {
+        float moving = smoothstep(0.5, 3.0, vLenOut);
+        float mismatch = smoothstep(0.012, 0.055, lumaMismatch);
+        alpha = mix(alpha, 1.0, moving * mismatch);
+    }
     if (hasHud && hud > 0.12) {
         alpha = mix(alpha, 1.0, smoothstep(0.12, 0.25, hud));
     }
