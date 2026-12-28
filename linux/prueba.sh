@@ -16,7 +16,7 @@ l FG_UI_Threshold=0,8 ./freegeneration; es mezcla "$(ahora)" "FG_MULTIPLIER=3 FG
 l FG_multiplier=4 ./freegeneration; es mayúsculas "$(ahora)" "FG_MULTIPLIER=4 FG_PERFORMANCE=1 FG_UI_THRESHOLD=0.8"
 l ./freegeneration 2; es corto "$(ahora)" "FG_MULTIPLIER=2 FG_PERFORMANCE=1 FG_UI_THRESHOLD=0.8"
 l ./freegeneration > "$t/o"; es enseña "$(tail -n1 "$t/o")" "Ahora: FG_PERFORMANCE=1 FG_UI_THRESHOLD=0.8 FG_MULTIPLIER=2"
-for v in FG_Multiplier=5 FG_Multiplier=1.5 FG_Multiplier= FG_Performance=2 FG_Smooth=2 FG_Flow_Scale=0.1 FG_Flow_Scale=1.1 FG_UI_Threshold=x FG_Target_FPS=1001 FG_Target_FPS=-5 FG_Multiplicador=2 FG_Scale=9 FG_Scale=; do
+for v in FG_Multiplier=7 FG_Multiplier=1.5 FG_Multiplier= FG_Performance=2 FG_Smooth=2 FG_Flow_Scale=0.1 FG_Flow_Scale=1.1 FG_UI_Threshold=x FG_Target_FPS=1001 FG_Target_FPS=-5 FG_Multiplicador=2 FG_Scale=9 FG_Scale=; do
   l "$v" ./freegeneration; es "rechaza $v" "$r $(ahora)" "2 FG_MULTIPLIER=2 FG_PERFORMANCE=1 FG_UI_THRESHOLD=0.8"
 done
 l ./freegeneration true; es "juego nuevo, de serie" "$(ahora)" ""
@@ -465,17 +465,19 @@ int main() {
     }
     const double r = 1000 / 180.0;
     for (double fps : { 60, 80, 90 }) { const double st = r * std::max(1.0, std::floor(1000 / fps / 2 / r + 0.05)); assert(smooth(1000 / fps, 0, 0, 2, r) < st * 1.01); }
-    for (int M = 2; M <= 4; M++) for (double lat = 0.5; lat < 6; lat += 0.5) { int n = 0; assert(smooth(M * r, 0, 0, M, r, lat, &n) < r * 1.01 && n > 1850); } // cada cuadro real se ve, caiga donde caiga
+    for (int M = 2; M <= 6; M++) for (double lat = 0.5; lat < 6; lat += 0.5) { int n = 0; assert(smooth(M * r, 0, 0, M, r, lat, &n) < r * 1.01 && n > 1850); } // cada cuadro real se ve, caiga donde caiga
     { Smoother z; Smoother::Out o[Smoother::MAX]; z.plan(100, 1, 2, 0, o); z.plan(100, 1, 2, 0, o); assert(z.plan(116.6, 1, 2, 0, o) > 0 && z.next == z.next); } // gap 0 no envenena con NaN
     Settings a = settings();
     assert(a.mult == 3 && a.flow == 0.25f && a.perf && a.ui == 0 && a.adaptive && a.target == 141 && a.freesync == 0 && a.limit == 72 && a.log && a.smooth && !a.inside && !a.off);
-    assert(!a.set("FG_MULTIPLIER", "5") && !a.set("FG_MULTIPLIER", "2x") && !a.set("FG_MULTIPLIER", "nan") && !a.set("FG_NADA", "1") && !a.set("FG_FLOW_SCALE", "") && a.mult == 3);
+    assert(a.set("FG_MULTIPLIER", "6") && a.mult == 6 && a.set("FG_MULTIPLIER", "3") && a.mult == 3);
+    assert(!a.set("FG_MULTIPLIER", "7") && !a.set("FG_MULTIPLIER", "2x") && !a.set("FG_MULTIPLIER", "nan") && !a.set("FG_NADA", "1") && !a.set("FG_FLOW_SCALE", "") && a.mult == 3);
     assert(a.set("FG_TARGET_FPS", "auto") && a.target == 0);
     assert(adaptiveMultiplier(1.9, 2) == 2 && adaptiveMultiplier(1.9, 1) == 1 && adaptiveMultiplier(1.8, 2) == 1); // el margen que evita el baile
     FrameMean f; f.add(33); int m = 1, n = 1; while (m < 2) { m = adaptiveMultiplier(f.add(50) / 25, m); n++; } assert(n < 20); // un primer cuadro raro se olvida pronto
-    for (int from = 1; from <= 4; from++) {
+    for (int from = 1; from <= 6; from++) {
         assert(adaptive(180, 90, from) == 2); assert(adaptive(180, 88, from) == 2); assert(adaptive(180, 60, from) == 3); assert(adaptive(180, 45, from) == 4);
-        assert(adaptive(180, 20, from) == 4); assert(adaptive(180, 180, from) == 1); assert(adaptive(144, 72, from) == 2); assert(adaptive(180, 72, from) == 2);
+        assert(adaptive(180, 36, from) == 5); assert(adaptive(180, 30, from) == 6); assert(adaptive(180, 20, from) == 6);
+        assert(adaptive(180, 180, from) == 1); assert(adaptive(144, 72, from) == 2); assert(adaptive(180, 72, from) == 2);
     }
     // Grabador CSV (bench.h): métricas, percentiles, formato '.' y no colisión
     {

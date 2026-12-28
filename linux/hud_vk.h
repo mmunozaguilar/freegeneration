@@ -555,7 +555,7 @@ class HudOverlay {
                 persistPaused(cfg.base.off);
                 break;
             case 1: // Multiplicador: 1x .. 4x
-                cfg.base.mult = ((cfg.base.mult - 1 + dir + 4) % 4) + 1;
+                cfg.base.mult = ((cfg.base.mult - 1 + dir + 6) % 6) + 1;
                 std::snprintf(buf, sizeof buf, "%d", cfg.base.mult);
                 persistSetting("FG_MULTIPLIER", buf);
                 break;

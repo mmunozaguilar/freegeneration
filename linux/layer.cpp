@@ -154,7 +154,7 @@ struct Swap {
     uint32_t turn = 0;
 
     std::thread th; std::mutex m; std::condition_variable cv;
-    struct Pending { int s, n; Smoother::Out o[Smoother::MAX]; bool fixed, split, extrap; Clock::time_point at; double realGap; int mult; }; // fixed: instantes desde `birth`; si no, desde que la GPU termina
+    struct Pending { int s, n; Smoother::Out o[Smoother::MAX]; bool fixed, split, extrap, lowLat; Clock::time_point at; double realGap; int mult; }; // fixed: instantes desde `birth`; si no, desde que la GPU termina
     const Clock::time_point birth = Clock::now(); Smoother smooth; std::atomic<double> lat{ 0 }, realHz{ 0 }; // lat: ms GPU; realHz: refresco real de esta pantalla
     bool has = false, stop = false, replaced = false, hasTiming = false, fifoRelaxed = false; Pending pending{};
     std::atomic<VkResult> state{ VK_SUCCESS };
@@ -326,7 +326,7 @@ struct Swap {
         const bool fracLowLat = !extrap && fill && cfg.lowLatency && !cfg.smooth && M > 1 && dt > 0;
         const bool fixed = !extrap && !fracLowLat && (cfg.smooth || fill) && M > 1;
         const bool lowLat = !extrap && !fixed && !fracLowLat && cfg.lowLatency && M > 1;
-        Pending p{ s, M, {}, fixed, false, extrap, now, steady ? gap : 0.0, M };
+        Pending p{ s, M, {}, fixed, false, extrap, lowLat || fracLowLat, now, steady ? gap : 0.0, M };
         if (extrap) {
             smooth.live = false;
             fracPacer.reset();
@@ -495,6 +495,13 @@ struct Swap {
                 waitedFirst = true;
                 const auto done = Clock::now();
                 base = p.fixed ? birth : done;
+                if (!p.fixed && !p.lowLat && shown > 0 && p.n >= 3) {
+                    const double stepMs = p.o[1].at - p.o[0].at;
+                    if (stepMs > 0.5 && stepMs < 50.0) {
+                        const auto ideal = prev + span(stepMs * 0.96);
+                        if (ideal > done && ms(ideal - done) <= stepMs * 0.65) base = ideal;
+                    }
+                }
                 if (r >= 0) {
                     updateLat(late, done);
                     if (f.GetFenceStatus(d->h, slot[p.s].done) == VK_SUCCESS) releaseAll(false);
@@ -1173,10 +1180,10 @@ static VKAPI_ATTR VkResult VKAPI_CALL CreateSwapchainKHR(VkDevice h, const VkSwa
                 }
             }
         }
-        // En 3x/4x fuera de baja latencia, 4 imágenes dan margen; sin WaitForPresentKHR que acote la cola, la cuarta sería un cuadro más de retraso.
+        // En 3x-6x fuera de baja latencia, 4-6 imágenes dan margen; sin WaitForPresentKHR que acote la cola, extra imágenes añadirían retraso.
         const uint32_t wantImages = cfg.lowLatency
             ? ((caps.minImageCount <= 2 && mod.presentMode == VK_PRESENT_MODE_FIFO_RELAXED_KHR) ? 2u : 3u)
-            : d->presentWait ? 4u : 3u;
+            : (d->presentWait ? ((cfg.mult >= 4 || cfg.adaptive) ? 6u : 4u) : 3u);
         mod.minImageCount = std::max(caps.minImageCount, wantImages);
         if (caps.maxImageCount) mod.minImageCount = std::min(mod.minImageCount, caps.maxImageCount);
         bool useTiming = false;

@@ -1010,7 +1010,7 @@ FG_API HRESULT Init() {
 }
 
 // Cuadros mostrados por cada cuadro real: 1 (sin generar) a 4.
-FG_API void SetMultiplier(int m) { g_mult = std::min(std::max(m, 1), 4); }
+FG_API void SetMultiplier(int m) { g_mult = std::min(std::max(m, 1), 6); }
 
 // Resolución del flujo óptico respecto al juego: 0,25 a 1.
 FG_API void SetFlowScale(float s) { if (s == s) g_flowScale = std::min(std::max(s, 0.25f), 1.0f); }

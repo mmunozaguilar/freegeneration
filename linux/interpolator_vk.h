@@ -71,7 +71,7 @@ inline void transition(const DevFns& f, VkCommandBuffer c, VkImage img, VkImageL
 
 class Interpolator {
 public:
-    static constexpr int SLOTS = 3, MAXM = 5; // cuadros reales vivos a la vez; imágenes por cuadro real, contándolo
+    static constexpr int SLOTS = 3, MAXM = 7; // cuadros reales vivos a la vez; imágenes por cuadro real (hasta 6x + margen Smoother)
 
 private:
     struct Tex { VkImage i = VK_NULL_HANDLE; VkImageView v = VK_NULL_HANDLE; uint32_t w = 0, h = 0; VkFormat f{}; };

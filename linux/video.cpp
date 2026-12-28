@@ -14,7 +14,7 @@ static bool envFlag(const char* name) { const char* v = getenv(name); return v &
 int main(int argc, char** argv) {
     if (argc < 5) { fputs("uso: video W H flowScale M [rendimiento] [umbral HUD] [HDR] < entrada > salida\n", stderr); return 1; }
     const uint32_t W = atoi(argv[1]), H = atoi(argv[2]); const int M = atoi(argv[4]); const float fs = atof(argv[3]); const uint32_t hdr = argc > 7 ? atoi(argv[7]) : 0;
-    if (W < 64 || H < 64 || M < 2 || M > 4 || hdr > 2 || !(fs >= 0.25f && fs <= 1)) { fputs("tamaño, flowScale o multiplicador no válidos\n", stderr); return 1; }
+    if (W < 64 || H < 64 || M < 2 || M > 6 || hdr > 2 || !(fs >= 0.25f && fs <= 1)) { fputs("tamaño, flowScale o multiplicador no válidos\n", stderr); return 1; }
     const bool wantFp16 = envFlag("FG_VIDEO_FP16");
     const bool useSplit = envFlag("FG_VIDEO_SPLIT");
     const bool useExtrap = envFlag("FG_VIDEO_EXTRAP");

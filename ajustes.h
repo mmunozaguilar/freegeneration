@@ -14,7 +14,7 @@ using Clock = std::chrono::steady_clock;
 #endif
 
 struct Settings {
-    int mult = 2;           // 1 (sin generar) a 4
+    int mult = 2;           // 1 (sin generar) a 6
     float flow = 0.5f;      // resolución del flujo óptico respecto al juego: 0,25 a 1
     bool perf = false;      // más barato, algo peor
     float ui = 0.5f;        // protección del HUD: 0 nada, 1 máxima
@@ -37,7 +37,7 @@ struct Settings {
         char* end; const float v = strtof(value, &end);
         if (end == value || *end) { if (strcmp(name, "FG_TARGET_FPS") || strcmp(value, "auto")) return false; target = 0; return true; }
         auto is = [&](const char* n, float lo, float hi, bool whole) { return !strcmp(name, n) && v >= lo && v <= hi && (!whole || v == (int)v); };
-        if (is("FG_MULTIPLIER", 1, 4, true)) mult = (int)v;
+        if (is("FG_MULTIPLIER", 1, 6, true)) mult = (int)v;
         else if (is("FG_FLOW_SCALE", 0.25f, 1, false)) flow = v;
         else if (is("FG_PERFORMANCE", 0, 1, true)) perf = v;
         else if (is("FG_UI_THRESHOLD", 0, 1, false)) ui = v;
@@ -87,7 +87,7 @@ struct PaceDt {
 
 // ratio = objetivo / fps del juego. No pasa del objetivo, y necesita alejarse un 15 % para bajar: así no baila entre dos.
 inline int adaptiveMultiplier(double ratio, int current) {
-    int m = std::clamp((int)(ratio + 0.05), 1, 4);
+    int m = std::clamp((int)(ratio + 0.05), 1, 6);
     return m < current && ratio > current - 0.15 ? current : m;
 }
 
@@ -100,7 +100,7 @@ inline double lowLatencyGap(double step, double refresh) { return std::min(step,
 // FG_Smooth: las imágenes salen a paso fijo aunque los cuadros del juego lleguen a destiempo, y cada una se calcula para el instante en que se verá.
 // Todo en ms, con el origen que quiera quien llama.
 struct Smoother {
-    static constexpr int MAX = 5;      // cuatro generadas y la real: a 4x, un cuadro algo largo ya pide cinco
+    static constexpr int MAX = 7;      // hasta seis generadas y la real: cubre hasta 6x con margen ante un cuadro algo largo
     struct Out { double at; float t; }; // t = 1: la imagen real; si no, qué parte del camino entre la anterior y esta
     FrameMean mean; double last = 0;   // cuánto dura un cuadro del juego
     double came = 0, due = 0;          // llegada (sin el temblor) y salida del último cuadro real

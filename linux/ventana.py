@@ -26,7 +26,9 @@ TIPS = {
     "FG_MULTIPLIER:1": "No genera nada: se ven solo los cuadros del juego.",
     "FG_MULTIPLIER:2": "Genera 1 cuadro por cada uno del juego: a 60 fps se ven 120. Es el que menos GPU gasta al generar.",
     "FG_MULTIPLIER:3": "Genera 2 cuadros por cada uno del juego: a 60 fps se ven 180. Gasta más GPU que 2x y se notan más los fallos.",
-    "FG_MULTIPLIER:4": "Genera 3 cuadros por cada uno del juego: a 45 fps se ven 180. Es el que más GPU gasta y en el que más se notan los fallos.",
+    "FG_MULTIPLIER:4": "Genera 3 cuadros por cada uno del juego: a 45 fps se ven 180. Más carga de GPU y artefactos que 2x/3x.",
+    "FG_MULTIPLIER:5": "Genera 4 cuadros por cada uno del juego: útil para 240–300 Hz desde 48–60 fps.",
+    "FG_MULTIPLIER:6": "Genera 5 cuadros por cada uno del juego: máximo para 240–360 Hz desde 40–60 fps.",
     "FG_MULTIPLIER:auto": "Decide solo cuántos cuadros generar para acercarse a los fps que se buscan.",
     "FG_ADAPTIVE:0": "Usa siempre el multiplicador elegido, vaya como vaya el juego.",
     "FG_ADAPTIVE:1": "Cambia solo entre 1x, 2x, 3x y 4x según los fps del juego, para acercarse al objetivo sin pasarlo.",
@@ -631,7 +633,7 @@ class Backend(QObject):
             if s in words: return aliases[s]
             try: return min(max(float(s), low), high)
             except ValueError: return default  # escrito a mano: «auto» o una errata
-        self.p = {"FG_INSIDE": int(number("FG_INSIDE", 0, 0, 1, ("true", "false", "solo"))), "FG_MULTIPLIER": int(number("FG_MULTIPLIER", 2, 1, 4)),
+        self.p = {"FG_INSIDE": int(number("FG_INSIDE", 0, 0, 1, ("true", "false", "solo"))), "FG_MULTIPLIER": int(number("FG_MULTIPLIER", 2, 1, 6)),
                   "FG_FPS_LIMIT": int(number("FG_FPS_LIMIT", 0, 0, 1000)), "FG_ADAPTIVE": int(number("FG_ADAPTIVE", 0, 0, 2, ("true", "false"))),
                   "FG_TARGET_FPS": int(number("FG_TARGET_FPS", 0, 0, 1000)), "FG_PERFORMANCE": int(number("FG_PERFORMANCE", 0, 0, 1, ("true", "false"))),
                   "FG_SMOOTH": int(number("FG_SMOOTH", 0, 0, 1, ("true", "false"))), "FG_LOW_LATENCY": int(number("FG_LOW_LATENCY", 0, 0, 1, ("true", "false"))),

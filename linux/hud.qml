@@ -509,11 +509,13 @@ Window {
                                 { label: "2x", m: 2, auto: false },
                                 { label: "3x", m: 3, auto: false },
                                 { label: "4x", m: 4, auto: false },
+                                { label: "5x", m: 5, auto: false },
+                                { label: "6x", m: 6, auto: false },
                                 { label: "Auto", m: 0, auto: true }
                             ]
                             Chip {
                                 required property var modelData
-                                width: Math.floor((multRow.width - 24) / 5)
+                                width: Math.floor((multRow.width - 36) / 7)
                                 text: modelData.label
                                 of: "FG_MULTIPLIER:" + (modelData.auto ? "auto" : modelData.m)
                                 active: modelData.auto

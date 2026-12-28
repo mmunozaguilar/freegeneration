@@ -210,7 +210,7 @@ ApplicationWindow {
     Item {
         id: hero
         width: win.width; height: 327 * win.u; clip: true
-        readonly property int asked: win.p.FG_ADAPTIVE ? 4 : (win.p.FG_MULTIPLIER ?? 2)
+        readonly property int asked: win.p.FG_ADAPTIVE ? 6 : (win.p.FG_MULTIPLIER ?? 2)
         readonly property url art: win.game.hero || win.game.cover
         property int m: 1
         readonly property real period: width / 4.4
@@ -389,18 +389,18 @@ ApplicationWindow {
 
         Row {
             id: multipliers
-            leftPadding: win.slant * height; spacing: 6 * win.u; height: parent.height
+            leftPadding: win.slant * height; spacing: 5 * win.u; height: parent.height
             Repeater {
-                model: 5
+                model: 7
                 AbstractButton {
                     id: speed
                     required property int index
-                    readonly property bool automatic: index === 4
+                    readonly property bool automatic: index === 6
                     readonly property int m: index + 1
                     readonly property string of: "FG_MULTIPLIER:" + (automatic ? "auto" : m)
                     Tip { of: speed.of }
                     Accessible.description: tips[of] ?? ""
-                    width: (automatic ? 92 : 78) * win.u; height: multipliers.height
+                    width: (automatic ? 78 : 56) * win.u; height: multipliers.height
                     checkable: true; autoExclusive: true
                     checked: automatic ? win.p.FG_ADAPTIVE > 0 : !win.p.FG_ADAPTIVE && win.p.FG_MULTIPLIER === m
                     onClicked: { if (!automatic) backend.set("FG_MULTIPLIER", m); backend.set("FG_ADAPTIVE", automatic ? win.p.FG_ADAPTIVE || 1 : 0) }
@@ -413,19 +413,19 @@ ApplicationWindow {
                     }
                     contentItem: Item {
                         Text {
-                            x: (parent.width - width) / 2 - 7 * win.u; y: 14 * win.u
+                            x: (parent.width - width) / 2 - 5 * win.u; y: 16 * win.u
                             text: speed.automatic ? "Auto" : speed.m + "x"; color: speed.checked ? win.base : win.ink
-                            font.family: win.display; font.italic: true; font.pixelSize: (speed.automatic ? 32 : 40) * win.u
+                            font.family: win.display; font.italic: true; font.pixelSize: (speed.automatic ? 28 : 34) * win.u
                         }
                         Row { // la cadencia: uno del juego y los generados
-                            x: (parent.width - width) / 2 - 14 * win.u; y: 74 * win.u; spacing: 4 * win.u
+                            x: (parent.width - width) / 2 - 12 * win.u; y: 74 * win.u; spacing: 3 * win.u
                             Repeater {
-                                model: 4
+                                model: 6
                                 Slab {
                                     required property int index
-                                    width: 7 * win.u; height: 14 * win.u
+                                    width: 5 * win.u; height: 14 * win.u
                                     color: speed.checked ? win.base : index ? win.accent : win.ink
-                                    opacity: speed.automatic ? 1 - index * 0.24 : index < speed.m ? 1 : 0.18
+                                    opacity: speed.automatic ? 1 - index * 0.16 : index < speed.m ? 1 : 0.18
                                 }
                             }
                         }
