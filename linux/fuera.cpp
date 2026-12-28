@@ -382,6 +382,101 @@ static void wait(VkFence x) { // con tope: si la GPU se atasca, este proceso se 
     if (r == VK_TIMEOUT) die("la tarjeta tardó más de 5 segundos en responder; reinicia el juego para volver a intentarlo");
 }
 
+static std::string readGpuSetting() {
+    if (const char* e = getenv("FG_GPU"); e && *e) return e;
+    if (FILE* fp = fopen(cache("ajustes").c_str(), "r")) {
+        char k[64], v[128];
+        std::string found;
+        while (fscanf(fp, " %63[^=\n]=%127[^\n]", k, v) == 2) {
+            if (!strcmp(k, "FG_GPU")) found = v;
+        }
+        fclose(fp);
+        if (!found.empty()) return found;
+    }
+    return {};
+}
+
+static std::string lowerAscii(std::string s) {
+    for (char& c : s) if (c >= 'A' && c <= 'Z') c = char(c - 'A' + 'a');
+    return s;
+}
+
+static const char* gpuTypeLabel(VkPhysicalDeviceType t) {
+    switch (t) {
+    case VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU: return "dGPU";
+    case VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU: return "iGPU";
+    case VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU: return "vGPU";
+    case VK_PHYSICAL_DEVICE_TYPE_CPU: return "CPU";
+    default: return "GPU";
+    }
+}
+
+static VkPhysicalDevice pickPhysicalDevice(const std::vector<VkPhysicalDevice>& pds, const std::string& reqRaw, bool& isSecondary) {
+    VkPhysicalDevice def = pds[0];
+    for (auto p : pds) {
+        VkPhysicalDeviceProperties pr; vkGetPhysicalDeviceProperties(p, &pr);
+        if (pr.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) { def = p; break; }
+    }
+    std::string req = lowerAscii(reqRaw);
+    while (!req.empty() && (req.front() == ' ' || req.front() == '\t')) req.erase(req.begin());
+    while (!req.empty() && (req.back() == ' ' || req.back() == '\t' || req.back() == '\r')) req.pop_back();
+    VkPhysicalDevice chosen = def;
+    if (!req.empty() && req != "auto") {
+        bool allDigits = true;
+        for (char c : req) if (c < '0' || c > '9') allDigits = false;
+        if (allDigits) {
+            const size_t idx = (size_t)strtoul(req.c_str(), nullptr, 10);
+            if (idx < pds.size()) chosen = pds[idx];
+            else LOG("FG_GPU=%s fuera de rango (%zu GPUs); se usa la predeterminada", reqRaw.c_str(), pds.size());
+        } else if (req == "igpu" || req == "integrada") {
+            bool found = false;
+            for (auto p : pds) {
+                VkPhysicalDeviceProperties pr; vkGetPhysicalDeviceProperties(p, &pr);
+                if (pr.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU) { chosen = p; found = true; break; }
+            }
+            if (!found) LOG("FG_GPU=%s: no se encontró iGPU; se usa la predeterminada", reqRaw.c_str());
+        } else if (req == "secundaria" || req == "secondary" || req == "offload") {
+            bool found = false;
+            for (auto p : pds) {
+                if (p == def) continue;
+                VkPhysicalDeviceProperties pr; vkGetPhysicalDeviceProperties(p, &pr);
+                if (pr.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) { chosen = p; found = true; break; }
+            }
+            if (!found) for (auto p : pds) {
+                if (p == def) continue;
+                VkPhysicalDeviceProperties pr; vkGetPhysicalDeviceProperties(p, &pr);
+                if (pr.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU) { chosen = p; found = true; break; }
+            }
+            if (!found) LOG("FG_GPU=%s: no hay GPU secundaria; se usa la predeterminada", reqRaw.c_str());
+        } else {
+            bool found = false;
+            for (auto p : pds) {
+                VkPhysicalDeviceProperties pr; vkGetPhysicalDeviceProperties(p, &pr);
+                if (lowerAscii(pr.deviceName).find(req) != std::string::npos) { chosen = p; found = true; break; }
+            }
+            if (!found) LOG("FG_GPU=%s no coincide con ninguna GPU; se usa la predeterminada", reqRaw.c_str());
+        }
+    }
+    isSecondary = (chosen != def);
+    return chosen;
+}
+
+static int listGpus() {
+    VkApplicationInfo ai{ VK_STRUCTURE_TYPE_APPLICATION_INFO, nullptr, "freegeneration", 0, nullptr, 0, VK_API_VERSION_1_2 };
+    VkInstanceCreateInfo ii{ VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, nullptr, 0, &ai };
+    VkInstance ins = VK_NULL_HANDLE;
+    if (vkCreateInstance(&ii, nullptr, &ins) != VK_SUCCESS) { fprintf(stderr, "freegeneration: no se pudo inicializar Vulkan\n"); return 1; }
+    uint32_t n = 0; vkEnumeratePhysicalDevices(ins, &n, nullptr);
+    std::vector<VkPhysicalDevice> pds(n);
+    if (n) vkEnumeratePhysicalDevices(ins, &n, pds.data());
+    for (uint32_t i = 0; i < n; i++) {
+        VkPhysicalDeviceProperties pr; vkGetPhysicalDeviceProperties(pds[i], &pr);
+        printf("%u: [%s] %s\n", i, gpuTypeLabel(pr.deviceType), pr.deviceName);
+    }
+    vkDestroyInstance(ins, nullptr);
+    return 0;
+}
+
 static void initVulkan() {
     uint32_t exN = 0; vkEnumerateInstanceExtensionProperties(nullptr, &exN, nullptr);
     std::vector<VkExtensionProperties> exs(exN); vkEnumerateInstanceExtensionProperties(nullptr, &exN, exs.data());
@@ -394,8 +489,8 @@ static void initVulkan() {
     uint32_t n = 0; vkEnumeratePhysicalDevices(inst, &n, nullptr);
     std::vector<VkPhysicalDevice> pds(n); vkEnumeratePhysicalDevices(inst, &n, pds.data());
     if (!n) die("no hay GPU con Vulkan");
-    pd = pds[0]; // shortcut: la primera dedicada; con el escritorio en otra GPU habría que elegir la de KWin
-    for (auto p : pds) { VkPhysicalDeviceProperties pr; vkGetPhysicalDeviceProperties(p, &pr); if (pr.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) { pd = p; break; } }
+    bool isSecondary = false;
+    pd = pickPhysicalDevice(pds, readGpuSetting(), isSecondary);
     vkGetPhysicalDeviceMemoryProperties(pd, &mp);
     vkGetPhysicalDeviceQueueFamilyProperties(pd, &n, nullptr);
     std::vector<VkQueueFamilyProperties> q(n); vkGetPhysicalDeviceQueueFamilyProperties(pd, &n, q.data());
@@ -414,6 +509,7 @@ static void initVulkan() {
     gpuVendor = prop.vendorID; gpuDevice = prop.deviceID;
     if (prop.apiVersion >= VK_API_VERSION_1_2) vkGetPhysicalDeviceFeatures2(pd, &have);
     float16 = v12.shaderFloat16; v12 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES }; v12.shaderFloat16 = VK_TRUE;
+    LOG("GPU: %s (%s, FP16 %s%s)", prop.deviceName, gpuTypeLabel(prop.deviceType), float16 ? "sí" : "no", isSecondary ? ", Dual-GPU offload" : "");
     VkDeviceCreateInfo di{ VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, float16 ? &v12 : nullptr, 0, 1, &qi, 0, nullptr, 5, de, &feat };
     VK(vkCreateDevice(pd, &di, nullptr, &dev));
     f.load(dev, vkGetDeviceProcAddr);
@@ -431,6 +527,11 @@ static void initVulkan() {
         std::vector<VkDrmFormatModifierPropertiesEXT> ms(ml.drmFormatModifierCount); ml.pDrmFormatModifierProperties = ms.data();
         vkGetPhysicalDeviceFormatProperties2(pd, fmt, &fp);
         for (auto& m : ms) if (m.drmFormatModifierPlaneCount == 1 && (m.drmFormatModifierTilingFeatures & VK_FORMAT_FEATURE_TRANSFER_SRC_BIT)) out.push_back(m.drmFormatModifier);
+        if (isSecondary) {
+            // En Dual-GPU offload priorizar DRM_FORMAT_MOD_LINEAR (0) para evitar tiling propietario incompatible entre GPUs.
+            auto it = std::find(out.begin(), out.end(), uint64_t(0));
+            if (it != out.end() && it != out.begin()) { out.erase(it); out.insert(out.begin(), uint64_t(0)); }
+        }
         return out;
     };
     modifiers = queryMods(FMT);
@@ -826,7 +927,7 @@ static void build() {
     ci.surface = vkSurf;
     ci.presentMode = (lowLatUsed && hasImmediate) ? VK_PRESENT_MODE_IMMEDIATE_KHR : (hasMailbox ? VK_PRESENT_MODE_MAILBOX_KHR : VK_PRESENT_MODE_FIFO_KHR);
     // En baja latencia pedimos doble búfer si el driver/compositor lo admite (caps.minImageCount <= 2) para evitar imágenes extra en cola.
-    ci.minImageCount = std::max(caps.minImageCount, lowLatUsed ? 2u : 4u);
+    ci.minImageCount = std::max(caps.minImageCount, lowLatUsed ? 2u : ((cfg.mult >= 4 || cfg.adaptive) ? 6u : 4u));
     if (caps.maxImageCount) ci.minImageCount = std::min(ci.minImageCount, caps.maxImageCount);
     ci.imageFormat = curFmt; ci.imageColorSpace = curColorSpace;
     ci.imageExtent = { screenW, screenH }; ci.imageArrayLayers = 1; ci.imageUsage = VK_IMAGE_USAGE_TRANSFER_DST_BIT; ci.preTransform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
@@ -1686,7 +1787,8 @@ static void waitForPortal(int game) {
         tell("motivo", "por dentro no llegó a arrancar; casi siempre es porque el juego usa OpenGL o es de 32 bits");
 }
 
-int main(int argc, char** argv) { // sin argumentos: el atajo; «--juego PID»: lo pone el lanzador; un uuid: la ventana al reiniciarse
+int main(int argc, char** argv) { // sin argumentos: el atajo; «--gpus»: lista GPUs; «--juego PID»: lo pone el lanzador; un uuid: la ventana al reiniciarse
+    if (argc == 2 && !strcmp(argv[1], "--gpus")) return listGpus();
     const int game = argc == 3 && !strcmp(argv[1], "--juego") ? atoi(argv[2]) : 0;
     gamePid = game;
     // Al cambiar flujo o capacidad, execl vuelve con el UUID de la ventana.
