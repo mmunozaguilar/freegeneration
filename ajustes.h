@@ -64,6 +64,27 @@ struct FrameMean {
     double add(double gap) { n = std::min(n + 1, 20); return value += (gap - value) / n; }
 };
 
+// Duración suavizada de un cuadro real tolerando tirones aislados: una desviación >50 % suelta no rompe
+// el reparto de tiempos del siguiente ciclo; dos seguidas sí reajustan al instante al nuevo ritmo.
+struct PaceDt {
+    double value = 0;
+    bool odd = false;
+    void reset() { value = 0; odd = false; }
+    double add(double gap) {
+        if (gap <= 0) return value;
+        if (value > 0 && gap > value * 0.5 && gap < value * 1.5) {
+            value += (gap - value) * 0.2;
+            odd = false;
+        } else if (value > 0 && !odd) {
+            odd = true;
+        } else {
+            value = gap;
+            odd = false;
+        }
+        return value;
+    }
+};
+
 // ratio = objetivo / fps del juego. No pasa del objetivo, y necesita alejarse un 15 % para bajar: así no baila entre dos.
 inline int adaptiveMultiplier(double ratio, int current) {
     int m = std::clamp((int)(ratio + 0.05), 1, 4);
@@ -114,6 +135,51 @@ struct Smoother {
             o[n++] = { next, real ? 1.f : std::max(0.f, float((next - before) / (due - before))) };
         }
         return n;
+    }
+};
+
+// FG_Adaptive=2 + FG_Low_Latency=1: acumulador de fase fraccional sin la reserva (+0,3 * dt) de Smoother.
+// Suaviza el ratio con EMA asimétrica (baja más rápido que sube para no sobrepasar los Hz/objetivo) y calcula
+// cada t según la distancia real en ms hasta el cuadro real. Instantes `at` en ms relativos al fin de GPU.
+struct FractionalPacer {
+    double ratio = 1.0;
+    double phase = 0.0;
+    bool live = false;
+
+    void reset() { ratio = 1.0; phase = 0.0; live = false; }
+
+    int plan(double dtMs, double paceMs, double refreshMs, Smoother::Out* o, int maxOut = Smoother::MAX - 1) {
+        const int cap = std::clamp(maxOut, 0, Smoother::MAX - 1) + 1;
+        if (dtMs <= 0 || paceMs <= 0 || cap <= 1) {
+            reset();
+            o[0] = { 0.0, 1.0f };
+            return 1;
+        }
+        const double raw = std::clamp(dtMs / paceMs, 1.0, (double)cap);
+        if (!live) {
+            ratio = raw;
+            phase = 0.0;
+            live = true;
+        } else {
+            const double alpha = raw < ratio ? 0.30 : 0.22; // baja más rápido que sube
+            ratio += (raw - ratio) * alpha;
+        }
+        const double total = phase + ratio;
+        const int count = std::clamp((int)std::floor(total), 1, cap);
+        phase = std::clamp(total - count, 0.0, 0.999999);
+        if (count == 1) {
+            o[0] = { 0.0, 1.0f };
+            return 1;
+        }
+        double step = std::min(paceMs, dtMs / count);
+        if (refreshMs > 0) step = std::max(refreshMs, std::round(step / refreshMs) * refreshMs);
+        const double realAt = (count - 1) * step;
+        const double span = std::max(dtMs, realAt + step * 0.25); // garantiza t estrictamente creciente en (0, 1)
+        for (int k = 0; k < count; k++) {
+            const double at = k * step;
+            o[k] = { at, k + 1 == count ? 1.0f : std::clamp(float(1.0 - (realAt - at) / span), 0.05f, 0.95f) };
+        }
+        return count;
     }
 };
 

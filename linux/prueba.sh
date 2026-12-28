@@ -510,6 +510,48 @@ int main() {
         const auto r2 = rec.stop();
         assert(r2.ok && r2.csvPath != r1.csvPath && fg_bench::fileExists(r1.csvPath) && fg_bench::fileExists(r2.csvPath));
     }
+    // PaceDt (guardia de 2 tirones seguidos) y FractionalPacer (fraccional baja latencia + EMA asimétrica)
+    {
+        PaceDt pd;
+        for (int i = 0; i < 10; i++) pd.add(16.667);
+        assert(std::fabs(pd.value - 16.667) < 0.01);
+        assert(std::fabs(pd.add(40.0) - 16.667) < 0.01 && pd.odd);        // 1 tirón aislado se ignora
+        assert(std::fabs(pd.add(16.667) - 16.667) < 0.01 && !pd.odd);     // vuelve normal sin perturbar dt
+        pd.add(33.333); assert(pd.odd && std::fabs(pd.value - 16.667) < 0.01);
+        assert(std::fabs(pd.add(33.333) - 33.333) < 0.01 && !pd.odd);     // 2 seguidos sí reajustan al instante
+
+        for (double fps : { 55.0, 72.0, 120.0, 160.0 }) {
+            FractionalPacer fp; Smoother::Out o[Smoother::MAX];
+            const double dtMs = 1000.0 / fps, paceMs = 1000.0 / 176.4;
+            int totalOut = 0;
+            for (int i = 0; i < 500; i++) {
+                const int n = fp.plan(dtMs, paceMs, 0.0, o);
+                assert(n >= 1 && n <= Smoother::MAX && o[0].at == 0.0 && o[n - 1].t == 1.0f);
+                for (int k = 1; k < n; k++) assert(o[k].t > o[k - 1].t && o[k].at > o[k - 1].at);
+                totalOut += n;
+            }
+            const double want = dtMs / paceMs;
+            assert(std::fabs(totalOut / 500.0 - want) < 0.02);
+        }
+        // Con refreshMs > 0 (180 Hz) los t siguen siendo estrictamente crecientes
+        {
+            FractionalPacer fp; Smoother::Out o[Smoother::MAX];
+            for (int i = 0; i < 100; i++) {
+                const int n = fp.plan(1000.0 / 68.0, 1000.0 / 180.0, 1000.0 / 180.0, o);
+                assert(n >= 1 && o[n - 1].t == 1.0f);
+                for (int k = 1; k < n; k++) assert(o[k].t > o[k - 1].t && o[k].at > o[k - 1].at);
+            }
+        }
+        // EMA asimétrica: baja más rápido (0.30) de lo que sube (0.22)
+        {
+            FractionalPacer up, dn; Smoother::Out o[Smoother::MAX];
+            up.plan(15.0, 10.0, 0.0, o); // ratio = 1.5
+            dn.plan(30.0, 10.0, 0.0, o); // ratio = 3.0
+            up.plan(30.0, 10.0, 0.0, o); // sube hacia 3.0 -> +0.22 * 1.5 = +0.33
+            dn.plan(15.0, 10.0, 0.0, o); // baja hacia 1.5 -> -0.30 * 1.5 = -0.45
+            assert(std::fabs(dn.ratio - 3.0) > std::fabs(up.ratio - 1.5));
+        }
+    }
 }
 C
 l FG_Multiplier=3 FG_Flow_Scale=0.25 FG_Performance=1 FG_UI_Threshold=0 FG_Adaptive_FG=true FG_Target_FPS=141 FG_FreeSync=0 FG_FPS_Limit=72 FG_Smooth=1 FG_Log=1 ./freegeneration

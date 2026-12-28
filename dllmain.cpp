@@ -232,8 +232,11 @@ struct Engine {
     double dt100 = 0;     // duración media entre cuadros reales, en 100 ns
     double latMs = 0;     // latencia media de captura + GPU, en ms
     FrameMean meanMs;
+    PaceDt paceDt;
     Smoother smoother;
+    FractionalPacer fracPacer;
     Smoother::Out plan[Smoother::MAX]{};
+    INT64 planBase100 = 0;
     int planIdx = 0, planCount = 0;
     bool usingSmoothPlan = false;
 
@@ -253,6 +256,9 @@ struct Engine {
         step = steps = 0;
         dt100 = 0;
         meanMs = {};
+        paceDt.reset();
+        fracPacer.reset();
+        planBase100 = 0;
         smoother.live = false;
         smoother.next = 0;
         smoother.shift = 0;
@@ -756,10 +762,11 @@ struct Engine {
         const double gapMs = d100 / 1e4;
         lastRealGapMs = steady ? gapMs : 0.0;
         if (!steady) {
+            paceDt.reset();
             dt100 = 0;
             meanMs = {};
         } else {
-            dt100 = dt100 > 0 && std::fabs(d100 - dt100) < dt100 * 0.5 ? dt100 + (d100 - dt100) * 0.2 : d100;
+            dt100 = paceDt.add(d100);
             meanMs.add(gapMs);
         }
 
@@ -789,12 +796,25 @@ struct Engine {
         updateStats(true, false);
 
         const bool wantExtrapolate = (g_extrapolate.load() != 0) && steady && chosen > 1;
-        const bool wantSmooth = !wantExtrapolate && (g_extrapolate.load() == 0) && (g_smooth.load() != 0 || fill) && chosen > 1;
-        const bool wantLowLatency = !wantExtrapolate && !wantSmooth && (g_lowLatency.load() != 0) && steady && chosen > 1;
-        if (wantSmooth) {
+        const bool wantFracLowLat = !wantExtrapolate && fill && (g_lowLatency.load() != 0) && (g_smooth.load() == 0) && chosen > 1 && dt100 > 0;
+        const bool wantSmooth = !wantExtrapolate && !wantFracLowLat && (g_extrapolate.load() == 0) && (g_smooth.load() != 0 || fill) && chosen > 1;
+        const bool wantLowLatency = !wantExtrapolate && !wantSmooth && !wantFracLowLat && (g_lowLatency.load() != 0) && steady && chosen > 1;
+        if (wantFracLowLat) {
+            usingSmoothPlan = true;
+            usingExtrapolate = false;
+            usingLowLatency = true;
+            smoother.live = false;
+            smoother.next = 0;
+            smoother.shift = 0;
+            planBase100 = t1;
+            planCount = fracPacer.plan(dt100 / 1e4, std::max(goalMs, refreshMs), refreshMs, plan);
+            planIdx = 0;
+        } else if (wantSmooth) {
             usingSmoothPlan = true;
             usingExtrapolate = false;
             usingLowLatency = false;
+            fracPacer.reset();
+            planBase100 = birthTime;
             const double atMs = (t1 - birthTime) / 1e4;
             const double paceMs = fill ? std::max(goalMs, refreshMs) : 0.0;
             planCount = smoother.plan(atMs, latMs, chosen, refreshMs, plan, paceMs);
@@ -803,6 +823,7 @@ struct Engine {
             usingSmoothPlan = false;
             usingExtrapolate = wantExtrapolate;
             usingLowLatency = wantLowLatency;
+            fracPacer.reset();
             smoother.live = false;
             smoother.next = 0;
             smoother.shift = 0;
@@ -841,7 +862,7 @@ struct Engine {
     HRESULT present() {
         if (usingSmoothPlan) {
             while (planIdx < planCount) {
-                const INT64 target100 = birthTime + (INT64)std::llround(plan[planIdx].at * 1e4);
+                const INT64 target100 = planBase100 + (INT64)std::llround(plan[planIdx].at * 1e4);
                 if (!waitUntil(target100)) return S_OK;
                 const float t = plan[planIdx++].t;
                 renderAndPresent(t);

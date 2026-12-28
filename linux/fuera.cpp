@@ -946,10 +946,11 @@ static void onFrame(pw_buffer* b) {
     else { dt = gap; odd = false; }
     // Entre dos imágenes van refrescos enteros, y cada generado se calcula para el instante en que se verá: a 60 fps x2 en 180 Hz son 1 y 2 refrescos, y toca a 2/3 del camino.
     const double step = M == 1 ? 0 : period ? std::max(1.0, std::floor(dt / M / period + 0.05)) * period : dt / M;
-    static const int64_t birth = pts; static Smoother flow; static double lat; Smoother::Out o[Smoother::MAX]; int n = 0;
+    static const int64_t birth = pts; static Smoother flow; static FractionalPacer fracFlow; static double lat; Smoother::Out o[Smoother::MAX]; int n = 0;
     const bool extrap = cfg.extrapolate && !fill && M > 1;
-    const bool smooth = !extrap && (cfg.smooth || fill) && M > 1;
-    const bool lowLat = !extrap && !smooth && cfg.lowLatency && M > 1 && dt > 0;
+    const bool fracLowLat = !extrap && fill && cfg.lowLatency && !cfg.smooth && M > 1 && dt > 0;
+    const bool smooth = !extrap && !fracLowLat && (cfg.smooth || fill) && M > 1;
+    const bool lowLat = !extrap && !smooth && !fracLowLat && cfg.lowLatency && M > 1 && dt > 0;
     const double llStep = !lowLat ? step : period ? std::max(1.0, std::round(step * 0.65 / period)) * period : step * 0.65; // separación entre cuadros en pantalla
     const double realGapMs = steady ? (gap / 1e6) : 0.0;
     // No arrastrar la fase al recuperar el foco o al cambiar de modo/pantalla.
@@ -958,8 +959,9 @@ static void onFrame(pw_buffer* b) {
     static int previousM;
     if (!steady || !period || std::abs(period - previousPeriod) > period / 100 ||
         (M != previousM && (!cfg.adaptive || previousM <= 1 || M <= 1)) ||
-        extrap != wasExtrap || (!extrap && !lowLat)) { slots = {}; trend = {}; }
+        extrap != wasExtrap || (!extrap && !lowLat && !fracLowLat)) { slots = {}; trend = {}; }
     previousPeriod = period; wasExtrap = extrap; previousM = M;
+    if (!fracLowLat) fracFlow.reset();
     if (extrap) {
         // Extrapolación: termina la copia primero, muestra el cuadro real cuanto antes (k = 0, t = 1.0f) y programa M-1 extrapolados (t > 1) después.
         // Cada cuadro tiene su refresco (slotFor): sin eso, el que cae junto al corte de KWin unas veces entra y otras no, y KWin tira uno de cada par.
@@ -988,7 +990,12 @@ static void onFrame(pw_buffer* b) {
         return;
     }
     const double genStepRatio = M > 1 ? std::min(llStep / dt, 1.0 / M) : 0.0;
-    if (smooth) {
+    if (fracLowLat) {
+        flow.live = false;
+        n = fracFlow.plan(dt / 1e6, std::max(goal, double(period)) / 1e6, period / 1e6, o, ip->outputs());
+        float t[Smoother::MAX]; int made = 0; for (int k = 0; k < n; k++) if (o[k].t < 1) t[made++] = o[k].t;
+        ip->record(c, s, made, t, cfg.perf, 2 * cfg.ui);
+    } else if (smooth) {
         if (flow.live && flow.next) flow.next = (grid(birth + int64_t(flow.next * 1e6)) - birth) / 1e6;
         n = flow.plan((pts - birth) / 1e6, lat, M, period / 1e6, o, fill ? std::max(goal, double(period)) / 1e6 : 0);
         float t[Smoother::MAX]; int made = 0; for (int k = 0; k < n; k++) if (o[k].t < 1) t[made++] = o[k].t;
@@ -1002,6 +1009,26 @@ static void onFrame(pw_buffer* b) {
     const int64_t t = now(); const double frameGpuMs = (t - t0) / 1e6; st.gpu += frameGpuMs;
     aim(t);
     lat += ((t - pts) / 1e6 - lat) * (lat == 0 ? 1 : (t - pts) / 1e6 > lat ? 0.3 : 0.05);
+    if (fracLowLat) {
+        // Rellenar + Baja latencia: acumulador de fase fraccional sin la reserva +0,3*dt de Smoother, alineado al punto seguro de KWin.
+        const int64_t safe = period ? slotFor(t, dt) : t;
+        const int64_t gapMin = period ? period : std::max<int64_t>(1, int64_t(std::max(goal, double(period))));
+        for (int k = 0, made = 0; k < n; k++) {
+            const bool real = o[k].t == 1.0f;
+            const int curG = real ? 0 : ++made;
+            int64_t at = safe + int64_t(o[k].at * 1e6);
+            if (at < lastAt + gapMin / 2) {
+                if (!real) { st.omitted++; continue; }
+                at = lastAt + gapMin;
+            }
+            if (at > t + int64_t(o[k].at * 1e6) + 2 * gapMin) { st.omitted++; continue; }
+            plan.push_back({ real ? ip->real(s) : ip->generated(s, curG), lastAt = at, pts, real, o[k].t, n, real ? realGapMs : 0.0, frameGpuMs });
+        }
+        base = t;
+        st.buf += (plan.empty() ? 0 : plan.back().at - t) / 1e6;
+        tick();
+        return;
+    }
     if (smooth) {
         for (int k = 0, made = 0; k < n; k++) {
             const bool real = o[k].t == 1;

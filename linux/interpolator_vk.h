@@ -52,6 +52,17 @@ inline void barrier(const DevFns& f, VkCommandBuffer c) {
     f.CmdPipelineBarrier(c, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &b, 0, nullptr, 0, nullptr);
 }
 
+inline void computeBarrier(const DevFns& f, VkCommandBuffer c, bool fromTransfer = false, bool toTransfer = false) {
+    VkPipelineStageFlags srcStage = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+    VkPipelineStageFlags dstStage = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+    VkAccessFlags srcAccess = VK_ACCESS_SHADER_WRITE_BIT;
+    VkAccessFlags dstAccess = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+    if (fromTransfer) { srcStage |= VK_PIPELINE_STAGE_TRANSFER_BIT; srcAccess |= VK_ACCESS_TRANSFER_WRITE_BIT; }
+    if (toTransfer)   { dstStage |= VK_PIPELINE_STAGE_TRANSFER_BIT; dstAccess |= VK_ACCESS_TRANSFER_READ_BIT; }
+    VkMemoryBarrier b{ VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, srcAccess, dstAccess };
+    f.CmdPipelineBarrier(c, srcStage, dstStage, 0, 1, &b, 0, nullptr, 0, nullptr);
+}
+
 inline void transition(const DevFns& f, VkCommandBuffer c, VkImage img, VkImageLayout from, VkImageLayout to) {
     VkImageMemoryBarrier b{ VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr, VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
                             from, to, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, img, { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 } };
@@ -129,7 +140,7 @@ private:
     }
 
     void run(VkCommandBuffer c, const Pass& p) {
-        if (p.wait) barrier(*f, c);
+        if (p.wait) computeBarrier(*f, c, p.shader == LUMA, false);
         f->CmdBindPipeline(c, VK_PIPELINE_BIND_POINT_COMPUTE, pipe[p.shader]);
         f->CmdBindDescriptorSets(c, VK_PIPELINE_BIND_POINT_COMPUTE, pl, 0, 1, &p.set, 0, nullptr);
         f->CmdPushConstants(c, pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof p.c, &p.c);
@@ -266,7 +277,7 @@ public:
             run(c, p);
         }
         history = needFlow ? std::min(history + 1, 2) : 1;
-        barrier(*f, c);
+        computeBarrier(*f, c, false, false);
     }
 
     // Fase 2: genera count cuadros a partir del índice first (0..MAXM-2) en los instantes t[0..count-1].
@@ -278,7 +289,7 @@ public:
         for (int idx = first; idx < end; idx++) {
             Pass p = gen[s][idx]; p.c.t = t[idx - first]; p.c.opt = perf; run(c, p);
         }
-        barrier(*f, c);
+        computeBarrier(*f, c, false, true);
     }
 
     // El color del hueco s ya está copiado. Calcula el flujo contra el hueco anterior y genera n cuadros, en t[i] (0 = el anterior, 1 = este, >1 = extrapolación).
