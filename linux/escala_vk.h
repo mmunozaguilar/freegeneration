@@ -137,8 +137,9 @@ public:
         else ds = it->second.second;
         barrier(*f_, c);
         f_->CmdPushConstants(c, pl_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof tam_, tam_);
-        for (uint32_t i = 0; i < PASSES; i++) {
-            if (pass_[i].code == spvRcas && sharpen > 0.01f) {
+        const uint32_t passes = sharpen > 0.01f ? PASSES : 1u;
+        for (uint32_t i = 0; i < passes; i++) {
+            if (pass_[i].code == spvRcas) {
                 const float pc[] = { -1.0f, -std::log2(sharpen), tam_[2], tam_[3] };
                 f_->CmdPushConstants(c, pl_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc, pc);
             }
@@ -147,7 +148,7 @@ public:
             f_->CmdDispatch(c, (pass_[i].gx + 7) / 8, (pass_[i].gy + 7) / 8, 1);
             barrier(*f_, c);
         }
-        *result = out_[PASSES - 1].i;
+        *result = out_[passes - 1].i;
         return VK_SUCCESS;
     }
 
