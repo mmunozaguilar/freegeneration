@@ -1173,10 +1173,10 @@ static VKAPI_ATTR VkResult VKAPI_CALL CreateSwapchainKHR(VkDevice h, const VkSwa
                 }
             }
         }
-        // En 3x/4x fuera de baja latencia, 4 imágenes dan margen frente a WaitForPresentKHR sin aumentar la cola en vuelo.
+        // En 3x/4x fuera de baja latencia, 4 imágenes dan margen; sin WaitForPresentKHR que acote la cola, la cuarta sería un cuadro más de retraso.
         const uint32_t wantImages = cfg.lowLatency
             ? ((caps.minImageCount <= 2 && mod.presentMode == VK_PRESENT_MODE_FIFO_RELAXED_KHR) ? 2u : 3u)
-            : 4u;
+            : d->presentWait ? 4u : 3u;
         mod.minImageCount = std::max(caps.minImageCount, wantImages);
         if (caps.maxImageCount) mod.minImageCount = std::min(mod.minImageCount, caps.maxImageCount);
         bool useTiming = false;

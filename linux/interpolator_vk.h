@@ -277,7 +277,7 @@ public:
             run(c, p);
         }
         history = needFlow ? std::min(history + 1, 2) : 1;
-        computeBarrier(*f, c, false, false);
+        computeBarrier(*f, c, true, true); // el cuadro real se copia a pantalla sin más barrera
     }
 
     // Fase 2: genera count cuadros a partir del índice first (0..MAXM-2) en los instantes t[0..count-1].
@@ -289,7 +289,7 @@ public:
         for (int idx = first; idx < end; idx++) {
             Pass p = gen[s][idx]; p.c.t = t[idx - first]; p.c.opt = perf; run(c, p);
         }
-        computeBarrier(*f, c, false, true);
+        computeBarrier(*f, c, true, true);
     }
 
     // El color del hueco s ya está copiado. Calcula el flujo contra el hueco anterior y genera n cuadros, en t[i] (0 = el anterior, 1 = este, >1 = extrapolación).
