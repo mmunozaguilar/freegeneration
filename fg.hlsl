@@ -95,7 +95,8 @@ float cost(float2 c, float2 v) {
     }
     LOOP64 for (i = 0; i < 32; i++) s += d[i] < 9 ? abs(d[i] - m) : U;
     lastS = s / 32;
-    return lastS + 0.1 * abs(m);
+    // El brillo de un fundido puede dominar el contraste local.
+    return lastS + min(0.1 * abs(m), 0.5 * U);
 }
 
 // Cuánto se distingue el parche de lo que hay a esa distancia en su propio cuadro: casi nada si el dibujo se repite

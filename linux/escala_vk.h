@@ -370,8 +370,9 @@ public:
         };
         const bool doSharp = hasSharpTex_ && s > 0.01f;
         run(pipeP1_, ss->p1, gxIn, gyIn);
-        run(pipeP2_, dsP2_, gxIn, gyIn);
-        run(pipeP3_, dsP3_, gxIn, gyIn);
+        const uint32_t gxHidden = (inW_ + 7u) / 8u, gyHidden = (inH_ + 7u) / 8u;
+        run(pipeP2_, dsP2_, gxHidden, gyHidden);
+        run(pipeP3_, dsP3_, gxHidden, gyHidden);
         run(pipeP4_, ss->p4, gxIn, gyIn, exact2x_ && !doSharp);
         if (!exact2x_) {
             run(pipeDownH_, dsDownH_, gxOut, (inH_ * 2u + 15u) / 16u);

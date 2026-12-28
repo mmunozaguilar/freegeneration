@@ -37,19 +37,19 @@ layout(set = 0, binding = 5) uniform sampler2D in1;
 layout(set = 0, binding = 6) uniform sampler2D in2;
 layout(set = 0, binding = 7) uniform sampler2D in3;
 
-shared F4 t0[18][18];
-shared F4 t1[18][18];
-shared F4 t2[18][18];
-shared F4 t3[18][18];
-layout(local_size_x = 16, local_size_y = 16) in;
+shared F4 t0[10][10];
+shared F4 t1[10][10];
+shared F4 t2[10][10];
+shared F4 t3[10][10];
+layout(local_size_x = 8, local_size_y = 8) in;
 
 void main() {
     uint tid = gl_LocalInvocationIndex;
-    ivec2 base = ivec2(gl_WorkGroupID.xy) * 16 - ivec2(1);
+    ivec2 base = ivec2(gl_WorkGroupID.xy) * ivec2(8, 8) - ivec2(1);
     ivec2 lim = ivec2(int(inW) - 1, int(inH) - 1);
-    for (uint idx = tid; idx < 324u; idx += 256u) {
-        int ty = int(idx / 18u);
-        int tx = int(idx - uint(ty) * 18u);
+    for (uint idx = tid; idx < 100u; idx += 64u) {
+        int ty = int(idx / 10u);
+        int tx = int(idx - uint(ty) * 10u);
         ivec2 gp = clamp(base + ivec2(tx, ty), ivec2(0), lim);
         t0[ty][tx] = F4(texelFetch(in0, gp, 0));
         t1[ty][tx] = F4(texelFetch(in1, gp, 0));
