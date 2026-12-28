@@ -229,8 +229,8 @@ float self(float2 c, float2 v) {
 #ifdef VULKAN
     // En parches lisos y ya alineados el gradiente no permite afinar el vector.
     if (U < 0.0001 && bs < 0.0001 && all(best == 0)) { OutF[id.xy] = best; return; }
-    // En niveles gruesos de la pirámide (que luego se vuelven a buscar y refinar en niveles finos), 1 iteración LK basta.
-    uint iterations = (opt || lumaSize.x < 640 || (U < 0.004 && bs < 0.001)) ? 1u : 2u;
+    // En panorámicas, recortar la segunda iteración en niveles gruesos propaga el error a los finos.
+    uint iterations = (opt || (U < 0.004 && bs < 0.001)) ? 1u : 2u;
 #else
     uint iterations = opt ? 1u : 2u;
 #endif
