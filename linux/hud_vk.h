@@ -685,7 +685,7 @@ class HudOverlay {
         uint32_t dimMask = 0u;
         if (cfg.base.adaptive == 0) dimMask |= (1u << (3u + 3u)); // Objetivo FPS
         if (cfg.extrapolate) dimMask |= (1u << (3u + 5u));        // Suavizar (prioridad: Extrapolar)
-        if (cfg.extrapolate || cfg.base.smooth || cfg.base.adaptive == 2) dimMask |= (1u << (3u + 6u)); // Baja latencia
+        if (cfg.extrapolate || cfg.base.smooth) dimMask |= (1u << (3u + 6u)); // Baja latencia (ahora compatible con Rellenar)
 
         u.meta[0] = w;
         u.meta[1] = h;

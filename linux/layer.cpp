@@ -141,7 +141,7 @@ struct Swap {
     VkCommandPool gamePool = VK_NULL_HANDLE; uint32_t gameFam = ~0u;
     VkCommandBuffer copyCmd[Interpolator::SLOTS] = {};
     uint64_t frame = 0, antiLagFrame = 0, presentId = 0; double dt = 0, paceCap = 0; Clock::time_point last, next; // dt: duración media de un cuadro real, en ms
-    FrameMean mean; int chosen = 1;
+    FrameMean mean; PaceDt paceDt; FractionalPacer fracPacer; int chosen = 1;
 
     VkCommandPool calcPool = VK_NULL_HANDLE, showPool = VK_NULL_HANDLE; // uno por hilo: no se pueden compartir
     struct Slot {
@@ -319,22 +319,31 @@ struct Swap {
         if (steady) chosen = fill ? 1 + fillGaps(most * mean.value / 1000, chosen > 1) : cfg.adaptive && goal > 0 ? adaptiveMultiplier(goal * mean.value / 1000, chosen) : cfg.mult;
         const int M = steady && !cfg.off ? chosen : 1;
         last = now;
-        if (M == 1) dt = 0;
-        else dt = dt > 0 && std::fabs(gap - dt) < dt * 0.5 ? dt + (gap - dt) * 0.2 : gap;
+        if (M == 1) { paceDt.reset(); dt = 0; }
+        else dt = paceDt.add(gap);
         const double step = dt / M;
         const bool extrap = cfg.extrapolate && M > 1;
-        const bool fixed = !extrap && (cfg.smooth || fill) && M > 1;
-        const bool lowLat = !extrap && !fixed && cfg.lowLatency && M > 1;
+        const bool fracLowLat = !extrap && fill && cfg.lowLatency && !cfg.smooth && M > 1 && dt > 0;
+        const bool fixed = !extrap && !fracLowLat && (cfg.smooth || fill) && M > 1;
+        const bool lowLat = !extrap && !fixed && !fracLowLat && cfg.lowLatency && M > 1;
         Pending p{ s, M, {}, fixed, false, extrap, now, steady ? gap : 0.0, M };
         if (extrap) {
             smooth.live = false;
+            fracPacer.reset();
             p.o[0] = { 0.0, 1.0f };
             for (int k = 1; k < M; k++) p.o[k] = { k * step, 1.0f + float(k) / M };
+        } else if (fracLowLat) {
+            smooth.live = false;
+            p.n = fracPacer.plan(dt, 1000.0 / most, 0.0, p.o, ip->outputs());
+            p.mult = p.n;
         } else if (p.fixed) {
+            fracPacer.reset();
             p.n = smooth.plan(ms(now - birth), lat, M, 0, p.o, fill ? 1000 / most : 0);
+            p.mult = p.n;
         } else if (lowLat) {
             // Suelta el cuadro real antes (0.65 * step -> ahorra ~2.9 ms en 60->120, ideal con VRR) ajustando t al instante real en pantalla.
             smooth.live = false;
+            fracPacer.reset();
             const double llStep = step * 0.65, realAt = (M - 1) * llStep;
             for (int k = 0; k < M; k++) {
                 const double at = k * llStep;
@@ -342,6 +351,7 @@ struct Swap {
             }
         } else {
             smooth.live = false;
+            fracPacer.reset();
             for (int k = 0; k < M; k++) p.o[k] = { k * step, float(k + 1) / M };
         }
         float t[Smoother::MAX]; int made = 0;
@@ -485,7 +495,10 @@ struct Swap {
                 waitedFirst = true;
                 const auto done = Clock::now();
                 base = p.fixed ? birth : done;
-                if (r >= 0) updateLat(late, done);
+                if (r >= 0) {
+                    updateLat(late, done);
+                    if (f.GetFenceStatus(d->h, slot[p.s].done) == VK_SUCCESS) releaseAll(false);
+                }
             } else {
                 const bool late = f.GetFenceStatus(d->h, slot[p.s].done) == VK_SUCCESS;
                 r = finish(slot[p.s].done);
@@ -524,7 +537,27 @@ struct Swap {
                     }
                     continue;
                 }
-                preciseSleepUntil(base + span(p.o[k].at));
+                const auto targetAt = base + span(p.o[k].at);
+                // En split (3x/4x), aprovechar el tiempo hasta mostrar G0 para liberar al juego en cuanto cRest termine en GPU.
+                if (p.split && !waitedAll && r >= 0) {
+                    const auto nowT = Clock::now();
+                    if (targetAt > nowT + std::chrono::microseconds(600)) {
+                        const uint64_t waitNs = static_cast<uint64_t>(
+                            std::chrono::duration_cast<std::chrono::nanoseconds>(targetAt - nowT - std::chrono::microseconds(500)).count());
+                        const VkResult wr = f.WaitForFences(d->h, 1, &slot[p.s].done, VK_TRUE, waitNs);
+                        if (wr == VK_SUCCESS) {
+                            waitedAll = true;
+                            { std::lock_guard l(m); has = false; }
+                            cv.notify_all();
+                        } else if (wr != VK_TIMEOUT) {
+                            r = wr;
+                            break;
+                        }
+                    } else if (f.GetFenceStatus(d->h, slot[p.s].done) == VK_SUCCESS) {
+                        releaseAll(false);
+                    }
+                }
+                preciseSleepUntil(targetAt);
                 r = show(img);
                 auto t = Clock::now(); double e = ms(t - prev); prev = t; shown++; sum2 += e * e; worst = std::max(worst, e);
                 if (r >= 0 && bench.active()) {
@@ -1140,7 +1173,10 @@ static VKAPI_ATTR VkResult VKAPI_CALL CreateSwapchainKHR(VkDevice h, const VkSwa
                 }
             }
         }
-        const uint32_t wantImages = (cfg.lowLatency && caps.minImageCount <= 2 && mod.presentMode == VK_PRESENT_MODE_FIFO_RELAXED_KHR) ? 2u : 3u;
+        // En 3x/4x fuera de baja latencia, 4 imágenes dan margen frente a WaitForPresentKHR sin aumentar la cola en vuelo.
+        const uint32_t wantImages = cfg.lowLatency
+            ? ((caps.minImageCount <= 2 && mod.presentMode == VK_PRESENT_MODE_FIFO_RELAXED_KHR) ? 2u : 3u)
+            : 4u;
         mod.minImageCount = std::max(caps.minImageCount, wantImages);
         if (caps.maxImageCount) mod.minImageCount = std::min(mod.minImageCount, caps.maxImageCount);
         bool useTiming = false;
