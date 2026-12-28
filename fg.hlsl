@@ -81,6 +81,7 @@ groupshared uint gP[36 * 18]; // parche compartido del grupo 8x8 en half2 (2.6 K
 groupshared uint  gNeed;
 static uint gOff;   // inicio del parche 8x8 de este hilo dentro de gP
 static float U;     // coste de caer fuera de pantalla: la mitad del contraste del parche
+static float lastS; // último error estructural s/32 (sin término de brillo global)
 float Pval(uint x, uint y) { uint pk = gP[gOff + y * 18 + (x >> 1)]; return f16tof32((x & 1) ? (pk >> 16) : (pk & 0xffffu)); }
 
 float cost(float2 c, float2 v) {
@@ -93,7 +94,8 @@ float cost(float2 c, float2 v) {
         m += d[i] < 9 ? d[i] / 32 : 0;
     }
     LOOP64 for (i = 0; i < 32; i++) s += d[i] < 9 ? abs(d[i] - m) : U;
-    return s / 32 + 0.1 * abs(m);
+    lastS = s / 32;
+    return lastS + 0.1 * abs(m);
 }
 
 // Cuánto se distingue el parche de lo que hay a esa distancia en su propio cuadro: casi nada si el dibujo se repite
@@ -138,31 +140,44 @@ float self(float2 c, float2 v) {
     [loop] for (uint y = 0; y < 8; y++) [unroll] for (uint x = 0; x < 8; x++) U += abs(Pval(x, y) - mean) / 128;
 
     float2 best = 0;
-    float bc = cost(c, 0) + 0.001; // el vector nulo siempre compite (HUD, fondos quietos) pero pierde los empates en zonas lisas
+    float c0 = cost(c, 0), s0 = lastS;
+    float bc = c0 + 0.001, bs = s0 + 0.001; // el vector nulo siempre compite (HUD, fondos quietos) pero pierde los empates en zonas lisas
     if (coarsest) {
-        // Búsqueda en 2 etapas: rejilla paso 2 en -4..4 y refinamiento 3x3 alrededor de los 2 mejores (cubre -5..5 en ~41 pasos en vez de 121)
+        // Búsqueda en 2 etapas: rejilla paso 2 en -4..4 y refinamiento 3x3 alrededor de los 2 mejores (cubre -5..5 en ~33-41 pasos en vez de 121)
         float2 best2 = 0; float bc2 = 1e9;
         [loop] for (int y = -4; y <= 4; y += 2) [loop] for (int x = -4; x <= 4; x += 2) {
-            float k = cost(c, float2(x, y)) + 0.0005 * length(float2(x, y));
-            if (k < bc) { bc2 = bc; best2 = best; bc = k; best = float2(x, y); }
+            float k = (x == 0 && y == 0) ? c0 : (cost(c, float2(x, y)) + 0.0005 * length(float2(x, y)));
+            float ks = (x == 0 && y == 0) ? s0 : lastS;
+            if (k < bc) { bc2 = bc; best2 = best; bc = k; bs = ks; best = float2(x, y); }
             else if (k < bc2) { bc2 = k; best2 = float2(x, y); }
         }
         float2 c1 = best, c2 = best2;
+        bool tryC2 = bc2 < bc + 0.015 && dot(c2 - c1, c2 - c1) > 1.5;
         [loop] for (int dy = -1; dy <= 1; dy++) [loop] for (int dx = -1; dx <= 1; dx++) {
             if (dx == 0 && dy == 0) continue;
             float2 v = c1 + float2(dx, dy);
             float k = cost(c, v) + 0.0005 * length(v);
-            if (k < bc) { bc = k; best = v; }
-            v = c2 + float2(dx, dy);
-            k = cost(c, v) + 0.0005 * length(v);
-            if (k < bc) { bc = k; best = v; }
+            if (k < bc) { bc = k; bs = lastS; best = v; }
+            if (tryC2) {
+                v = c2 + float2(dx, dy);
+                k = cost(c, v) + 0.0005 * length(v);
+                if (k < bc) { bc = k; bs = lastS; best = v; }
+            }
         }
     } else {
         int2 lim; F0.GetDimensions(lim.x, lim.y);
+        float2 prevV = float2(1e9, 1e9);
         [loop] for (i = 0; i < 9; i++) {
             float2 v = F0[clamp(int2((id.xy + 0.5) / scale) + int2(N[i]), 0, lim - 1)] * scale;
+            if (dot(v, v) < 1e-4) {
+                float k = c0 + (i ? 0.0005 : 0);
+                if (k < bc) { bc = k; bs = s0; best = v; }
+                continue;
+            }
+            if (i > 0 && (dot(v - prevV, v - prevV) < 0.01 || dot(v - best, v - best) < 0.01)) continue;
+            prevV = v;
             float k = cost(c, v) + (i ? 0.0005 : 0);
-            if (k < bc) { bc = k; best = v; }
+            if (k < bc) { bc = k; bs = lastS; best = v; }
         }
         // Barras repetidas: saltar a la de al lado encaja casi igual. Entre empatados gana lo que se mueve alrededor.
         if (scale == 1) {
@@ -171,42 +186,50 @@ float self(float2 c, float2 v) {
                 float2 v = i ? R[i - 1] : o; float n = 0; bool dup = i && distance(v, o) < 1.5;
                 [unroll] for (j = 0; j < 16; j++) { bool q = distance(v, R[j]) < 1.5; n += q; dup = dup || (q && j + 1 < i); }
                 if (dup) continue;
-                float k = i ? cost(c, v) : bc, w = k - 0.06 * n / 16;
-                if (w < bv && (!i || self(c, v - o) < U)) { bv = w; bc = k; best = v; }
+                float k = i ? cost(c, v) : bc, ks = i ? lastS : bs, w = k - 0.06 * n / 16;
+                if (w < bv && (!i || self(c, v - o) < U)) { bv = w; bc = k; bs = ks; best = v; }
             }
         }
-        // Nada encaja: probar lo que se mueve más lejos. Una línea fina no se ve en el nivel grueso y hereda el fondo.
-        if (scale > 1 && bc > 0.02) [loop] for (i = 0; i < 24; i++) {
-            float2 v = F0[clamp(int2((id.xy + 0.5) / scale + N[1 + i % 8] * float(2u << (i / 8))), 0, lim - 1)] * scale;
-            float k = cost(c, v) + 0.002;
-            if (k < bc) { bc = k; best = v; }
+        // Nada encaja (estructuralmente, sin confundir fundidos globales con mal flujo): probar más lejos.
+        if (scale > 1 && bs > 0.02) {
+            float2 prevFar = best;
+            [loop] for (i = 0; i < 24; i++) {
+                float2 v = F0[clamp(int2((id.xy + 0.5) / scale + N[1 + i % 8] * float(2u << (i / 8))), 0, lim - 1)] * scale;
+                if (dot(v, v) < 1e-4 || dot(v - best, v - best) < 0.01 || dot(v - prevFar, v - prevFar) < 0.01) continue;
+                prevFar = v;
+                float k = cost(c, v) + 0.002;
+                if (k < bc) { bc = k; bs = lastS; best = v; }
+            }
         }
         // Con la cámara girando, el personaje y lo que sujeta casi no se mueven en pantalla: probar también cerca de cero
         bool fast = length(best) > 0.012 * lumaSize.x;
-        if (scale > 1 && bc > (length(best) > 0.02 * lumaSize.x ? 0.006 : 0.02)) [loop] for (i = 0; i < 25; i++) {
+        if (scale > 1 && bs > (length(best) > 0.02 * lumaSize.x ? 0.006 : 0.02)) [loop] for (i = 0; i < 25; i++) {
             float2 v = float2(i % 5, i / 5) - 2;
-            float k = fast ? cost(c, v) * 0.5 : cost(c, v) + 0.002;
-            if (k < bc) { bc = k; best = v; }
+            float cv = (i == 12) ? c0 : cost(c, v);
+            float cs = (i == 12) ? s0 : lastS;
+            float k = fast ? cv * 0.5 : cv + 0.002;
+            if (k < bc) { bc = k; bs = cs; best = v; }
         }
         float2 o = best;
         // Predictor temporal: si nada espacial encajó en un bloque con textura, probar el flujo del cuadro anterior.
-        if (t != 0 && bc > 0.02 && U > 0.02 && lumaSize.x >= 320) {
+        if (t != 0 && bs > 0.02 && U > 0.02 && lumaSize.x >= 320) {
             float2 vp = F1[id.xy] * t;
             if (dot(vp, vp) > 0.25 && all(abs(vp) < 1000)) {
                 float k = cost(c, vp) + 0.002;
-                if (k < bc) { bc = k; best = vp; o = vp; }
+                if (k < bc) { bc = k; bs = lastS; best = vp; o = vp; }
             }
         }
         // la segunda vuelta (scale = 1) ya viene afinada, y a un vector que ya encaja le basta el subpíxel
-        if (scale > 1 && bc > 0.006) [loop] for (i = 1; i < 9; i++) {
+        if (scale > 1 && bs > 0.006) [loop] for (i = 1; i < 9; i++) {
             float k = cost(c, o + N[i]) + 0.0005;
-            if (k < bc) { bc = k; best = o + N[i]; }
+            if (k < bc) { bc = k; bs = lastS; best = o + N[i]; }
         }
     }
 #ifdef VULKAN
     // En parches lisos y ya alineados el gradiente no permite afinar el vector.
-    if (U < 0.0001 && bc < 0.0001 && all(best == 0)) { OutF[id.xy] = best; return; }
-    uint iterations = opt || (U < 0.004 && bc < 0.001) ? 1u : 2u;
+    if (U < 0.0001 && bs < 0.0001 && all(best == 0)) { OutF[id.xy] = best; return; }
+    // En niveles gruesos de la pirámide (que luego se vuelven a buscar y refinar en niveles finos), 1 iteración LK basta.
+    uint iterations = (opt || lumaSize.x < 640 || (U < 0.004 && bs < 0.001)) ? 1u : 2u;
 #else
     uint iterations = opt ? 1u : 2u;
 #endif
@@ -225,9 +248,15 @@ float self(float2 c, float2 v) {
             b += g * d; e += float3(g, d);
         }
         b -= e.xy * e.z / 64; // sin el cambio de brillo del parche
-        float2 v = best - clamp(float2(H.z * b.x - H.y * b.y, H.x * b.y - H.y * b.x) * inv, -1, 1);
+        float2 delta = clamp(float2(H.z * b.x - H.y * b.y, H.x * b.y - H.y * b.x) * inv, -1, 1);
+        float2 v = best - delta;
         float k = cost(c, v);
-        if (k < bc) { bc = k; best = v; }
+        if (k < bc) {
+            bc = k; best = v;
+            if (dot(delta, delta) < 0.0004) break;
+        } else {
+            break; // sin mejora, la siguiente iteración repetiría el mismo cálculo
+        }
     }
     // Una línea no dice cuánto resbala a lo largo: probar solo lo que avanza de través
     float dif2 = H.x - H.z, root = sqrt(dif2 * dif2 + 4 * H.y * H.y);
@@ -575,32 +604,48 @@ float far(float3 a, float3 b) { float3 d = abs(a - b); return max(d.r, max(d.g, 
         float2 c = saturate(2 - df / tol) * inB;
         float2 seen = i < 10 ? 1 - float2(M.SampleLevel(S, a / size, 0), M.SampleLevel(S, z / size, 0)) : 1;
         c *= seen; // el HUD tapa el fondo y no viaja con él
-        float e = 0;
-        if (c.x * c.y > 0) [unroll] for (j = 0; j < 5; j++)
-            e += dot(abs(enc(T0.SampleLevel(S, (a + D[j]) / size, 0).rgb) - enc(T1.SampleLevel(S, (z + D[j]) / size, 0).rgb)), 1.0 / 15);
+        float e = 0, eStruct = 0;
+        if (c.x * c.y > 0) {
+            float3 dm = 0, d2 = 0, mA = 0, a2 = 0;
+            [unroll] for (j = 0; j < 5; j++) {
+                float3 A = enc(T0.SampleLevel(S, (a + D[j]) / size, 0).rgb);
+                float3 d = A - enc(T1.SampleLevel(S, (z + D[j]) / size, 0).rgb);
+                e += dot(abs(d), 1.0 / 15);
+                dm += d * 0.2; d2 += d * d * 0.2;
+                mA += A * 0.2; a2 += A * A * 0.2;
+            }
+            // Varianza estructural sin arrays (0 presión VGPR): descuenta fundido aditivo (dm) y parte multiplicativa (ratio * stdA).
+            float stdD = sqrt(max(0.0, dot(d2 - dm * dm, 1.0 / 3)));
+            float stdA = sqrt(max(0.0, dot(a2 - mA * mA, 1.0 / 3)));
+            float relShift = min(0.5, abs(dot(dm, 1.0 / 3)) / (dot(mA, 1.0 / 3) + 0.05));
+            eStruct = max(0.0, stdD - relShift * stdA);
+        }
+        // En fundidos/cambios de exposición con flujo bidireccional firme, evaluar el ajuste estructural sin penalizar el cambio global de brillo.
+        float fadeTrust = smoothstep(0.55, 0.85, c.x * c.y) * smoothstep(0.05, 0.015, eStruct);
+        float eRank = lerp(e, eStruct + 0.02 * e, fadeTrust);
         // peso con cola larga: si nada encaja, se promedian todos en vez de elegir uno por píxel y dejar motas
-        float k = 0.01 / (lerp(0.3 + 0.5 * (1 - max(c.x, c.y)), e, c.x * c.y) + (i < 10 ? 0.002 : 0) + 0.01);
+        float k = 0.01 / (lerp(0.3 + 0.5 * (1 - max(c.x, c.y)), eRank, c.x * c.y) + (i < 10 ? 0.002 : 0) + 0.01);
         k *= k;
         j = min(i, 2); done[j] = v; sum[j] = 0;
         if (k < 0.02 * acc.a) continue; // no se notaría
         float2 wBase = c + 0.1;
         // En desoclusiones claras (un cuadro confirma v con precisión y el otro está tapado con salto de flujo y color fuerte), evita mezclar el lado ocluido.
-        if (e > 0.14 && inB.x * inB.y > 0) {
+        if (eRank > 0.14 && inB.x * inB.y > 0) {
             float2 cGood = saturate(1.5 - df / (1.8 + 0.03 * vLen)) * seen;
             float2 cBad  = saturate(1.5 - df / (7.5 + 0.08 * vLen)) * seen;
             float disocc = max(cGood.x * (1 - cBad.y), cGood.y * (1 - cBad.x));
-            wBase = lerp(wBase, cGood + 0.005, disocc * saturate((e - 0.14) / 0.12));
+            wBase = lerp(wBase, cGood + 0.005, disocc * saturate((eRank - 0.14) / 0.12));
         }
         float2 w = float2(1 - t, t) * wBase * (seen + 1e-3); // tapado en un cuadro: el color sale del otro
 #ifdef VULKAN
         // Detalles finos que solo se ven en un cuadro: favorecer el lado
         // confirmado por el flujo, sin endurecer las superficies en movimiento.
-        if (e > 0.035 && abs(c.x - c.y) > 0.25) {
-            float trust = smoothstep(0.035, 0.15, e) * saturate(abs(c.x - c.y));
+        if (eRank > 0.035 && abs(c.x - c.y) > 0.25) {
+            float trust = smoothstep(0.035, 0.15, eRank) * saturate(abs(c.x - c.y));
             w *= lerp(float2(1, 1), max(c, 0.08), trust);
         }
 #endif
-        if (i < 2) good = e < 0.012 && c.x * c.y > 0.99;
+        if (i < 2) good = eRank < 0.012 && c.x * c.y > 0.99;
         acc += sum[j] = float4((w.x * sharp(T0, a) + w.y * sharp(T1, z)) / (w.x + w.y), 1) * k;
     }
     OutC[id.xy] = float4(dec(hud > 0 ? lerp(acc.rgb / acc.a, fijo, hud) : acc.rgb / acc.a), 1);

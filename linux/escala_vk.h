@@ -359,24 +359,25 @@ public:
 #ifdef FG_SCALE_BENCH
         uint32_t query = 3;
 #endif
-        auto run = [&](VkPipeline p, VkDescriptorSet ds, uint32_t gx, uint32_t gy) {
+        auto run = [&](VkPipeline p, VkDescriptorSet ds, uint32_t gx, uint32_t gy, bool toTransfer = false) {
             f_->CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, p);
             f_->CmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pl_, 0, 1, &ds, 0, nullptr);
             f_->CmdDispatch(cmd, gx, gy, 1);
-            barrier(*f_, cmd);
+            computeBarrier(*f_, cmd, false, toTransfer);
 #ifdef FG_SCALE_BENCH
             if (fgProfilePool) vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, fgProfilePool, query++);
 #endif
         };
+        const bool doSharp = hasSharpTex_ && s > 0.01f;
         run(pipeP1_, ss->p1, gxIn, gyIn);
         run(pipeP2_, dsP2_, gxIn, gyIn);
         run(pipeP3_, dsP3_, gxIn, gyIn);
-        run(pipeP4_, ss->p4, gxIn, gyIn);
+        run(pipeP4_, ss->p4, gxIn, gyIn, exact2x_ && !doSharp);
         if (!exact2x_) {
             run(pipeDownH_, dsDownH_, gxOut, (inH_ * 2u + 15u) / 16u);
-            run(pipeDownV_, ss->downV, gxOut, gyOut);
+            run(pipeDownV_, ss->downV, gxOut, gyOut, !doSharp);
         }
-        if (hasSharpTex_ && s > 0.01f) { run(pipeRcas_, dsRcas_, gxOut, gyOut); *outHighRes = outSharp_.img; }
+        if (doSharp) { run(pipeRcas_, dsRcas_, gxOut, gyOut, true); *outHighRes = outSharp_.img; }
         else *outHighRes = outBase_.img;
         return VK_SUCCESS;
     }
