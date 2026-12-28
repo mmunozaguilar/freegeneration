@@ -131,6 +131,8 @@ enum CtrlId : int {
     ID_MULT_2     = 3022,
     ID_MULT_3     = 3023,
     ID_MULT_4     = 3024,
+    ID_MULT_5     = 3025,
+    ID_MULT_6     = 3026,
     ID_TGT_MINUS  = 3030,
     ID_TGT_EDIT   = 3031,
     ID_TGT_PLUS   = 3032,
@@ -409,7 +411,7 @@ inline LRESULT CALLBACK sliderWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 
 // Punteros directos a los atómicos en vivo de dllmain.cpp.
 struct HudCallbacks {
-    std::atomic<int>*   mult      = nullptr; // 1..4
+    std::atomic<int>*   mult      = nullptr; // 1..6
     std::atomic<float>* flowScale = nullptr; // 0.25..1.00
     std::atomic<int>*   perf      = nullptr; // 0/1
     std::atomic<float>* ui        = nullptr; // 0.00..1.00
@@ -601,7 +603,7 @@ private:
     // Controles
     HWND btnPause_ = nullptr;
     HWND btnMode_[3]{};
-    HWND btnMult_[4]{};
+    HWND btnMult_[6]{};
     HWND btnTgtMinus_ = nullptr;
     HWND edTarget_ = nullptr;
     HWND btnTgtPlus_ = nullptr;
@@ -705,13 +707,13 @@ private:
         btnMode_[1] = addCtrl(L"BUTTON", L"Adaptativo", BS_OWNERDRAW | WS_TABSTOP, 0, 186, y, 70, 24, fg_hud::ID_MODE_1);
         btnMode_[2] = addCtrl(L"BUTTON", L"Rellenar",   BS_OWNERDRAW | WS_TABSTOP, 0, 260, y, 66, 24, fg_hud::ID_MODE_2);
 
-        // Multiplicador: 1x | 2x | 3x | 4x
+        // Multiplicador: 1x a 6x
         y += 32;
         addCtrl(L"STATIC", L"Multiplicador", SS_LEFT, 0, 14, y + 4, 96, 18, 0);
-        const wchar_t* multLabels[4] = { L"1x", L"2x", L"3x", L"4x" };
-        for (int i = 0; i < 4; ++i) {
+        const wchar_t* multLabels[6] = { L"1x", L"2x", L"3x", L"4x", L"5x", L"6x" };
+        for (int i = 0; i < 6; ++i) {
             btnMult_[i] = addCtrl(L"BUTTON", multLabels[i], BS_OWNERDRAW | WS_TABSTOP, 0,
-                                  114 + i * 54, y, 50, 24, fg_hud::ID_MULT_1 + i);
+                                  114 + i * 36, y, 32, 24, fg_hud::ID_MULT_1 + i);
         }
 
         // Objetivo FPS
@@ -823,7 +825,7 @@ private:
         }
 
         const BOOL multEn = (adapt == 0) ? TRUE : FALSE;
-        for (int i = 0; i < 4; ++i) EnableWindow(btnMult_[i], multEn);
+        for (int i = 0; i < 6; ++i) EnableWindow(btnMult_[i], multEn);
         const BOOL tgtEn = (adapt != 0) ? TRUE : FALSE;
         EnableWindow(btnTgtMinus_, tgtEn);
         EnableWindow(edTarget_, tgtEn);
@@ -839,7 +841,7 @@ private:
         InvalidateRect(hwnd_, nullptr, FALSE);
         if (btnPause_) InvalidateRect(btnPause_, nullptr, FALSE);
         for (int i = 0; i < 3; ++i) InvalidateRect(btnMode_[i], nullptr, FALSE);
-        for (int i = 0; i < 4; ++i) InvalidateRect(btnMult_[i], nullptr, FALSE);
+        for (int i = 0; i < 6; ++i) InvalidateRect(btnMult_[i], nullptr, FALSE);
         for (int i = 0; i < 4; ++i) InvalidateRect(btnScale_[i], nullptr, FALSE);
         if (btnTgtMinus_) InvalidateRect(btnTgtMinus_, nullptr, FALSE);
         if (btnTgtPlus_) InvalidateRect(btnTgtPlus_, nullptr, FALSE);
@@ -1041,7 +1043,7 @@ private:
         // Botones oscuros y segmentados
         const int paused = loadInt(cb_.paused, 0);
         const int adapt = std::clamp(loadInt(cb_.adaptive, 0), 0, 2);
-        const int mult = std::clamp(loadInt(cb_.mult, 2), 1, 4);
+        const int mult = std::clamp(loadInt(cb_.mult, 2), 1, 6);
         const int scaleMode = std::clamp(loadInt(cb_.scaleMode, 0), 0, 3);
 
         bool selected = false;
@@ -1066,7 +1068,7 @@ private:
             GetWindowTextW(dis->hwndItem, label, 64);
             if (id >= fg_hud::ID_MODE_0 && id <= fg_hud::ID_MODE_2) {
                 selected = (adapt == (id - fg_hud::ID_MODE_0));
-            } else if (id >= fg_hud::ID_MULT_1 && id <= fg_hud::ID_MULT_4) {
+            } else if (id >= fg_hud::ID_MULT_1 && id <= fg_hud::ID_MULT_6) {
                 selected = (mult == (id - fg_hud::ID_MULT_1 + 1));
             } else if (id >= fg_hud::ID_SCALE_0 && id <= fg_hud::ID_SCALE_3) {
                 selected = (scaleMode == (id - fg_hud::ID_SCALE_0));
@@ -1131,6 +1133,8 @@ private:
         case fg_hud::ID_MULT_2:
         case fg_hud::ID_MULT_3:
         case fg_hud::ID_MULT_4:
+        case fg_hud::ID_MULT_5:
+        case fg_hud::ID_MULT_6:
             if (code == BN_CLICKED) {
                 storeInt(cb_.mult, id - fg_hud::ID_MULT_1 + 1);
                 syncFromState();

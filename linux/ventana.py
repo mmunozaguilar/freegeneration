@@ -31,7 +31,7 @@ TIPS = {
     "FG_MULTIPLIER:6": "Genera 5 cuadros por cada uno del juego: máximo para 240–360 Hz desde 40–60 fps.",
     "FG_MULTIPLIER:auto": "Decide solo cuántos cuadros generar para acercarse a los fps que se buscan.",
     "FG_ADAPTIVE:0": "Usa siempre el multiplicador elegido, vaya como vaya el juego.",
-    "FG_ADAPTIVE:1": "Cambia solo entre 1x, 2x, 3x y 4x según los fps del juego, para acercarse al objetivo sin pasarlo.",
+    "FG_ADAPTIVE:1": "Cambia solo entre 1x y 6x según los fps del juego, para acercarse al objetivo sin pasarlo. Con pocos fps genera más cuadros y se notan más los fallos.",
     "FG_ADAPTIVE:2": "El juego va a todo lo que pueda y solo se generan los cuadros que falten para llegar al objetivo. Más cuadros reales, pero el juego usa más la GPU.",
     "FG_TARGET_FPS": "Los fps que se quieren ver en pantalla con Adaptativo o Rellenar. En automático, los Hz de la pantalla.",
     "FG_FPS_LIMIT": "Tope de fps del juego, sin contar los generados. Dejarle aire a la GPU da un ritmo más parejo. Por dentro se aplica al momento; por fuera usa MangoHud (al volver a abrir) y a Hz fijos puede dar tirones periódicos: mejor el tope del propio juego, VRR o Dentro del juego.",

@@ -115,16 +115,16 @@ int main(int argc, char**) {
     es("juego sin perfil: usa los globales y lo dice", e->vivo && tiene(texto(ESTADO), L"juegoя.exe") && tiene(texto(ESTADO), L"Global") && tiene(e->rotulo, L"Ajustes globales"));
     es("el boton ofrece «Este juego»", tiene(texto(ANADIR), L"Este juego"));
 
-    e->mult = 4; // como si lo cambiara en el menú del juego
-    es("cambiar en el menú crea el perfil", espera([&] { return ini(PERFIL, L"FG_MULTIPLIER") == 4; }));
-    es("no cambia los globales", ini(L"freegeneration", L"FG_MULTIPLIER") != 4);
+    e->mult = 6; // como si lo cambiara en el menú del juego
+    es("cambiar en el menú crea el perfil", espera([&] { return ini(PERFIL, L"FG_MULTIPLIER") == 6; }));
+    es("no cambia los globales", ini(L"freegeneration", L"FG_MULTIPLIER") != 6);
     es("estado y menú enseñan el perfil", tiene(texto(ESTADO), L"Su perfil") && tiene(e->rotulo, L"Perfil: juegoя.exe") && SendMessageW(GetDlgItem(g_gui, COMBO), CB_GETCURSEL, 0, 0) == 1);
 
     int n = e->arranques; e->vivo = 0; Sleep(4000);
     es("motor muerto enseguida: avisa y no insiste", e->arranques == n && tiene(texto(ESTADO), L"se detuvo sola"));
 
     cierra(j); Sleep(1200); e->mult = 1; j = juego();
-    es("al reabrir se activa solo con su perfil", espera([&] { return e->vivo == 1; }) && e->arranques == n + 1 && e->mult == 4);
+    es("al reabrir se activa solo con su perfil", espera([&] { return e->vivo == 1; }) && e->arranques == n + 1 && e->mult == 6);
 
     Sleep(10500); n = e->arranques; e->vivo = 0;
     es("motor muerto tras un rato: se recupera solo", espera([&] { return e->vivo == 1; }) && e->arranques == n + 1);

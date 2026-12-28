@@ -168,7 +168,7 @@ struct DllApi {
 };
 
 struct ProfileSettings {
-    int mult = 2;       // 1..4
+    int mult = 2;       // 1..6
     int adaptive = 0;   // 0=Fijo, 1=Adaptativo, 2=Rellenar
     int targetFps = 0;  // 0=auto
     float flow = 0.50f; // 0.25..1.0
@@ -286,7 +286,7 @@ static std::wstring configPath() {
 
 static ProfileSettings readProfileSettings(const std::wstring& path, const wchar_t* section, const ProfileSettings& def) {
     ProfileSettings s = def;
-    s.mult = std::clamp((int)GetPrivateProfileIntW(section, L"FG_MULTIPLIER", def.mult, path.c_str()), 1, 4);
+    s.mult = std::clamp((int)GetPrivateProfileIntW(section, L"FG_MULTIPLIER", def.mult, path.c_str()), 1, 6);
     s.adaptive = std::clamp((int)GetPrivateProfileIntW(section, L"FG_ADAPTIVE", def.adaptive, path.c_str()), 0, 2);
     s.targetFps = std::clamp((int)GetPrivateProfileIntW(section, L"FG_TARGET_FPS", def.targetFps, path.c_str()), 0, 1000);
     s.perf = GetPrivateProfileIntW(section, L"FG_PERFORMANCE", def.perf, path.c_str()) ? 1 : 0;
@@ -793,7 +793,7 @@ static void syncConfigFromDll() {
     ProfileSettings& cur = (activeIdx >= 0) ? g_profiles[static_cast<size_t>(activeIdx)].s : g_globalCfg;
 
     ProfileSettings next{};
-    next.mult = std::clamp(mult, 1, 4);
+    next.mult = std::clamp(mult, 1, 6);
     next.adaptive = std::clamp(adaptive, 0, 2);
     next.targetFps = std::clamp(targetFps, 0, 1000);
     next.flow = std::clamp(flow, 0.25f, 1.0f);
@@ -1030,7 +1030,7 @@ static void readControlsToConfig() {
     ProfileSettings& s = currentSettingsRef();
 
     int mIdx = (int)SendMessageW(g_cbMult, CB_GETCURSEL, 0, 0);
-    if (mIdx >= 0 && mIdx <= 3) s.mult = mIdx + 1;
+    if (mIdx >= 0 && mIdx <= 5) s.mult = mIdx + 1;
 
     int aIdx = (int)SendMessageW(g_cbAdapt, CB_GETCURSEL, 0, 0);
     if (aIdx >= 0 && aIdx <= 2) s.adaptive = aIdx;
@@ -1439,16 +1439,18 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         addCtrl(L"STATIC", L"Modo:", SS_LEFT, 0, 16, y + 3, 130, 18, 0);
         g_cbAdapt = addCtrl(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP, 0, 156, y, 228, 120, IDC_ADAPT_COMBO);
         SendMessageW(g_cbAdapt, CB_ADDSTRING, 0, (LPARAM)L"Fijo (multiplicador)");
-        SendMessageW(g_cbAdapt, CB_ADDSTRING, 0, (LPARAM)L"Adaptativo (entero)");
+        SendMessageW(g_cbAdapt, CB_ADDSTRING, 0, (LPARAM)L"Adaptativo (entero, 1x a 6x)");
         SendMessageW(g_cbAdapt, CB_ADDSTRING, 0, (LPARAM)L"Rellenar hasta Hz objetivo");
 
         y += 30;
         addCtrl(L"STATIC", L"Multiplicador:", SS_LEFT, 0, 16, y + 3, 130, 18, 0);
-        g_cbMult = addCtrl(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP, 0, 156, y, 228, 120, IDC_MULT_COMBO);
+        g_cbMult = addCtrl(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP, 0, 156, y, 228, 160, IDC_MULT_COMBO);
         SendMessageW(g_cbMult, CB_ADDSTRING, 0, (LPARAM)L"1x (solo pasar)");
         SendMessageW(g_cbMult, CB_ADDSTRING, 0, (LPARAM)L"2x");
         SendMessageW(g_cbMult, CB_ADDSTRING, 0, (LPARAM)L"3x");
         SendMessageW(g_cbMult, CB_ADDSTRING, 0, (LPARAM)L"4x");
+        SendMessageW(g_cbMult, CB_ADDSTRING, 0, (LPARAM)L"5x");
+        SendMessageW(g_cbMult, CB_ADDSTRING, 0, (LPARAM)L"6x");
 
         y += 30;
         addCtrl(L"STATIC", L"Objetivo FPS (auto):", SS_LEFT, 0, 16, y + 3, 134, 18, 0);
