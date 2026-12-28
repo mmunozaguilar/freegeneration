@@ -46,6 +46,12 @@ foreach(e fgnet_p1 fgnet_p2 fgnet_p3 fgnet_p4_2x fgnet_p4_y2x fgtemp_spatial fgt
   list(APPEND escala ${o32} ${o16})
 endforeach()
 
+if(FG_BENCH_ONLY)
+  add_executable(bench_scale bench_scale.cpp ${spv} ${escala})
+  target_link_libraries(bench_scale PRIVATE Vulkan::Vulkan)
+  return()
+endif()
+
 set(hud_spv ${CMAKE_CURRENT_BINARY_DIR}/HudOverlay.h)
 add_custom_command(OUTPUT ${hud_spv} DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/hud.comp VERBATIM
   COMMAND ${GLSLANG} --quiet --target-env vulkan1.2 -V -S comp --vn spvHudOverlay ${CMAKE_CURRENT_SOURCE_DIR}/hud.comp -o ${hud_spv})

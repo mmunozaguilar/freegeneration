@@ -654,7 +654,7 @@ public:
         VkImage cnnOut = VK_NULL_HANDLE;
         FG_VK(fgnet_.record(c, src, &cnnOut, 0.0f));
         if (isReal && flowFwd && flowBwd) {
-            return fgtemp_.record(c, src, cnnOut, flowFwd, flowBwd, hudMask, false, sharpen > 0.01f ? sharpen : 0.5f, result);
+            return fgtemp_.record(c, src, cnnOut, flowFwd, flowBwd, hudMask, false, sharpen, result);
         }
         return fgtemp_.applyRcas(c, cnnOut, sharpen, result);
     }
