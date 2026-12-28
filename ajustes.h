@@ -64,23 +64,25 @@ struct FrameMean {
     double add(double gap) { n = std::min(n + 1, 20); return value += (gap - value) / n; }
 };
 
-// Duración suavizada de un cuadro real tolerando tirones aislados: una desviación >50 % suelta no rompe
-// el reparto de tiempos del siguiente ciclo; dos seguidas sí reajustan al instante al nuevo ritmo.
+// Solo dos intervalos extremos en la misma dirección confirman un cambio de ritmo.
+// Un retraso seguido de un cuadro adelantado puede ser una entrega en ráfaga.
 struct PaceDt {
     double value = 0;
-    bool odd = false;
-    void reset() { value = 0; odd = false; }
-    double add(double gap) {
+    int odd = 0;
+    void reset() { value = 0; odd = 0; }
+    double add(double gap, double low = 0.5, double high = 1.5, double weight = 0.2) {
         if (gap <= 0) return value;
-        if (value > 0 && gap > value * 0.5 && gap < value * 1.5) {
-            value += (gap - value) * 0.2;
-            odd = false;
-        } else if (value > 0 && !odd) {
-            odd = true;
-        } else {
+        if (value <= 0) value = gap;
+        else if (gap > value * low && gap < value * high) value += (gap - value) * weight;
+        else {
+            const int direction = gap > value ? 1 : -1;
+            if (odd != direction) {
+                odd = direction;
+                return value;
+            }
             value = gap;
-            odd = false;
         }
+        odd = 0;
         return value;
     }
 };

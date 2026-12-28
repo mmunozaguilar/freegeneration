@@ -561,7 +561,7 @@ struct Item { VkImage img; int64_t at, pts; bool real; float t = 1.0f; int mult 
 static std::deque<Item> plan; // cuadros por mostrar, en orden
 static fg_bench::Recorder bench;
 static int64_t benchPollAt = 0;
-static uint64_t frame; static int64_t lastPts, base; static double dt;
+static uint64_t frame; static int64_t lastPts, base; static PaceDt paceDt;
 static bool visible;
 
 static int64_t vblank, period, lastAt; // último refresco conocido y su duración
@@ -814,7 +814,7 @@ static void show(const Item& it) {
 static void hide() {
     unlink(cache("ritmo").c_str());
     st = {}; trend = {}; lostAt = 0;
-    plan.clear(); frame = 0; dt = 0; lastAt = 0; delivery.lateRun = 0; fpsNow = 0;
+    plan.clear(); frame = 0; paceDt.reset(); lastAt = 0; delivery.lateRun = 0; fpsNow = 0;
     if (up) up->resetHistory();
     if (visible) { show({}); unlink(cache("fps").c_str()); }
 }
@@ -847,7 +847,7 @@ static void submitShowing(VkCommandBuffer c, VkFence done) {
 
 static void resetPortalView(bool dropOverlay) {
     if (dev) VK(f.DeviceWaitIdle(dev));
-    plan.clear(); frame = 0; dt = 0; lastAt = 0; delivery.lateRun = 0; visible = false; turn = 0;
+    plan.clear(); frame = 0; paceDt.reset(); lastAt = 0; delivery.lateRun = 0; visible = false; turn = 0;
     setOpaque(false); swapAlpha = false;
     for (auto s : ready) f.DestroySemaphore(dev, s, nullptr);
     ready.clear(); screen.clear();
@@ -1027,12 +1027,8 @@ static void onFrame(pw_buffer* b) {
     f.CmdPipelineBarrier(c, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, nullptr, 0, nullptr, 1, &in);
 
     // Las capturas llegan a saltos (KWin las hace al ritmo de la pantalla): el reparto sigue la duración media y solo se atrasa si no hay otra.
-    // A 90 fps en 180 Hz las duraciones son 2, 2, 1 y 3 refrescos: una rara suelta no cambia el ritmo, dos seguidas sí.
-    static bool odd;
-    if (M == 1) dt = 0;
-    else if (dt > 0 && gap > dt * 0.4 && gap < dt * 1.75) { dt += (gap - dt) * 0.1; odd = false; }
-    else if (dt > 0 && !odd) odd = true;
-    else { dt = gap; odd = false; }
+    if (M == 1) paceDt.reset();
+    const double dt = M == 1 ? 0 : paceDt.add(gap, 0.4, 1.75, 0.1);
     // Entre dos imágenes van refrescos enteros, y cada generado se calcula para el instante en que se verá: a 60 fps x2 en 180 Hz son 1 y 2 refrescos, y toca a 2/3 del camino.
     const double step = M == 1 ? 0 : period ? std::max(1.0, std::floor(dt / M / period + 0.05)) * period : dt / M;
     static const int64_t birth = pts; static Smoother flow; static FractionalPacer fracFlow; static double lat; Smoother::Out o[Smoother::MAX]; int n = 0;

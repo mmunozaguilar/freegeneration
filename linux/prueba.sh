@@ -514,6 +514,15 @@ int main() {
     }
     // PaceDt (guardia de 2 tirones seguidos) y FractionalPacer (fraccional baja latencia + EMA asimétrica)
     {
+        for (int m : {3, 4}) {
+            const double real = 1000.0 * m / 180;
+            for (double sign : {-1.0, 1.0}) {
+                PaceDt burst;
+                burst.add(real);
+                burst.add(real * (1 + sign * 0.8));
+                assert(burst.add(real * (1 - sign * 0.8)) == real);
+            }
+        }
         PaceDt pd;
         for (int i = 0; i < 10; i++) pd.add(16.667);
         assert(std::fabs(pd.value - 16.667) < 0.01);
