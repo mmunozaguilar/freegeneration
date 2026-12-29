@@ -622,6 +622,32 @@ Window {
                             }
                         }
                     }
+                // Uso de GPU (FG_BALANCE)
+                Column {
+                    id: balanceSection
+                    objectName: "balanceSection"
+                    width: parent.width
+                    spacing: 5
+                    Text { text: "Uso de GPU"; color: win.soft; font.pixelSize: 11; font.weight: Font.DemiBold }
+                    Row {
+                        id: balanceRow
+                        objectName: "balanceRow"
+                        width: parent.width
+                        spacing: 5
+                        Repeater {
+                            model: ["Manual", "Auto", "Ahorro"]
+                            Chip {
+                                required property int index
+                                required property string modelData
+                                width: Math.floor((balanceRow.width - 10) / 3)
+                                text: modelData
+                                of: "FG_BALANCE:" + index
+                                active: (win.p.FG_BALANCE ?? 0) === index
+                                onClicked: backend.set("FG_BALANCE", index)
+                            }
+                        }
+                    }
+                }
                 // Sliders
                 Column {
                     width: parent.width

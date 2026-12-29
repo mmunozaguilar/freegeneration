@@ -212,8 +212,16 @@ def test_gpu_and_scale(home):
     assert hud_aspect_sec.isEnabled() and hud_cursor_sw.isEnabled()
     hud_aspect_btns[1].clicked.emit()
     assert overlay.p["FG_ASPECT"] == 1
+    hud_balance_row = hud.findChild(QObject, "balanceRow")
+    hud_balance_btns = [i for i in hud_balance_row.childItems() if i.property("text")]
+    assert [b.property("text") for b in hud_balance_btns] == ["Manual", "Auto", "Ahorro"]
+    no_overlap_or_overflow(hud_balance_row, hud_balance_btns)
+    hud_balance_btns[2].clicked.emit()
+    assert overlay.p["FG_BALANCE"] == 2
+    hud_balance_btns[1].clicked.emit()
+    assert overlay.p["FG_BALANCE"] == 1
     overlay.flush()
-    assert v.load("42")["FG_SCALE"] == "5" and v.load("42")["FG_ASPECT"] == "1"
+    assert v.load("42")["FG_SCALE"] == "5" and v.load("42")["FG_ASPECT"] == "1" and v.load("42")["FG_BALANCE"] == "1"
     del hud, h, app, e
     print("OK · FG_GPU, FG_SCALE=5 Anime, FG_ASPECT, FG_VIDEO y FG_CURSOR_SCALE en ventana y HUD")
 
