@@ -21,6 +21,7 @@ Texture2D<float2> F0 : register(t2);
 Texture2D<float2> F1 : register(t3);
 Texture2D<float>  M  : register(t4);
 Texture2D<float4> L  : register(t5);
+Texture2D<float4> K  : register(t6);
 SamplerState S : register(s0); // lineal, pegado al borde
 RWTexture2D<float>  OutL : register(u0);
 RWTexture2D<float2> OutF : register(u0);
@@ -466,6 +467,125 @@ float far(float3 a, float3 b) { float3 d = abs(a - b); return max(d.r, max(d.g, 
     OutV[id.xy] = abs(area) < 8 || distance(bg, alt) < 16 || min(length(bg), length(alt)) < 1.5 ? 0 : area < 0 ? float4(alt, bg) : float4(bg, alt);
 }
 
+// Mapa de confianza, desoclusión y contenido efímero (partículas/lluvia/fuego) a media resolución de luma.
+// T0/T1 = luma anterior/nueva, F0/F1 = flujo adelante/atrás, M = máscara HUD, L = capas.
+// OutV: .x = occA (favorecer T0), .y = occZ (favorecer T1), .z = ephemeral, .w = conf (0..1).
+[numthreads(8, 8, 1)] void Conf(uint3 id : SV_DispatchThreadID) {
+    if (any(id.xy >= uint2(size))) return;
+    if (F0[uint2(0, 0)].x >= CUT * 0.99) { OutV[id.xy] = float4(0, 0, 0, 1); return; }
+
+    float2 uv = (id.xy + 0.5) / size;
+    float2 pl = uv * lumaSize;
+    float2 hStep = 3.0 / size;
+    float hud = max(M.SampleLevel(S, uv, 0), max(
+        max(M.SampleLevel(S, saturate(uv + float2(-hStep.x, 0)), 0), M.SampleLevel(S, saturate(uv + float2(hStep.x, 0)), 0)),
+        max(M.SampleLevel(S, saturate(uv + float2(0, -hStep.y)), 0), M.SampleLevel(S, saturate(uv + float2(0, hStep.y)), 0))));
+    if (hud > 0.15) { OutV[id.xy] = float4(0, 0, 0, 1); return; }
+
+    int2 fDim; F0.GetDimensions(fDim.x, fDim.y);
+    int2 fc = clamp(int2(uv * float2(fDim)), 0, fDim - 1);
+    float2 f0 = F0[fc]; // nearest: respeta saltos nítidos en bordes de desoclusión
+    float2 f1 = F1[fc];
+    float2 f0Lin = F0.SampleLevel(S, uv, 0);
+    float2 f1Lin = F1.SampleLevel(S, uv, 0);
+
+    // 1. Coherencia bidireccional en píxeles de luma
+    float2 uvFwd = (pl + f0) / lumaSize;
+    float2 uvBwd = (pl + f1) / lumaSize;
+    bool inFwd = all(uvFwd == saturate(uvFwd));
+    bool inBwd = all(uvBwd == saturate(uvBwd));
+    float2 f1AtFwd = F1.SampleLevel(S, saturate(uvFwd), 0);
+    float2 f0AtBwd = F0.SampleLevel(S, saturate(uvBwd), 0);
+    float errFwd = inFwd ? length(f0 + f1AtFwd) : 16.0;
+    float errBwd = inBwd ? length(f1 + f0AtBwd) : 16.0;
+    float tolFwd = 1.0 + 0.08 * length(f0);
+    float tolBwd = 1.0 + 0.08 * length(f1);
+
+    float okFwd  = saturate(1.5 - errFwd / tolFwd);
+    float okBwd  = saturate(1.5 - errBwd / tolBwd);
+    float badFwd = saturate((errFwd - 2.0 * tolFwd) / max(1.8, 1.5 * tolFwd));
+    float badBwd = saturate((errBwd - 2.0 * tolBwd) / max(1.8, 1.5 * tolBwd));
+
+    // 2. Coherencia espacial 3x3 en F0 y F1
+    float spDiff = 0;
+    [unroll] for (int dy = -1; dy <= 1; dy++) {
+        [unroll] for (int dx = -1; dx <= 1; dx++) {
+            if (dx == 0 && dy == 0) continue;
+            int2 q = clamp(fc + int2(dx, dy), 0, fDim - 1);
+            spDiff = max(spDiff, max(length(F0[q] - f0), length(F1[q] - f1)));
+        }
+    }
+    float spTol = 2.0 + 0.12 * max(length(f0), length(f1));
+    float spConf = saturate(1.4 - spDiff / (2.5 * spTol));
+
+    // 3. Análisis centrado en el punto medio (aM = pl - 0.5*vMid, zM = pl + 0.5*vMid):
+    //    Compara centro vs anillo diagonal (+/-4, +/-2.5 luma) para detectar partículas/chispas/lluvia
+    //    presentes en un solo cuadro sobre fondo coherente, descontando fundidos aditivos y multiplicativos.
+    float2 vMid = 0.5 * (f0Lin - f1Lin);
+    float2 aM = pl - 0.5 * vMid;
+    float2 zM = pl + 0.5 * vMid;
+    bool inMid = all(aM >= 0 && aM <= lumaSize && zM >= 0 && zM <= lumaSize);
+    float cA0 = T0.SampleLevel(S, saturate(aM / lumaSize), 0).r;
+    float cZ0 = T1.SampleLevel(S, saturate(zM / lumaSize), 0).r;
+
+    static const float2 R4[4] = { {-4.0, -2.5}, {4.0, -2.5}, {-4.0, 2.5}, {4.0, 2.5} };
+    float rA = 0, rZ = 0, rDiff = 0, rDiff2 = 0, rA2 = 0, rZ2 = 0;
+    [unroll] for (uint j = 0; j < 4; j++) {
+        float va = T0.SampleLevel(S, saturate((aM + R4[j]) / lumaSize), 0).r;
+        float vz = T1.SampleLevel(S, saturate((zM + R4[j]) / lumaSize), 0).r;
+        float dr = va - vz;
+        rA += va * 0.25; rZ += vz * 0.25;
+        rA2 += va * va * 0.25; rZ2 += vz * vz * 0.25;
+        rDiff += dr * 0.25; rDiff2 += dr * dr * 0.25;
+    }
+    float stdRingA = sqrt(max(0.0, rA2 - rA * rA));
+    float stdRingZ = sqrt(max(0.0, rZ2 - rZ * rZ));
+    // Error estructural del anillo (descontando fundido aditivo y multiplicativo)
+    float ringStdD = sqrt(max(0.0, rDiff2 - rDiff * rDiff));
+    float relScale = clamp(abs(rDiff) / (max(rA, rZ) + 0.05), 0.0, 0.35);
+    float ringFade = max(0.0, abs(rDiff) - 0.22 * max(rA, rZ) - 0.02);
+    float ringErr = max(max(0.0, ringStdD - max(0.35, relScale) * max(stdRingA, stdRingZ)), ringFade);
+
+    // Desviación del centro respecto a su propio anillo y desacuerdo central descontando fundido multiplicativo
+    float devA = abs(cA0 - rA);
+    float devZ = abs(cZ0 - rZ);
+    float centerDiff = max(0.0, abs((cA0 - cZ0) - rDiff) - relScale * max(devA, devZ));
+    float biConf = min(okFwd, okBwd);
+    float hudMid = max(hud, max(M.SampleLevel(S, saturate(aM / lumaSize), 0), M.SampleLevel(S, saturate(zM / lumaSize), 0)));
+    float nonHud = saturate(1.0 - hudMid * 10.0);
+
+    // 4. Desoclusión geométrica: un sentido roto + el otro consistente + salto de flujo/borde (o borde de pantalla)
+    float flowJump = max(length(f0 + f1), spDiff);
+    float edgeW = saturate((flowJump - 2.0) / 4.0);
+    if (any(L.SampleLevel(S, uv, 0) != 0)) edgeW = max(edgeW, 0.7);
+    float occA = badFwd * okBwd * max(edgeW, inFwd ? 0.0 : 1.0) * nonHud;
+    float occZ = badBwd * okFwd * max(edgeW, inBwd ? 0.0 : 1.0) * nonHud;
+
+    // 5. Partículas / efímeros:
+    //    (a) Transitorio puntual sobre fondo coherente: centro discrepa, anillo coincide, un solo lado tiene estructura
+    //        y el pico NO es estático en pantalla (stillA/stillZ alto descarta HUD/texto semitransparente fijo).
+    float stillA = abs(cA0 - T1.SampleLevel(S, saturate(aM / lumaSize), 0).r);
+    float stillZ = abs(cZ0 - T0.SampleLevel(S, saturate(zM / lumaSize), 0).r);
+    float bgStable = (inMid ? 1.0 : 0.0) * smoothstep(0.40, 0.85, biConf) * (1.0 - smoothstep(0.04, 0.15, ringErr));
+    float spikeA = bgStable * smoothstep(0.04, 0.14, centerDiff) * smoothstep(0.025, 0.09, devA - 1.8 * devZ) * smoothstep(0.03, 0.10, stillA); // pico en T0 -> T1 limpio
+    float spikeZ = bgStable * smoothstep(0.04, 0.14, centerDiff) * smoothstep(0.025, 0.09, devZ - 1.8 * devA) * smoothstep(0.03, 0.10, stillZ); // pico en T1 -> T0 limpio
+    //    (b) Efímero turbulento/roto (humo denso, cruce de partículas): flujo roto en ambos sentidos + desacuerdo fotométrico.
+    float biBroken = saturate((min(errFwd, errBwd) - 1.5) / 4.0);
+    float turbEph = biBroken * smoothstep(0.05, 0.16, max(centerDiff, ringErr)) * (1.0 - max(occA, occZ));
+    float ephemeral = saturate(max(max(spikeA, spikeZ), turbEph) * nonHud);
+
+    // Si hay partícula puntual en un lado, codificar el lado limpio en occA/occZ (occA = T0 limpio, occZ = T1 limpio)
+    occA = max(occA, spikeZ * nonHud);
+    occZ = max(occZ, spikeA * nonHud);
+
+    // 6. Confianza global del flujo (0..1)
+    float photoNorm = max(centerDiff, ringErr) / (max(stdRingA, stdRingZ) + 0.06);
+    float photoConf = saturate(1.3 - photoNorm * 1.1);
+    float conf = saturate(biConf * (0.65 + 0.35 * spConf) * (0.5 + 0.5 * photoConf) * (1.0 - 0.90 * ephemeral));
+
+    OutV[id.xy] = float4(saturate(occA), saturate(occZ), ephemeral, conf);
+}
+
 [numthreads(8, 8, 1)] void Render(uint3 id : SV_DispatchThreadID) {
     if (any(id.xy >= uint2(size))) return;
     float2 p = id.xy + 0.5;
@@ -612,6 +732,8 @@ float far(float3 a, float3 b) { float3 d = abs(a - b); return max(d.r, max(d.g, 
     }
     // Cada píxel prueba 11 movimientos y los promedia según su coste; elegir solo uno mete ruido. Con FG_Performance, solo 3.
     // Lejos de los bordes casi todos son el mismo: se calcula una vez y cuenta las veces que salga.
+    float4 kc = hud < 0.02 ? K.SampleLevel(S, p / size, 0) : float4(0, 0, 0, 1);
+    bool useConf = kc.w <= 0.85 && (max(kc.x, kc.y) > 0.25 || kc.z > 0.25);
     [loop] for (i = 0; i < 11; i++) {
         if (good) break; // el primero encaja en color y en los dos flujos: probar más cuesta el doble y no se ve
         if (opt && i > 1 && i < 10) continue;
@@ -657,8 +779,28 @@ float far(float3 a, float3 b) { float3 d = abs(a - b); return max(d.r, max(d.g, 
         float fadeTrust = smoothstep(0.55, 0.85, c.x * c.y) * smoothstep(0.05, 0.015, eStruct);
         float eRank = lerp(e, eStruct + 0.02 * e, fadeTrust);
         // peso con cola larga: si nada encaja, se promedian todos en vez de elegir uno por píxel y dejar motas
-        float k = 0.01 / (lerp(0.3 + 0.5 * (1 - max(c.x, c.y)), eRank, c.x * c.y) + (i < 10 ? 0.002 : 0) + 0.01);
+        float occPen = 0, eForK = eRank;
+        if (useConf) {
+            if (max(kc.x, kc.y) > 0.35 && kc.z < 0.4 && c.x * c.y < 0.15 && i == 10 && min(seen.x, seen.y) > 0.95) {
+                float visDf = kc.x > kc.y ? df.x : df.y;
+                occPen = 0.08 * smoothstep(0.35, 0.75, max(kc.x, kc.y)) * saturate((visDf - 1.0) / 5.0);
+            }
+            if (kc.w < 0.60 && kc.z > 0.25 && i < 2 && c.x * c.y > 0.75 && max(kc.x, kc.y) > 0.25 && min(seen.x, seen.y) > 0.95) {
+                float ephBg = smoothstep(0.25, 0.65, kc.z) * (1.0 - smoothstep(0.20, 0.60, kc.w));
+                eForK = lerp(eRank, min(eRank, 0.025), ephBg);
+            }
+        }
+        float k = 0.01 / (lerp(0.3 + 0.5 * (1 - max(c.x, c.y)), eForK, c.x * c.y) + (i < 10 ? 0.002 : 0) + occPen + 0.01);
         k *= k;
+        if (useConf && min(seen.x, seen.y) > 0.95) {
+            if (max(kc.x, kc.y) > 0.35 && kc.z < 0.4 && max(c.x, c.y) < 0.25)
+                k *= lerp(1.0, 0.15, smoothstep(0.35, 0.75, max(kc.x, kc.y)));
+            if (kc.w < 0.60 && kc.z > 0.25 && i >= 2) {
+                float ephW = smoothstep(0.25, 0.65, kc.z) * (1.0 - smoothstep(0.20, 0.60, kc.w));
+                if (i < 10) k *= lerp(1.0, 0.15, ephW * smoothstep(0.04, 0.14, eRank));
+                else if (max(kc.x, kc.y) < 0.25) k *= lerp(1.0, 1.4, ephW * (1.0 - smoothstep(0.08, 0.22, eRank)));
+            }
+        }
         j = min(i, 2); done[j] = v; sum[j] = 0;
         if (k < 0.02 * acc.a) continue; // no se notaría
         float2 wBase = c + 0.1;
@@ -668,6 +810,20 @@ float far(float3 a, float3 b) { float3 d = abs(a - b); return max(d.r, max(d.g, 
             float2 cBad  = saturate(1.5 - df / (7.5 + 0.08 * vLen)) * seen;
             float disocc = max(cGood.x * (1 - cBad.y), cGood.y * (1 - cBad.x));
             wBase = lerp(wBase, cGood + 0.005, disocc * saturate((eRank - 0.14) / 0.12));
+        }
+        if (useConf && max(kc.x, kc.y) > 0.25) {
+            if (kc.z < 0.4) {
+                float occStr = smoothstep(0.35, 0.75, max(kc.x, kc.y));
+                if (kc.x > kc.y && c.x > c.y + 0.35 && (c.x * c.y < 0.15 || eRank > 0.04))
+                    wBase.y = lerp(wBase.y, 0.002, occStr * (c.x * c.y < 0.15 ? 1.0 : smoothstep(0.04, 0.14, eRank)));
+                else if (kc.y > kc.x && c.y > c.x + 0.35 && (c.x * c.y < 0.15 || eRank > 0.04))
+                    wBase.x = lerp(wBase.x, 0.002, occStr * (c.x * c.y < 0.15 ? 1.0 : smoothstep(0.04, 0.14, eRank)));
+            } else if (eRank > 0.025 && c.x * c.y > 0.5 && min(seen.x, seen.y) > 0.95) {
+                // Partícula efímera en un solo cuadro: favorecer el lado limpio confirmado por desacuerdo fotométrico real en este píxel.
+                float ephSide = smoothstep(0.25, 0.60, max(kc.x, kc.y)) * smoothstep(0.025, 0.09, eRank);
+                if (kc.x > kc.y) wBase.y = lerp(wBase.y, 0.005, ephSide);
+                else wBase.x = lerp(wBase.x, 0.005, ephSide);
+            }
         }
         float2 w = float2(1 - t, t) * wBase * (seen + 1e-3); // tapado en un cuadro: el color sale del otro
 #ifdef VULKAN
