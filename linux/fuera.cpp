@@ -1189,7 +1189,7 @@ static VkImage import(pw_buffer* b) { // la primera vez que llega cada búfer
 }
 
 static void onFrame(pw_buffer* b) {
-    const Settings cfg = settings();
+    Settings cfg = settings();
     pollBenchTrigger(cfg);
     if (restarting || capW < 64 || capH < 64) return;
     auto cm = (spa_meta_region*)spa_buffer_find_meta_data(b->buffer, SPA_META_VideoCrop, sizeof(spa_meta_region));
@@ -1252,6 +1252,7 @@ static void onFrame(pw_buffer* b) {
         if (steady) mean.add(gap); else mean = {};
         if (steady) chosen = fill ? 1 + fillGaps(mean.value / goal, chosen > 1) : cfg.adaptive && goal > 0 ? adaptiveMultiplier(mean.value / goal, chosen) : cfg.mult;
     }
+    cfg.perf = cfg.perf || mean.performance(cfg.balance, double(W) * H, mean.value / 1e6, chosen);
     const int s = frame++ % Interpolator::SLOTS;
     st.in++;
     // Si el juego pasa de lento a rápido aún puede quedar en cola algo de este hueco, que se va a reescribir.

@@ -77,7 +77,8 @@ enum CtrlId {
     IDC_SHARP_VAL      = 2022,
     IDC_GPU_COMBO      = 2023,
     IDC_ASPECT_COMBO   = 2024,
-    IDC_VIDEO_CHK      = 2025
+    IDC_VIDEO_CHK      = 2025,
+    IDC_BALANCE_COMBO  = 2026
 };
 
 // Firmas de freegeneration.dll cargada dinámicamente
@@ -100,6 +101,7 @@ struct DllApi {
     FnSetInt      SetMultiplier = nullptr;
     FnSetFloat    SetFlowScale = nullptr;
     FnSetInt      SetPerformance = nullptr;
+    FnSetInt      SetBalance = nullptr;
     FnSetFloat    SetUiThreshold = nullptr;
     FnSetInt      SetAdaptive = nullptr;
     FnSetInt      SetTargetFps = nullptr;
@@ -146,6 +148,7 @@ struct DllApi {
         bind("SetMultiplier", SetMultiplier);
         bind("SetFlowScale", SetFlowScale);
         bind("SetPerformance", SetPerformance);
+        bind("SetBalance", SetBalance);
         bind("SetUiThreshold", SetUiThreshold);
         bind("SetAdaptive", SetAdaptive);
         bind("SetTargetFps", SetTargetFps);
@@ -188,6 +191,7 @@ struct ProfileSettings {
     float flow = 0.50f; // 0.25..1.0
     float ui = 0.50f;   // 0.0..1.0
     int perf = 0;       // 0/1
+    int balance = 0;
     int smooth = 0;     // 0/1
     int scale = 0;      // 0=no, 1=rapido, 2=calidad (FGNet), 3=hibrido (FGNet+FGTemp), 4=entero (pixel art), 5=anime (2D/cel)
     int aspect = 0;     // 0=mantener, 1=llenar, 2=estirar (FG_ASPECT)
@@ -265,6 +269,7 @@ static HWND g_lblUi = nullptr;
 static HWND g_slSharp = nullptr;
 static HWND g_lblSharp = nullptr;
 static HWND g_chkPerf = nullptr;
+static HWND g_cbBalance = nullptr;
 static HWND g_chkSmooth = nullptr;
 static HWND g_chkLowLat = nullptr;
 static HWND g_chkExtrap = nullptr;
@@ -367,6 +372,7 @@ static ProfileSettings readProfileSettings(const std::wstring& path, const wchar
     s.adaptive = std::clamp((int)GetPrivateProfileIntW(section, L"FG_ADAPTIVE", def.adaptive, path.c_str()), 0, 2);
     s.targetFps = std::clamp((int)GetPrivateProfileIntW(section, L"FG_TARGET_FPS", def.targetFps, path.c_str()), 0, 1000);
     s.perf = GetPrivateProfileIntW(section, L"FG_PERFORMANCE", def.perf, path.c_str()) ? 1 : 0;
+    s.balance = std::clamp((int)GetPrivateProfileIntW(section, L"FG_BALANCE", def.balance, path.c_str()), 0, 2);
     s.smooth = GetPrivateProfileIntW(section, L"FG_SMOOTH", def.smooth, path.c_str()) ? 1 : 0;
     s.scale = std::clamp((int)GetPrivateProfileIntW(section, L"FG_SCALE", def.scale, path.c_str()), 0, 5);
     s.aspect = std::clamp((int)GetPrivateProfileIntW(section, L"FG_ASPECT", def.aspect, path.c_str()), 0, 2);
@@ -418,6 +424,7 @@ static void writeProfileSettings(const std::wstring& path, const wchar_t* sectio
     writeFloat(L"FG_UI_THRESHOLD", s.ui);
     writeFloat(L"FG_SHARPEN", s.sharpen);
     writeInt(L"FG_PERFORMANCE", s.perf);
+    writeInt(L"FG_BALANCE", s.balance);
     writeInt(L"FG_SMOOTH", s.smooth);
     writeInt(L"FG_SCALE", std::clamp(s.scale, 0, 5));
     writeInt(L"FG_ASPECT", std::clamp(s.aspect, 0, 2));
@@ -605,6 +612,7 @@ static void applySettingsToDll(const ProfileSettings& s) {
     if (g_dll.SetFlowScale)   g_dll.SetFlowScale(s.flow);
     if (g_dll.SetUiThreshold) g_dll.SetUiThreshold(s.ui);
     if (g_dll.SetPerformance)   g_dll.SetPerformance(s.perf);
+    if (g_dll.SetBalance)       g_dll.SetBalance(s.balance);
     if (g_dll.SetSmooth)        g_dll.SetSmooth(s.extrapolate ? 0 : s.smooth);
     if (g_dll.SetScale)         g_dll.SetScale(scale);
     if (g_dll.SetAspect)        g_dll.SetAspect(aspect);
@@ -906,6 +914,7 @@ static void syncConfigFromDll() {
     next.extrapolate = g_dll.fgGetExtrapolate ? (g_dll.fgGetExtrapolate() ? 1 : 0) : cur.extrapolate;
     next.sharpen = g_dll.fgGetSharpen ? std::clamp(g_dll.fgGetSharpen(), 0.0f, 1.0f) : cur.sharpen;
     next.gpu = cur.gpu;
+    next.balance = cur.balance;
     if (next.extrapolate) next.smooth = 0;
 
     const bool changed =
@@ -1139,6 +1148,7 @@ static void syncControlsFromConfig() {
     swprintf_s(vb, L"%d%%", shStep * 10); SetWindowTextW(g_lblSharp, vb);
     const bool extrapOn = (s.extrapolate != 0);
     SendMessageW(g_chkPerf, BM_SETCHECK, s.perf ? BST_CHECKED : BST_UNCHECKED, 0);
+    SendMessageW(g_cbBalance, CB_SETCURSEL, s.balance, 0);
     SendMessageW(g_chkSmooth, BM_SETCHECK, (!extrapOn && s.smooth) ? BST_CHECKED : BST_UNCHECKED, 0);
     EnableWindow(g_chkSmooth, extrapOn ? FALSE : TRUE);
     SetWindowTextW(g_chkSmooth, extrapOn
@@ -1199,6 +1209,8 @@ static void readControlsToConfig() {
     s.sharpen = shStep / 10.0f;
 
     s.perf = (SendMessageW(g_chkPerf, BM_GETCHECK, 0, 0) == BST_CHECKED) ? 1 : 0;
+    int balanceIdx = (int)SendMessageW(g_cbBalance, CB_GETCURSEL, 0, 0);
+    if (balanceIdx >= 0 && balanceIdx <= 2) s.balance = balanceIdx;
     s.lowLatency = (SendMessageW(g_chkLowLat, BM_GETCHECK, 0, 0) == BST_CHECKED) ? 1 : 0;
     s.extrapolate = (SendMessageW(g_chkExtrap, BM_GETCHECK, 0, 0) == BST_CHECKED) ? 1 : 0;
     s.video = (SendMessageW(g_chkVideo, BM_GETCHECK, 0, 0) == BST_CHECKED) ? 1 : 0;
@@ -1651,8 +1663,11 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         g_cbGpu = addCtrl(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, 0, 156, y, 228, 160, IDC_GPU_COMBO);
 
         y += 32;
-        g_chkPerf = addCtrl(L"BUTTON", L"Modo rendimiento (más rápido, algo menos preciso)", BS_AUTOCHECKBOX | WS_TABSTOP, 0, 16, y, 368, 20, IDC_PERF_CHK);
-        y += 24;
+        g_chkPerf = addCtrl(L"BUTTON", L"Forzar rendimiento", BS_AUTOCHECKBOX | WS_TABSTOP, 0, 16, y, 164, 20, IDC_PERF_CHK);
+        g_cbBalance = addCtrl(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP, 0, 184, y, 200, 120, IDC_BALANCE_COMBO);
+        for (auto label : { L"Perfil manual", L"Carga automática", L"Ahorro de GPU" })
+            SendMessageW(g_cbBalance, CB_ADDSTRING, 0, (LPARAM)label);
+        y += 28;
         g_chkSmooth = addCtrl(L"BUTTON", L"Suavizar ritmo de salida (FG_Smooth)", BS_AUTOCHECKBOX | WS_TABSTOP, 0, 16, y, 368, 20, IDC_SMOOTH_CHK);
         y += 24;
         g_chkLowLat = addCtrl(L"BUTTON", L"Baja latencia (VRR) (FG_LOW_LATENCY)", BS_AUTOCHECKBOX | WS_TABSTOP, 0, 16, y, 368, 20, IDC_LOWLAT_CHK);
@@ -1743,6 +1758,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case IDC_ADAPT_COMBO:
         case IDC_SCALE_COMBO:
         case IDC_ASPECT_COMBO:
+        case IDC_BALANCE_COMBO:
         case IDC_GPU_COMBO:
             if (code == CBN_SELCHANGE) readControlsToConfig();
             return 0;

@@ -42,6 +42,9 @@ TIPS = {
     "FG_TARGET_FPS": "Los fps que se quieren ver en pantalla con Adaptativo o Rellenar. En automático, los Hz de la pantalla.",
     "FG_FPS_LIMIT": "Tope de fps del juego, sin contar los generados. Dejarle aire a la GPU da un ritmo más parejo. Por dentro se aplica al momento; por fuera usa MangoHud (al volver a abrir) y a Hz fijos puede dar tirones periódicos: mejor el tope del propio juego, VRR o Dentro del juego.",
     "FG_PERFORMANCE": "Generar cuesta cerca de una quinta parte menos de GPU. No baja lo que gasta el juego. A cambio pierde un poco de calidad, sobre todo en rejas y barandas.",
+    "FG_BALANCE:0": "Usa los ajustes de rendimiento y detalle del perfil.",
+    "FG_BALANCE:1": "Activa Rendimiento según resolución, fps y multiplicador. Si ya lo forzaste, seguirá activo.",
+    "FG_BALANCE:2": "Fuerza Rendimiento y limita el flujo óptico al 37,5 % de cada dimensión sin borrar el valor del perfil.",
     "FG_SMOOTH": "Guarda medio cuadro más para repartirlos a un paso parejo: los tirones se notan menos y el mando responde un poco más tarde. Extrapolación la anula.",
     "FG_LOW_LATENCY": "Enseña antes el cuadro real, así el mando responde antes. A cambio la imagen puede salir cortada en horizontal, salvo en pantallas con VRR o FreeSync. Por dentro hace menos con Suavizar o Extrapolación.",
     "FG_EXTRAPOLATE": "Adivina el cuadro siguiente en vez de esperarlo: es lo que menos retraso añade, pero deja más fallos en los bordes y al girar rápido. Anula Suavizar.",
@@ -721,6 +724,7 @@ class Backend(QObject):
                   "FG_TARGET_FPS": int(number("FG_TARGET_FPS", 0, 0, 1000)), "FG_PERFORMANCE": int(number("FG_PERFORMANCE", 0, 0, 1, ("true", "false"))),
                   "FG_SMOOTH": int(number("FG_SMOOTH", 0, 0, 1, ("true", "false"))), "FG_LOW_LATENCY": int(number("FG_LOW_LATENCY", 0, 0, 1, ("true", "false"))),
                   "FG_EXTRAPOLATE": int(number("FG_EXTRAPOLATE", 0, 0, 1, ("true", "false"))),
+                  "FG_BALANCE": int(number("FG_BALANCE", 0, 0, 2, ("true", "false"))),
                   "FG_VIDEO": int(number("FG_VIDEO", 0, 0, 1, ("true", "false"))),
                   "FG_FLOW_SCALE": number("FG_FLOW_SCALE", 0.5, 0.25, 1), "FG_UI_THRESHOLD": number("FG_UI_THRESHOLD", 0.5, 0, 1), "FG_SHARPEN": round(number("FG_SHARPEN", 0.0, 0, 1), 2),
                   "FG_SCALE": int(number("FG_SCALE", 0, 0, 5, ("no", "rapido", "rápido", "calidad", "fgnet", "maximo", "máximo", "hibrido", "híbrido", "entero", "integer", "anime", "2d"))),
@@ -759,7 +763,7 @@ class Backend(QObject):
         else:
             value = int(value)
             if name == "FG_SCALE": value = min(max(value, 0), 5)
-            elif name == "FG_ASPECT": value = min(max(value, 0), 2)
+            elif name in ("FG_ASPECT", "FG_BALANCE"): value = min(max(value, 0), 2)
             elif name in ("FG_VIDEO", "FG_CURSOR_SCALE"): value = min(max(value, 0), 1)
         if name == "FG_SMOOTH" and value and self.p.get("FG_EXTRAPOLATE"): return  # Extrapolación la anula
         if self.p.get(name, value) == value:
@@ -796,6 +800,7 @@ class Backend(QObject):
             self._log_touched = log
             if self.p["FG_EXTRAPOLATE"]: self.p["FG_SMOOTH"] = 0
         new = self.values()
+        if "FG_BALANCE" not in old and not self.p["FG_BALANCE"]: del new["FG_BALANCE"]
         if old.get("FG_INSIDE", "").strip().lower() == "solo" and self.p["FG_INSIDE"] == 1: new["FG_INSIDE"] = "solo"  # conserva «solo» salvo si se apaga
         if "FG_FREESYNC" not in old and self.p["FG_FREESYNC"] == freesync(): del new["FG_FREESYNC"]  # sin tocarlo, sigue al ajuste general
         if "FG_SHOW_FPS" not in old and self.p["FG_SHOW_FPS"] == self._fps: del new["FG_SHOW_FPS"]

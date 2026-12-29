@@ -618,7 +618,23 @@ ApplicationWindow {
                     Text { anchors.verticalCenter: parent.verticalCenter; text: "Más ajustes"; color: win.ink; font.family: win.display; font.italic: true; font.pixelSize: 30 * win.u }
                     PlainButton { anchors.right: parent.right; text: "Cerrar"; focus: true; onClicked: more.close() }
                 }
-                Percent { width: parent.width; key: "FG_FLOW_SCALE"; name: "Detalle del movimiento"; from: 0.25; note: "Más detalle sigue mejor lo fino y gasta más GPU." }
+                Text { text: "Uso de GPU"; color: win.ink; font: win.font }
+                Flow {
+                    width: parent.width; spacing: 8 * win.u
+                    Repeater {
+                        model: ["Manual", "Automático", "Ahorro"]
+                        PlainButton {
+                            required property int index
+                            required property string modelData
+                            text: modelData; of: "FG_BALANCE:" + index
+                            onClicked: backend.set("FG_BALANCE", index)
+                            strong: checked; checkable: true; autoExclusive: true
+                            checked: (win.p.FG_BALANCE ?? 0) === index
+                            Accessible.role: Accessible.RadioButton; Accessible.name: "Uso de GPU: " + modelData
+                        }
+                    }
+                }
+                Percent { width: parent.width; key: "FG_FLOW_SCALE"; name: "Detalle del movimiento"; from: 0.25; note: win.p.FG_BALANCE === 2 ? "Ahorro limita el detalle al 37,5 %." : "Más detalle sigue mejor lo fino y gasta más GPU." }
                 Percent { width: parent.width; key: "FG_UI_THRESHOLD"; name: "Protección del HUD"; note: "Súbala si los marcadores del juego tiemblan." }
                 Percent {
                     width: parent.width; key: "FG_SHARPEN"; name: "Nitidez (RCAS)"

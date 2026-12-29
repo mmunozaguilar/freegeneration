@@ -293,7 +293,7 @@ struct Swap {
         }
         std::vector<VkPipelineStageFlags> st(waits, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
         VkSubmitInfo si{ VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, waits, sems, st.data(), 0, nullptr, 0, nullptr };
-        const Settings cfg = settings();
+        Settings cfg = settings();
         if (state < 0 || cfg.flow != scale) { // hay que consumir los semáforos aunque no se presente; cambio de FG_Flow_Scale pide recrear la swapchain
             if (waits) f.QueueSubmit(q, 1, &si, VK_NULL_HANDLE);
             idle.push_back(index);
@@ -317,6 +317,7 @@ struct Swap {
         const double most = hz > 0 ? std::min(goal, hz * 0.98) : goal; // al ras de los Hz se llenaría la cola de la pantalla y subiría el retraso
         const bool fill = cfg.adaptive == 2 && most > 0;
         if (steady) chosen = fill ? 1 + fillGaps(most * mean.value / 1000, chosen > 1) : cfg.adaptive && goal > 0 ? adaptiveMultiplier(goal * mean.value / 1000, chosen) : cfg.mult;
+        cfg.perf = cfg.perf || mean.performance(cfg.balance, double(w) * h, mean.value, chosen);
         const int M = steady && !cfg.off ? chosen : 1;
         last = now;
         if (M == 1) { paceDt.reset(); dt = 0; }

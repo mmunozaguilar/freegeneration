@@ -610,6 +610,19 @@ int main() {
         const auto i2 = computeAspectScale(320, 240, 2560, 1440, 2, true);
         assert(i2.upW == 2560 && i2.upH == 1440 && i2.srcX == 0 && i2.srcY == 0 && i2.srcW == 320 && i2.srcH == 240 && i2.dstX == 0 && i2.dstY == 0 && i2.copyW == 2560 && i2.copyH == 1440 && !i2.needsClear);
     }
+    {
+        Settings cfg;
+        assert(cfg.set("FG_BALANCE", "2") && !cfg.set("FG_BALANCE", "3"));
+        assert(Settings::effectiveFlow(cfg.balance, 0.5f) == 0.375f);
+        assert(Settings::effectiveFlow(2, 0.25f) == 0.25f);
+        assert(Settings::effectiveFlow(0, 0.5f) == 0.5f);
+        FrameMean pace;
+        for (int j = 0; j < 20; ++j) pace.add(16);
+        assert(pace.performance(1, 3840 * 2160, 16, 3));
+        assert(pace.performance(1, 2560 * 1440, 25, 3));
+        assert(!pace.performance(1, 1280 * 720, 16, 2));
+        assert(pace.performance(2, 1280 * 720, 16, 2));
+    }
     assert(adaptiveMultiplier(1.9, 2) == 2 && adaptiveMultiplier(1.9, 1) == 1 && adaptiveMultiplier(1.8, 2) == 1); // el margen que evita el baile
     FrameMean f; f.add(33); int m = 1, n = 1; while (m < 2) { m = adaptiveMultiplier(f.add(50) / 25, m); n++; } assert(n < 20); // un primer cuadro raro se olvida pronto
     for (int from = 1; from <= 6; from++) {

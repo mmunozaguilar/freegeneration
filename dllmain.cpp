@@ -86,7 +86,7 @@ static HRESULT g_result;
 // Variables FG_* del proceso que carga la DLL. Las funciones SetX mandan sobre ellas.
 static const Settings g_env = [] {
     Settings s;
-    for (auto n : { "FG_MULTIPLIER", "FG_FLOW_SCALE", "FG_PERFORMANCE", "FG_UI_THRESHOLD", "FG_ADAPTIVE", "FG_TARGET_FPS", "FG_SMOOTH" })
+    for (auto n : { "FG_MULTIPLIER", "FG_FLOW_SCALE", "FG_PERFORMANCE", "FG_BALANCE", "FG_UI_THRESHOLD", "FG_ADAPTIVE", "FG_TARGET_FPS", "FG_SMOOTH" })
         if (const char* v = getenv(n); v && !s.set(n, v)) fprintf(stderr, "freegeneration: %s=%s no vale; uso el de serie\n", n, v);
     return s;
 }();
@@ -156,6 +156,7 @@ static const int g_envExtrap = readEnvBool("FG_EXTRAPOLATE");
 static std::atomic<int>   g_mult{ g_env.mult };
 static std::atomic<float> g_flowScale{ g_env.flow };
 static std::atomic<int>   g_perf{ g_env.perf ? 1 : 0 };
+static std::atomic<int>   g_balance{ g_env.balance };
 static std::atomic<float> g_ui{ g_env.ui };
 static std::atomic<int>   g_adaptive{ g_env.adaptive };
 static std::atomic<int>   g_targetFps{ g_env.target };
@@ -686,7 +687,7 @@ struct Engine {
     }
 
     HRESULT buildFlow() {
-        flowScale = g_flowScale.load();
+        flowScale = Settings::effectiveFlow(g_balance.load(), g_flowScale.load());
         resetPacing();
         HRSRC r = FindResourceW(g_dll, MAKEINTRESOURCEW(1), RT_RCDATA);
         if (!r) return HRESULT_FROM_WIN32(GetLastError());
@@ -1107,14 +1108,14 @@ struct Engine {
             tex.Reset(); cap.release();
             return buildSize(capSize);
         }
-        if (std::fabs(flowScale - g_flowScale.load()) > 1e-4f) {
+        if (std::fabs(flowScale - Settings::effectiveFlow(g_balance.load(), g_flowScale.load())) > 1e-4f) {
             if (fgtemp.isReady()) {
                 tex.Reset(); cap.release();
                 return buildSize(capSize);
             }
             FG_TRY(buildFlow());
         }
-        ip->perf = g_perf.load() != 0;
+        ip->perf = g_perf.load() != 0 || meanMs.performance(g_balance.load(), double(srcSize.cx) * srcSize.cy, meanMs.value, chosen);
         ip->hudOpt = 2.0f * g_ui.load();
 
         // Nitidez RCAS en vivo: modo ligero RCAS-only sin coste cuando FG_SHARPEN <= 0.01.
@@ -1442,6 +1443,7 @@ FG_API void SetFlowScale(float s) { if (s == s) g_flowScale = std::min(std::max(
 
 // Modo rendimiento: 0 normal, 1 rápido.
 FG_API void SetPerformance(int p) { g_perf = p ? 1 : 0; }
+FG_API void SetBalance(int mode) { g_balance = std::clamp(mode, 0, 2); }
 
 // Protección del HUD: 0 a 1.
 FG_API void SetUiThreshold(float u) { if (u == u) g_ui = std::min(std::max(u, 0.0f), 1.0f); }

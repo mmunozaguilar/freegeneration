@@ -227,6 +227,7 @@ Da igual usar mayúsculas o minúsculas (también acepta los alias `FG_PERFORMAN
 | Variable | Valores (de serie) | Dónde / Cuándo | Qué hace |
 |---|---|---|---|
 | `FG_Multiplier` | `1`–`6` (`2`) | Linux y Windows · en vivo | Cuadros en pantalla por cada cuadro real. `1` = sin generar. En `3x`–`6x` (capa Vulkan), el envío dividido (*pipeline split*) entrega el primer cuadro generado sin esperar al resto. |
+| `FG_BALANCE` | `0`–`2` (`0`) | Linux y Windows · por juego | 0 manual. 1 activa Rendimiento según resolución, fps y multiplicador. 2 fuerza Rendimiento y limita el flujo al 37,5 % en cada eje. Se conserva el detalle solicitado al salir de Ahorro. El ahorro energético no se ha medido. |
 | `FG_Performance` | `0` o `1` (`0`) | Linux y Windows · en vivo | Ahorra ~20 % de GPU en 2x con una pequeña pérdida de calidad (medida abajo). |
 | `FG_Flow_Scale` | `0.25`–`1` (`0.5`) | Linux y Windows · en vivo | Resolución a la que busca el movimiento. Cambiarla en vivo reinicia un instante la interpolación. |
 | `FG_UI_Threshold` | `0`–`1` (`0.5`) | Linux y Windows · en vivo | Protección del HUD: `0` = ninguna, `1` = máxima. Súbela si los marcadores tiemblan. |
@@ -308,7 +309,7 @@ Aplicación nativa Win32 sin dependencias externas, consciente del DPI, que resi
 - **Escalado (`FG_SCALE`):** `No (tamaño nativo)`, `Rápido (Lanczos3 + RCAS)`, `Calidad (FGNet v2)`, `Híbrido (FGNet v2 + temporal)`, `Entero (pixel art)` o `Anime (2D / cel-shading)`.
 - **Relación de aspecto (`FG_ASPECT`):** `Mantener (barras)`, `Llenar (recortar)` o `Estirar` (activo con `FG_SCALE > 0`).
 - **Casillas:**
-  - `Modo rendimiento (más rápido, algo menos preciso)` (`FG_PERFORMANCE`)
+  - `Forzar rendimiento` (`FG_PERFORMANCE`)
   - `Suavizar ritmo de salida (FG_Smooth)` (`FG_SMOOTH`, se desactiva y bloquea al marcar `Extrapolar`)
   - `Baja latencia (VRR)` (`FG_LOW_LATENCY`)
   - `Extrapolar (exp.)` (`FG_EXTRAPOLATE`)

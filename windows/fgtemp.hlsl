@@ -336,6 +336,11 @@ void TemporalAccum(uint3 id : SV_DispatchThreadID) {
     alpha = lerp(alpha, max(alpha, 0.25), staticFactor);
     alpha = lerp(alpha, 0.72, alignGuard);
 
+    // Descartar el color antiguo cuando coinciden la fuente y la CNN.
+    float chroma = length(histYCC.yz - curYCC.yz);
+    float support = 1.0 - smoothstep(0.02, 0.08, length(lowYCC.yz - curYCC.yz));
+    alpha = lerp(alpha, 1.0, support * smoothstep(0.04, 0.16, chroma));
+
     float reject = max(1.0 - fbConf, max(edgeDiscont * 0.80, disoccBoost * 0.90));
     alpha = lerp(alpha, 1.0, saturate(reject));
     // At 2x, prefer the current CNN sample on moving, mismatched detail.

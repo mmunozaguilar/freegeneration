@@ -227,6 +227,7 @@ Variables are case-insensitive (aliases `FG_PERFORMANCE_MODE` / `FG_PERF` → `F
 | Variable | Values (default) | Platform / When | What it does |
 |---|---|---|---|
 | `FG_Multiplier` | `1`–`6` (`2`) | Linux & Windows · live | Frames shown per real game frame. `1` = pass-through (no generation). In `3x`–`6x` (Vulkan layer), split submission delivers the first generated frame without waiting for the rest. |
+| `FG_BALANCE` | `0`–`2` (`0`) | Linux and Windows · per game | 0 manual. 1 enables Performance based on resolution, frame rate and multiplier. 2 forces Performance and caps flow resolution at 37.5% per axis. Leaving power saving restores the requested detail. Power savings have not been measured. |
 | `FG_Performance` | `0` or `1` (`0`) | Linux & Windows · live | Saves ~20% GPU time in 2x with a small quality trade-off (see benchmarks below). |
 | `FG_Flow_Scale` | `0.25`–`1` (`0.5`) | Linux & Windows · live | Resolution scale for optical flow search. Changing it live briefly resets interpolation. |
 | `FG_UI_Threshold` | `0`–`1` (`0.5`) | Linux & Windows · live | HUD protection strength: `0` = none, `1` = maximum. Raise if static HUD elements shimmer. |
@@ -308,7 +309,7 @@ A zero-dependency native Win32 DPI-aware app that sits in the system tray and sa
 - **Escalado (`FG_SCALE`):** `No (tamaño nativo)`, `Rápido (Lanczos3 + RCAS)`, `Calidad (FGNet v2)`, `Híbrido (FGNet v2 + temporal)`, `Entero (pixel art)`, or `Anime (2D / cel-shading)`.
 - **Relación de aspecto (`FG_ASPECT`):** `Mantener (barras)`, `Llenar (recortar)`, or `Estirar` (enabled when `FG_SCALE > 0`).
 - **Checkboxes:**
-  - `Modo rendimiento (más rápido, algo menos preciso)` (`FG_PERFORMANCE`)
+  - `Forzar rendimiento` (`FG_PERFORMANCE`)
   - `Suavizar ritmo de salida (FG_Smooth)` (`FG_SMOOTH`, automatically disabled/locked when `Extrapolar` is checked)
   - `Baja latencia (VRR)` (`FG_LOW_LATENCY`)
   - `Extrapolar (exp.)` (`FG_EXTRAPOLATE`)

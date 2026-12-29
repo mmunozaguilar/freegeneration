@@ -18,6 +18,8 @@ struct Settings {
     int mult = 2;           // 1 (sin generar) a 6
     float flow = 0.5f;      // resolución del flujo óptico respecto al juego: 0,25 a 1
     bool perf = false;      // más barato, algo peor
+    int balance = 0;        // 0 manual, 1 carga estimada por juego, 2 ahorro
+    static float effectiveFlow(int mode, float requested) { return mode == 2 ? std::min(requested, 0.375f) : requested; }
     float ui = 0.5f;        // protección del HUD: 0 nada, 1 máxima
     int scale = 0;                         // 0 no, 1 rápido (FSR 1 / Lanczos3), 2 calidad (FGNet), 3 máximo (Híbrido: FGNet + FGTemp), 4 entero (pixel art / nearest), 5 anime (2D/cel)
     int aspect = 0;                        // solo Linux por fuera con FG_Scale: 0 mantener (barras), 1 llenar (recorta sobrante), 2 estirar
@@ -65,6 +67,7 @@ struct Settings {
         if (is("FG_MULTIPLIER", 1, 6, true)) mult = (int)v;
         else if (is("FG_FLOW_SCALE", 0.25f, 1, false)) flow = v;
         else if (is("FG_PERFORMANCE", 0, 1, true)) perf = v;
+        else if (is("FG_BALANCE", 0, 2, true)) balance = (int)v;
         else if (is("FG_UI_THRESHOLD", 0, 1, false)) ui = v;
         else if (is("FG_ADAPTIVE", 0, 2, true)) adaptive = (int)v;
         else if (is("FG_TARGET_FPS", 0, 1000, true)) target = (int)v;
@@ -244,7 +247,18 @@ inline AspectScaleLayout computeAspectScale(uint32_t inW, uint32_t inH, uint32_t
 // Duración media de un cuadro del juego. Al empezar es la media exacta: con 0,05 fijo, un primer cuadro raro tardaba segundos en olvidarse.
 struct FrameMean {
     double value = 0; int n = 0;
+    bool light = false;
     double add(double gap) { n = std::min(n + 1, 20); return value += (gap - value) / n; }
+    bool performance(int mode, double pixels, double ms, int mult) {
+        if (mode != 1) { light = false; return mode == 2; }
+        // Megapíxeles generados/s. Umbrales provisionales con histéresis.
+        if (n >= 12 && ms > 0) {
+            const double load = pixels * std::max(0, mult - 1) / (ms * 1000.0);
+            if (load > 320) light = true;
+            else if (load < 240) light = false;
+        }
+        return light;
+    }
 };
 
 // Solo dos intervalos extremos en la misma dirección confirman un cambio de ritmo.
@@ -421,6 +435,7 @@ inline Settings settings() {
             char n[32], v[32]; while (fscanf(f, " %31[^=\n]=%31[^\n]", n, v) == 2) value.set(n, v);
             fclose(f);
         }
+        value.flow = Settings::effectiveFlow(value.balance, value.flow);
     }
     return value;
 }

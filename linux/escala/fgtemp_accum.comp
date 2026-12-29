@@ -259,6 +259,12 @@ void main() {
     // Preserve high-frequency contrast when history diverges slightly due to subpixel flow bias.
     alpha = mix(alpha, 0.72, alignGuard);
 
+    // El historial de FGNet puede conservar color antiguo aun con luma estable.
+    // Descartarlo solo si la fuente y la CNN coinciden en el nuevo color.
+    float chroma = length(histYCC.yz - curYCC.yz);
+    float support = 1.0 - smoothstep(0.02, 0.08, length(lowYCC.yz - curYCC.yz));
+    alpha = mix(alpha, 1.0, support * smoothstep(0.04, 0.16, chroma));
+
     float reject = max(1.0 - fbConf, max(edgeDiscont * 0.80, disoccBoost * 0.90));
     alpha = mix(alpha, 1.0, clamp(reject, 0.0, 1.0));
 
