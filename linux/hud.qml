@@ -720,7 +720,7 @@ Window {
                     Text { text: "Al volver a abrir el juego"; color: win.soft; font.pixelSize: 11; font.weight: Font.DemiBold }
                     HudAmount { key: "FG_FPS_LIMIT"; label: "Límite de fps del juego" }
                     HudSwitch { key: "FG_MANGOHUD"; text: "Abrir con MangoHud"; note: (win.p.FG_INSIDE ?? 0) === 0 ? "Al reabrir · puede dar tirones a Hz fijos por fuera" : "Al reabrir" }
-                    HudSwitch { key: "FG_INSIDE"; text: "Dentro del juego"; note: backend.why || "Al reabrir" }
+                    HudSwitch { key: "FG_INSIDE"; text: "Dentro del juego"; note: backend.why }
                 }
                 }
                 } // fin controles del juego seleccionado

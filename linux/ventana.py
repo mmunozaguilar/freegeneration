@@ -767,9 +767,6 @@ class Backend(QObject):
         if name == "FG_EXTRAPOLATE" and value: self.p["FG_SMOOTH"] = 0
         if name == "FG_MANGOHUD" and "FG_SHOW_FPS" not in load(self.key): self.p["FG_SHOW_FPS"] = self._fps = value
         if name == "FG_LOG": self._log_touched = True
-        if running() == self.key and (name in ("FG_MANGOHUD", "FG_GPU") or name == "FG_FPS_LIMIT" and not self.p["FG_INSIDE"]):
-            what = {"FG_MANGOHUD": "MangoHud", "FG_GPU": "La GPU para interpolar"}.get(name, "El límite por fuera")
-            self.say(f"Guardado. {what} se aplica al volver a abrir el juego.")
         self.changed.emit(); self.timer.start()
         if name == "FG_GPU": self._sync_custom_gpu()
 
@@ -805,12 +802,20 @@ class Backend(QObject):
             else: new.pop("FG_LOG", None)
         save(self.key, old | new)
         self._disk = old | new
-        self._baseline = self.p.copy()
+        before, self._baseline = self._baseline, self.p.copy()
         self._log_touched = False
         self.changed.emit()
-        self.apply("Guardado")
+        self.apply("Guardado", before)
 
-    def apply(self, done):
+    def reopen(self, before):
+        """Lo que cambió desde «before» y el juego abierto no toma hasta volver a abrirlo."""
+        new = {k for k, v in self.p.items() if v != before.get(k)}
+        if "FG_INSIDE" in new: return f"Cierre y vuelva a abrir el juego para pasar a {'dentro' if self.p['FG_INSIDE'] else 'por fuera'}."
+        what = [name for k, name in (("FG_MANGOHUD", "MangoHud"), ("FG_GPU", "la GPU para interpolar")) if k in new]
+        if "FG_FPS_LIMIT" in new and not self.p["FG_INSIDE"]: what.append("el límite por fuera")
+        return f"Al volver a abrir el juego cambia: {', '.join(what)}." if what else ""
+
+    def apply(self, done, before):
         if running() != self.key: self.say(f"{done}. Vale al abrir el juego."); return
         env = {k: v for k, v in os.environ.items() if not k.upper().startswith("FG_")}
         send = {k: v for k, v in self.values().items() if k not in ONLY_AT_START}
@@ -819,7 +824,8 @@ class Backend(QObject):
             except OSError: live = ""
             if "FG_SHARPEN=" not in live: send.pop("FG_SHARPEN", None)
         r = subprocess.run([COMMAND], env=env | send, capture_output=True, text=True)
-        self.say(f"{done} y aplicado. Dentro o por fuera, la GPU, MangoHud y el límite por fuera cambian al volver a abrir el juego." if r.returncode == 0
+        late = self.reopen(before)
+        self.say((f"{done}. {late}" if late else f"{done} y aplicado.") if r.returncode == 0
                  else f"{done}, pero no se aplicó al juego abierto: {r.stderr.strip()}")
 
     @pyqtSlot()
@@ -828,7 +834,7 @@ class Backend(QObject):
         try:
             with profile_lock():
                 (PROFILES / self.key).unlink(missing_ok=True)
-                self.read(); self.apply("Ajustes de serie")
+                before = self.p; self.read(); self.apply("Ajustes de serie", before)
         except OSError as e: self.say(f"No se pudo borrar: {e}"); return
 
     @pyqtSlot()
@@ -930,8 +936,8 @@ class Backend(QObject):
     def why(self):
         """Qué arriesga el interruptor de ir dentro."""
         if not self.p: return ""
-        if self.seen == "anticheat": return "Cuidado: este juego trae anticheat y puede costarle la cuenta." if self.p["FG_INSIDE"] else "Este juego trae anticheat: déjelo apagado."
-        return "Menos retraso. No lo use en juegos en línea: puede costarle la cuenta."
+        if self.seen == "anticheat": return "Al reabrir el juego. " + ("Cuidado: trae anticheat y puede costarle la cuenta." if self.p["FG_INSIDE"] else "Trae anticheat: déjelo apagado.")
+        return "Al reabrir el juego. Menos retraso. No lo use en juegos en línea: puede costarle la cuenta."
 
     @pyqtProperty("QVariantMap", notify=told)
     def live(self): return self._live
@@ -1118,6 +1124,14 @@ def show(backend, hud=False):
         win = engine.rootObjects()[0]
         sync = lambda s=None: backend.setScreenHz((s or win.screen()).refreshRate() if (s or win.screen()) else 0)
         win.screenChanged.connect(sync); sync()
+        # Al volver al juego, la ventana sobra: se cierra, y al salir guarda lo pendiente. «Medir y comparar» sí necesita seguir abierta mientras se juega.
+        # shortcut: Wayland no dice a qué ventana va el foco, así que con un juego abierto cierra al ir a cualquier otra; si molesta, preguntarlo a KWin desde «fuera».
+        left = QTimer(win, singleShot=True, interval=250)
+        def leave():
+            lab = win.findChild(QObject, "lab")
+            if not (QGuiApplication.focusWindow() or backend.updating or lab and lab.property("visible")) and running(force=True): win.close()
+        left.timeout.connect(leave)
+        win.activeChanged.connect(lambda: left.stop() if win.isActive() else left.start())
         if hud and Path("/dev/input").is_dir(): controller(win)
         if hud and win.property("capa"):  # la capa llena la pantalla: solo el panel recibe el ratón
             panel = win.findChild(QObject, "panel")

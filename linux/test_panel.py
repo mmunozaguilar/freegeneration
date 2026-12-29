@@ -382,6 +382,53 @@ def run(home):
     test_vigia(home)
 
 
+def test_reopen_and_leave(home):
+    """Lo que pide reabrir el juego se dice y nada lo pisa; al volver al juego la ventana se cierra, salvo midiendo."""
+    v.PROFILES, v.CACHE = home / "perfiles", home / "cache"
+    v.CACHE.mkdir()
+    v.COMMAND = Path("/usr/bin/true")
+    v.VERSION = home / "version"
+    v.steam_games = lambda _: {"42": ("Clair Obscur", "", ""), "99": ("Otro juego", "", "")}
+    v.running = lambda **kw: "42"
+    b = v.Backend(home, extra=False); b.watch.stop()
+    def said(name, value):
+        b.set(name, value); b.flush()
+        return b.message
+    assert b.why.startswith("Al reabrir el juego")
+    assert said("FG_INSIDE", 1) == "Guardado. Cierre y vuelva a abrir el juego para pasar a dentro."
+    assert said("FG_MULTIPLIER", 3) == "Guardado y aplicado."
+    assert said("FG_FPS_LIMIT", 60) == "Guardado y aplicado."  # por dentro el límite sí cambia en vivo
+    assert said("FG_INSIDE", 0) == "Guardado. Cierre y vuelva a abrir el juego para pasar a por fuera."
+    assert said("FG_FPS_LIMIT", 70) == "Guardado. Al volver a abrir el juego cambia: el límite por fuera."
+    b.set("FG_MANGOHUD", 1)
+    assert said("FG_GPU", "igpu") == "Guardado. Al volver a abrir el juego cambia: MangoHud, la GPU para interpolar."
+
+    app, focus = v.QGuiApplication, v.QGuiApplication.focusWindow
+    try:
+        for hud in (False, True):
+            e = v.show(b, hud=hud); win = e.rootObjects()[0]
+            other = QQuickWindow(); other.show()
+            def leave(game, to_other_app=True):
+                v.running = lambda **kw: game
+                app.focusWindow = staticmethod(lambda: None if to_other_app else other)
+                win.requestActivate(); QTest.qWait(60)
+                assert win.isActive()
+                other.requestActivate(); QTest.qWait(400)
+                return not win.isVisible()
+            assert not leave(None), "sin juego abierto no se cierra"
+            assert not leave("42", to_other_app=False), "una ventana propia no cuenta"
+            if not hud:
+                win.findChild(QObject, "lab").open(); QTest.qWait(200)
+                assert not leave("42"), "midiendo no se cierra"
+                win.findChild(QObject, "lab").close(); QTest.qWait(300)
+            assert leave("42"), "al volver al juego se cierra"
+            other.close()
+            del win, other, e
+    finally:
+        app.focusWindow = focus
+    print("OK · aviso de reabrir y cierre al volver al juego")
+
+
 class TestPanel(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -390,6 +437,12 @@ class TestPanel(unittest.TestCase):
     def test_panel_end_to_end(self):
         with tempfile.TemporaryDirectory() as folder:
             run(Path(folder))
+
+    def test_reopen_and_leave(self):
+        running = v.running
+        try:
+            with tempfile.TemporaryDirectory() as folder: test_reopen_and_leave(Path(folder))
+        finally: v.running = running
 
 
 if __name__ == "__main__":
