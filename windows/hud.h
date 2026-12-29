@@ -148,10 +148,15 @@ enum CtrlId : int {
     ID_SCALE_2    = 3052,
     ID_SCALE_3    = 3053,
     ID_SCALE_4    = 3054,
+    ID_SCALE_5    = 3055,
+    ID_ASPECT_0   = 3056,
+    ID_ASPECT_1   = 3057,
+    ID_ASPECT_2   = 3058,
     ID_CHK_PERF   = 3060,
     ID_CHK_SMOOTH = 3061,
     ID_CHK_LOWLAT = 3062,
     ID_CHK_EXTRAP = 3063,
+    ID_CHK_VIDEO  = 3064,
     ID_BTN_CLOSE  = 3070
 };
 
@@ -419,7 +424,9 @@ struct HudCallbacks {
     std::atomic<int>*   adaptive  = nullptr; // 0=Fijo, 1=Adaptativo, 2=Rellenar
     std::atomic<int>*   targetFps = nullptr; // 0=auto, 1..1000
     std::atomic<int>*   smooth      = nullptr; // 0/1
-    std::atomic<int>*   scaleMode   = nullptr; // 0=No, 1=Rápido (Lanczos3), 2=Calidad (FGNet v2), 3=Híbrido (FGNet v2 + FGTemp), 4=Entero (pixel art)
+    std::atomic<int>*   scaleMode   = nullptr; // 0=No, 1=Rápido (Lanczos3), 2=Calidad (FGNet v2), 3=Híbrido (FGNet v2 + FGTemp), 4=Entero (pixel art), 5=Anime (2D/cel)
+    std::atomic<int>*   aspectMode  = nullptr; // 0=Mantener, 1=Llenar, 2=Estirar (FG_ASPECT, opcional)
+    std::atomic<int>*   videoMode   = nullptr; // 0/1 (FG_VIDEO, opcional)
     std::atomic<int>*   lowLatency  = nullptr; // 0/1 (FG_LOW_LATENCY)
     std::atomic<int>*   extrapolate = nullptr; // 0/1 (FG_EXTRAPOLATE)
     std::atomic<float>* sharpen     = nullptr; // 0.00..1.00 (FG_SHARPEN)
@@ -476,7 +483,7 @@ public:
         if (!dpi_) dpi_ = 96;
 
         width_ = S(340);
-        height_ = S(498);
+        height_ = S(578);
 
         hwnd_ = CreateWindowExW(
             WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_TOOLWINDOW,
@@ -585,7 +592,7 @@ private:
     fg_hud::GdiApi gdi_{};
     UINT dpi_ = 96;
     int width_ = 340;
-    int height_ = 498;
+    int height_ = 578;
     int posX_ = 24;
     int posY_ = 24;
     bool visible_ = false;
@@ -615,11 +622,13 @@ private:
     HWND lblUi_ = nullptr;
     HWND slSharp_ = nullptr;
     HWND lblSharp_ = nullptr;
-    HWND btnScale_[5]{};
+    HWND btnScale_[6]{};
+    HWND btnAspect_[3]{};
     HWND chkPerf_ = nullptr;
     HWND chkSmooth_ = nullptr;
     HWND chkLowLatency_ = nullptr;
     HWND chkExtrapolate_ = nullptr;
+    HWND chkVideo_ = nullptr;
     HWND btnClose_ = nullptr;
 
     int S(int px) const { return fg_hud::scaleDpi(px, dpi_); }
@@ -747,17 +756,26 @@ private:
         SendMessageW(slSharp_, fg_hud::WM_HUD_SLIDER_SET_RANGE, 0, 10);
         lblSharp_ = addCtrl(L"STATIC", L"0%", SS_RIGHT, 0, 286, y + 2, 40, 18, fg_hud::ID_LBL_SHARP);
 
-        // Escalado: No | Lanczos | FGNet | Híbrido | Entero
+        // Escalado: 2 filas de 3 botones (No | Lanczos | FGNet / Híbrido | Entero | Anime)
         y += 32;
         addCtrl(L"STATIC", L"Escalado", SS_LEFT, 0, 14, y + 4, 58, 18, 0);
-        btnScale_[0] = addCtrl(L"BUTTON", L"No",      BS_OWNERDRAW | WS_TABSTOP, 0, 76,  y, 32, 24, fg_hud::ID_SCALE_0);
-        btnScale_[1] = addCtrl(L"BUTTON", L"Lanczos", BS_OWNERDRAW | WS_TABSTOP, 0, 111, y, 56, 24, fg_hud::ID_SCALE_1);
-        btnScale_[2] = addCtrl(L"BUTTON", L"FGNet",   BS_OWNERDRAW | WS_TABSTOP, 0, 170, y, 48, 24, fg_hud::ID_SCALE_2);
-        btnScale_[3] = addCtrl(L"BUTTON", L"Híbrido", BS_OWNERDRAW | WS_TABSTOP, 0, 221, y, 52, 24, fg_hud::ID_SCALE_3);
-        btnScale_[4] = addCtrl(L"BUTTON", L"Entero",  BS_OWNERDRAW | WS_TABSTOP, 0, 276, y, 50, 24, fg_hud::ID_SCALE_4);
+        btnScale_[0] = addCtrl(L"BUTTON", L"No",      BS_OWNERDRAW | WS_TABSTOP, 0, 76,  y, 80, 24, fg_hud::ID_SCALE_0);
+        btnScale_[1] = addCtrl(L"BUTTON", L"Lanczos", BS_OWNERDRAW | WS_TABSTOP, 0, 161, y, 80, 24, fg_hud::ID_SCALE_1);
+        btnScale_[2] = addCtrl(L"BUTTON", L"FGNet",   BS_OWNERDRAW | WS_TABSTOP, 0, 246, y, 80, 24, fg_hud::ID_SCALE_2);
+        y += 28;
+        btnScale_[3] = addCtrl(L"BUTTON", L"Híbrido", BS_OWNERDRAW | WS_TABSTOP, 0, 76,  y, 80, 24, fg_hud::ID_SCALE_3);
+        btnScale_[4] = addCtrl(L"BUTTON", L"Entero",  BS_OWNERDRAW | WS_TABSTOP, 0, 161, y, 80, 24, fg_hud::ID_SCALE_4);
+        btnScale_[5] = addCtrl(L"BUTTON", L"Anime",   BS_OWNERDRAW | WS_TABSTOP, 0, 246, y, 80, 24, fg_hud::ID_SCALE_5);
+
+        // Relación de aspecto: Mantener | Llenar | Estirar
+        y += 30;
+        addCtrl(L"STATIC", L"Aspecto", SS_LEFT, 0, 14, y + 4, 58, 18, 0);
+        btnAspect_[0] = addCtrl(L"BUTTON", L"Mantener", BS_OWNERDRAW | WS_TABSTOP, 0, 76,  y, 80, 24, fg_hud::ID_ASPECT_0);
+        btnAspect_[1] = addCtrl(L"BUTTON", L"Llenar",   BS_OWNERDRAW | WS_TABSTOP, 0, 161, y, 80, 24, fg_hud::ID_ASPECT_1);
+        btnAspect_[2] = addCtrl(L"BUTTON", L"Estirar",  BS_OWNERDRAW | WS_TABSTOP, 0, 246, y, 80, 24, fg_hud::ID_ASPECT_2);
 
         // Checkboxes oscuros
-        y += 34;
+        y += 32;
         chkPerf_ = addCtrl(L"BUTTON", L"Modo rendimiento (más rápido, algo menos preciso)",
                            BS_OWNERDRAW | WS_TABSTOP, 0, 14, y, 312, 20, fg_hud::ID_CHK_PERF);
         y += 24;
@@ -769,6 +787,9 @@ private:
         y += 24;
         chkExtrapolate_ = addCtrl(L"BUTTON", L"Extrapolar (exp.)",
                                   BS_OWNERDRAW | WS_TABSTOP, 0, 14, y, 312, 20, fg_hud::ID_CHK_EXTRAP);
+        y += 24;
+        chkVideo_ = addCtrl(L"BUTTON", L"Modo vídeo 24 fps (FG_VIDEO)",
+                            BS_OWNERDRAW | WS_TABSTOP, 0, 14, y, 312, 20, fg_hud::ID_CHK_VIDEO);
 
         // Botón Cerrar
         y += 36;
@@ -833,6 +854,10 @@ private:
         EnableWindow(edTarget_, tgtEn);
         EnableWindow(btnTgtPlus_, tgtEn);
         EnableWindow(btnTgtAuto_, tgtEn);
+        const int scaleMode = std::clamp(loadInt(cb_.scaleMode, 0), 0, 5);
+        const BOOL aspectEn = (cb_.aspectMode != nullptr && scaleMode > 0) ? TRUE : FALSE;
+        for (int i = 0; i < 3; ++i) if (btnAspect_[i]) EnableWindow(btnAspect_[i], aspectEn);
+        if (chkVideo_) EnableWindow(chkVideo_, cb_.videoMode != nullptr ? TRUE : FALSE);
         if (chkSmooth_) {
             EnableWindow(chkSmooth_, extrapOn ? FALSE : TRUE);
             SetWindowTextW(chkSmooth_, extrapOn
@@ -844,7 +869,8 @@ private:
         if (btnPause_) InvalidateRect(btnPause_, nullptr, FALSE);
         for (int i = 0; i < 3; ++i) InvalidateRect(btnMode_[i], nullptr, FALSE);
         for (int i = 0; i < 6; ++i) InvalidateRect(btnMult_[i], nullptr, FALSE);
-        for (int i = 0; i < 5; ++i) InvalidateRect(btnScale_[i], nullptr, FALSE);
+        for (int i = 0; i < 6; ++i) InvalidateRect(btnScale_[i], nullptr, FALSE);
+        for (int i = 0; i < 3; ++i) if (btnAspect_[i]) InvalidateRect(btnAspect_[i], nullptr, FALSE);
         if (btnTgtMinus_) InvalidateRect(btnTgtMinus_, nullptr, FALSE);
         if (btnTgtPlus_) InvalidateRect(btnTgtPlus_, nullptr, FALSE);
         if (btnTgtAuto_) InvalidateRect(btnTgtAuto_, nullptr, FALSE);
@@ -852,6 +878,7 @@ private:
         if (chkSmooth_) InvalidateRect(chkSmooth_, nullptr, FALSE);
         if (chkLowLatency_) InvalidateRect(chkLowLatency_, nullptr, FALSE);
         if (chkExtrapolate_) InvalidateRect(chkExtrapolate_, nullptr, FALSE);
+        if (chkVideo_) InvalidateRect(chkVideo_, nullptr, FALSE);
     }
 
     void paintBackgroundAndHeader() {
@@ -865,7 +892,7 @@ private:
         // Separadores sutiles
         HBRUSH brSep = gdi_.CreateSolidBrush(fg_hud::kColSep);
         RECT sep1{ S(14), S(119), width_ - S(14), S(120) };
-        RECT sep2{ S(14), S(450), width_ - S(14), S(451) };
+        RECT sep2{ S(14), S(532), width_ - S(14), S(533) };
         FillRect(hdc, &sep1, brSep);
         FillRect(hdc, &sep2, brSep);
         gdi_.DeleteObject(brSep);
@@ -987,13 +1014,15 @@ private:
 
         // Checkbox custom oscuro
         if (id == fg_hud::ID_CHK_PERF || id == fg_hud::ID_CHK_SMOOTH ||
-            id == fg_hud::ID_CHK_LOWLAT || id == fg_hud::ID_CHK_EXTRAP) {
+            id == fg_hud::ID_CHK_LOWLAT || id == fg_hud::ID_CHK_EXTRAP ||
+            id == fg_hud::ID_CHK_VIDEO) {
             bool checked = false;
-            const bool showStateBadge = (id == fg_hud::ID_CHK_LOWLAT || id == fg_hud::ID_CHK_EXTRAP);
+            const bool showStateBadge = (id == fg_hud::ID_CHK_LOWLAT || id == fg_hud::ID_CHK_EXTRAP || id == fg_hud::ID_CHK_VIDEO);
             if (id == fg_hud::ID_CHK_PERF)        checked = (loadInt(cb_.perf, 0) != 0);
             else if (id == fg_hud::ID_CHK_SMOOTH) checked = !disabled && (loadInt(cb_.smooth, 0) != 0);
             else if (id == fg_hud::ID_CHK_LOWLAT) checked = (loadInt(cb_.lowLatency, 0) != 0);
             else if (id == fg_hud::ID_CHK_EXTRAP) checked = (loadInt(cb_.extrapolate, 0) != 0);
+            else if (id == fg_hud::ID_CHK_VIDEO)  checked = !disabled && (loadInt(cb_.videoMode, 0) != 0);
 
             FillRect(hdc, &rc, brBg_);
             const int boxSz = S(14);
@@ -1046,7 +1075,8 @@ private:
         const int paused = loadInt(cb_.paused, 0);
         const int adapt = std::clamp(loadInt(cb_.adaptive, 0), 0, 2);
         const int mult = std::clamp(loadInt(cb_.mult, 2), 1, 6);
-        const int scaleMode = std::clamp(loadInt(cb_.scaleMode, 0), 0, 4);
+        const int scaleMode = std::clamp(loadInt(cb_.scaleMode, 0), 0, 5);
+        const int aspectMode = std::clamp(loadInt(cb_.aspectMode, 0), 0, 2);
 
         bool selected = false;
         COLORREF bg = fg_hud::kColBtnBg;
@@ -1072,8 +1102,10 @@ private:
                 selected = (adapt == (id - fg_hud::ID_MODE_0));
             } else if (id >= fg_hud::ID_MULT_1 && id <= fg_hud::ID_MULT_6) {
                 selected = (mult == (id - fg_hud::ID_MULT_1 + 1));
-            } else if (id >= fg_hud::ID_SCALE_0 && id <= fg_hud::ID_SCALE_4) {
+            } else if (id >= fg_hud::ID_SCALE_0 && id <= fg_hud::ID_SCALE_5) {
                 selected = (scaleMode == (id - fg_hud::ID_SCALE_0));
+            } else if (id >= fg_hud::ID_ASPECT_0 && id <= fg_hud::ID_ASPECT_2) {
+                selected = (aspectMode == (id - fg_hud::ID_ASPECT_0));
             }
 
             if (disabled) {
@@ -1176,8 +1208,17 @@ private:
         case fg_hud::ID_SCALE_2:
         case fg_hud::ID_SCALE_3:
         case fg_hud::ID_SCALE_4:
+        case fg_hud::ID_SCALE_5:
             if (code == BN_CLICKED) {
                 storeInt(cb_.scaleMode, id - fg_hud::ID_SCALE_0);
+                syncFromState();
+            }
+            break;
+        case fg_hud::ID_ASPECT_0:
+        case fg_hud::ID_ASPECT_1:
+        case fg_hud::ID_ASPECT_2:
+            if (code == BN_CLICKED && cb_.aspectMode != nullptr) {
+                storeInt(cb_.aspectMode, id - fg_hud::ID_ASPECT_0);
                 syncFromState();
             }
             break;
@@ -1205,6 +1246,12 @@ private:
                 storeInt(cb_.extrapolate, next);
                 if (next) storeInt(cb_.smooth, 0);
                 syncFromState();
+            }
+            break;
+        case fg_hud::ID_CHK_VIDEO:
+            if (code == BN_CLICKED && cb_.videoMode != nullptr) {
+                storeInt(cb_.videoMode, loadInt(cb_.videoMode, 0) ? 0 : 1);
+                InvalidateRect(chkVideo_, nullptr, FALSE);
             }
             break;
         case fg_hud::ID_BTN_CLOSE:

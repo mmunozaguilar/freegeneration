@@ -1,11 +1,19 @@
 """Pruebas de ambas ventanas sin Steam, conexión al juego ni perfil del usuario."""
 import json
 import os
+import subprocess
+import sys
 import tempfile
 import time
+import unittest
 from pathlib import Path
+from unittest import mock
 
 os.environ.update(QT_QPA_PLATFORM="offscreen", QT_QUICK_BACKEND="software")
+_LINUX_DIR = str(Path(__file__).resolve().parent)
+if _LINUX_DIR not in sys.path:
+    sys.path.insert(0, _LINUX_DIR)
+
 from PyQt6.QtCore import QObject, QPointF, Qt
 from PyQt6.QtQuick import QQuickWindow
 from PyQt6.QtTest import QTest
@@ -52,14 +60,17 @@ def test_gpu_and_scale(home):
     assert [g["value"] for g in v.detect_gpus(fake_slow, timeout=0.1)] == ["auto", "secundaria", "igpu"]
 
     assert "FG_GPU" in v.ONLY_AT_START
-    assert "FG_GPU" in v.TIPS and "FG_GPU:inside" in v.TIPS and "FG_SCALE:4" in v.TIPS
+    assert "FG_GPU" in v.TIPS and "FG_GPU:inside" in v.TIPS
+    for tip_key in ("FG_SCALE:4", "FG_SCALE:5", "FG_ASPECT:0", "FG_ASPECT:1", "FG_ASPECT:2", "FG_VIDEO", "FG_CURSOR_SCALE", "vigia"):
+        assert tip_key in v.TIPS, f"falta tooltip {tip_key}"
 
-    # Persistencia y lectura de FG_GPU (auto, igpu, secundaria, 1) y FG_SCALE=4
+    # Persistencia y lectura de FG_GPU (auto, igpu, secundaria, 1) y FG_SCALE=4..5
     v.save("42", {"FG_MULTIPLIER": "2"})
     main = v.Backend(home, extra=False, hud=False, gpus=detected)
     overlay = v.Backend(home, extra=False, hud=True, gpus=detected)
     for b in (main, overlay): b.watch.stop()
     assert main.p["FG_GPU"] == "auto" and main.values()["FG_GPU"] == "auto"
+    assert main.p["FG_ASPECT"] == 0 and main.p["FG_VIDEO"] == 0 and main.p["FG_CURSOR_SCALE"] == 1
 
     for val in ("igpu", "secundaria", "1", "auto"):
         main.set("FG_GPU", val)
@@ -69,26 +80,50 @@ def test_gpu_and_scale(home):
         overlay.look()
         assert overlay.p["FG_GPU"] == val
 
-    # Lectura de alias escritos a mano en el perfil
-    v.save("42", {"FG_GPU": "integrada", "FG_SCALE": "entero"})
+    # Lectura de alias escritos a mano en el perfil (FG_SCALE, FG_ASPECT, FG_VIDEO, FG_CURSOR_SCALE)
+    v.save("42", {"FG_GPU": "integrada", "FG_SCALE": "entero", "FG_ASPECT": "mantener", "FG_VIDEO": "true", "FG_CURSOR_SCALE": "false"})
     main.read()
     assert main.p["FG_GPU"] == "igpu" and main.p["FG_SCALE"] == 4
-    v.save("42", {"FG_GPU": "offload", "FG_SCALE": "integer"})
+    assert main.p["FG_ASPECT"] == 0 and main.p["FG_VIDEO"] == 1 and main.p["FG_CURSOR_SCALE"] == 0
+
+    v.save("42", {"FG_GPU": "offload", "FG_SCALE": "integer", "FG_ASPECT": "keep", "FG_VIDEO": "false", "FG_CURSOR_SCALE": "true"})
     main.read()
     assert main.p["FG_GPU"] == "secundaria" and main.p["FG_SCALE"] == 4
+    assert main.p["FG_ASPECT"] == 0 and main.p["FG_VIDEO"] == 0 and main.p["FG_CURSOR_SCALE"] == 1
+
+    for scale_raw, aspect_raw, aspect_want in (
+        ("anime", "llenar", 1),
+        ("2d", "fill", 1),
+        ("5", "estirar", 2),
+        ("anime", "stretch", 2),
+    ):
+        v.save("42", {"FG_SCALE": scale_raw, "FG_ASPECT": aspect_raw})
+        main.read()
+        assert main.p["FG_SCALE"] == 5, f"FG_SCALE={scale_raw} -> {main.p['FG_SCALE']}"
+        assert main.p["FG_ASPECT"] == aspect_want, f"FG_ASPECT={aspect_raw} -> {main.p['FG_ASPECT']}"
 
     # Valor personalizado de FG_GPU también aparece visible en backend.gpus
     main.set("FG_GPU", "Radeon Custom")
     assert any(g["value"] == "Radeon Custom" for g in main.gpus)
 
-    # Escritura de FG_SCALE=4 y comprobación de persistencia
-    main.set("FG_SCALE", 4)
+    # Clamping y persistencia de FG_SCALE=5, FG_ASPECT, FG_VIDEO, FG_CURSOR_SCALE
+    main.set("FG_SCALE", 99)
+    assert main.p["FG_SCALE"] == 5
+    main.set("FG_ASPECT", 9)
+    assert main.p["FG_ASPECT"] == 2
+    main.set("FG_VIDEO", 1)
+    main.set("FG_CURSOR_SCALE", 0)
     main.set("FG_GPU", "1")
     main.flush()
-    assert v.load("42")["FG_SCALE"] == "4" and main.values()["FG_SCALE"] == "4"
-    assert v.load("42")["FG_GPU"] == "1" and main.values()["FG_GPU"] == "1"
+    saved = v.load("42")
+    assert saved["FG_SCALE"] == "5" and main.values()["FG_SCALE"] == "5"
+    assert saved["FG_ASPECT"] == "2" and main.values()["FG_ASPECT"] == "2"
+    assert saved["FG_VIDEO"] == "1" and main.values()["FG_VIDEO"] == "1"
+    assert saved["FG_CURSOR_SCALE"] == "0" and main.values()["FG_CURSOR_SCALE"] == "0"
+    assert saved["FG_GPU"] == "1" and main.values()["FG_GPU"] == "1"
     overlay.look()
-    assert overlay.p["FG_SCALE"] == 4 and overlay.p["FG_GPU"] == "1"
+    assert overlay.p["FG_SCALE"] == 5 and overlay.p["FG_ASPECT"] == 2
+    assert overlay.p["FG_VIDEO"] == 1 and overlay.p["FG_CURSOR_SCALE"] == 0 and overlay.p["FG_GPU"] == "1"
 
     # Verificación QML offscreen (software): ventana principal (Drawer) y HUD
     e = v.show(main)
@@ -99,12 +134,33 @@ def test_gpu_and_scale(home):
     QTest.qWait(220)
     scale_flow = app.findChild(QObject, "scaleFlow")
     scale_btns = [i for i in scale_flow.childItems() if i.property("text")]
-    assert [b.property("text") for b in scale_btns] == ["No", "Rápido", "Calidad", "Híbrido", "Entero"]
+    assert [b.property("text") for b in scale_btns] == ["No", "Rápido", "Calidad", "Híbrido", "Entero", "Anime"]
     no_overlap_or_overflow(scale_flow, scale_btns)
+
+    aspect_section = app.findChild(QObject, "aspectSection")
+    aspect_flow = app.findChild(QObject, "aspectFlow")
+    aspect_btns = [i for i in aspect_flow.childItems() if i.property("text")]
+    assert [b.property("text") for b in aspect_btns] == ["Mantener", "Llenar", "Estirar"]
+    no_overlap_or_overflow(aspect_flow, aspect_btns)
+    cursor_toggle = app.findChild(QObject, "cursorScaleToggle")
+    video_toggle = app.findChild(QObject, "videoToggle")
+    vigia_toggle = app.findChild(QObject, "vigiaToggle")
+    assert cursor_toggle is not None and video_toggle is not None and vigia_toggle is not None
+
     scale_btns[0].clicked.emit()
+    QTest.qWait(40)
     assert main.p["FG_SCALE"] == 0
-    scale_btns[4].clicked.emit()
-    assert main.p["FG_SCALE"] == 4
+    assert not aspect_section.isEnabled() and not cursor_toggle.isEnabled()
+
+    scale_btns[5].clicked.emit()
+    QTest.qWait(40)
+    assert main.p["FG_SCALE"] == 5
+    assert aspect_section.isEnabled() and cursor_toggle.isEnabled()
+
+    aspect_btns[1].clicked.emit()
+    assert main.p["FG_ASPECT"] == 1
+    aspect_btns[2].clicked.emit()
+    assert main.p["FG_ASPECT"] == 2
 
     gpu_section = app.findChild(QObject, "gpuSection")
     gpu_flow = app.findChild(QObject, "gpuFlow")
@@ -117,9 +173,11 @@ def test_gpu_and_scale(home):
     main.set("FG_INSIDE", 1)
     QTest.qWait(60)
     assert not gpu_flow.isEnabled() and gpu_section.opacity() < 0.6
+    assert not aspect_section.isEnabled() and not cursor_toggle.isEnabled()
     main.set("FG_INSIDE", 0)
     QTest.qWait(60)
     assert gpu_flow.isEnabled() and gpu_section.opacity() == 1.0
+    assert aspect_section.isEnabled() and cursor_toggle.isEnabled()
     more.close()
     QTest.qWait(120)
 
@@ -131,16 +189,101 @@ def test_gpu_and_scale(home):
     QTest.qWait(100)
     scale_grid = hud.findChild(QObject, "scaleGrid")
     hud_btns = [i for i in scale_grid.childItems() if i.property("text")]
-    assert [b.property("text") for b in hud_btns] == ["No", "Rápido", "FGNet", "Híbrido", "Entero"]
+    assert [b.property("text") for b in hud_btns] == ["No", "Rápido", "FGNet", "Híbrido", "Entero", "Anime"]
     no_overlap_or_overflow(scale_grid, hud_btns)
+    hud_aspect_sec = hud.findChild(QObject, "aspectSection")
+    hud_aspect_row = hud.findChild(QObject, "aspectRow")
+    hud_aspect_btns = [i for i in hud_aspect_row.childItems() if i.property("text")]
+    assert [b.property("text") for b in hud_aspect_btns] == ["Mantener", "Llenar", "Estirar"]
+    no_overlap_or_overflow(hud_aspect_row, hud_aspect_btns)
+    hud_cursor_sw = hud.findChild(QObject, "cursorScaleSwitch")
+    hud_video_sw = hud.findChild(QObject, "videoSwitch")
+    hud_vigia = hud.findChild(QObject, "vigiaIndicator")
+    assert hud_cursor_sw is not None and hud_video_sw is not None and hud_vigia is not None
+
     hud_btns[0].clicked.emit()
+    QTest.qWait(40)
     assert overlay.p["FG_SCALE"] == 0
-    hud_btns[4].clicked.emit()
-    assert overlay.p["FG_SCALE"] == 4
+    assert not hud_aspect_sec.isEnabled() and not hud_cursor_sw.isEnabled()
+
+    hud_btns[5].clicked.emit()
+    QTest.qWait(40)
+    assert overlay.p["FG_SCALE"] == 5
+    assert hud_aspect_sec.isEnabled() and hud_cursor_sw.isEnabled()
+    hud_aspect_btns[1].clicked.emit()
+    assert overlay.p["FG_ASPECT"] == 1
     overlay.flush()
-    assert v.load("42")["FG_SCALE"] == "4"
+    assert v.load("42")["FG_SCALE"] == "5" and v.load("42")["FG_ASPECT"] == "1"
     del hud, h, app, e
-    print("OK · selector FG_GPU (detección, fallback, FG_INSIDE) y FG_SCALE=4 Entero en ventana y HUD")
+    print("OK · FG_GPU, FG_SCALE=5 Anime, FG_ASPECT, FG_VIDEO y FG_CURSOR_SCALE en ventana y HUD")
+
+
+def test_vigia(home):
+    pid_file = v.CACHE / "vigia.pid"
+    pid_file.unlink(missing_ok=True)
+    assert not v.vigia_running()
+
+    # Archivo corrupto o PID inválido
+    pid_file.write_text("no-es-un-pid\n")
+    assert not v.vigia_running()
+    pid_file.write_text("1\n")
+    assert not v.vigia_running()
+
+    # PID muerto (os.kill lanza ProcessLookupError)
+    pid_file.write_text("999999\n")
+    with mock.patch("os.kill", side_effect=ProcessLookupError):
+        assert not v.vigia_running()
+
+    # PID vivo (os.kill no lanza)
+    pid_file.write_text("424242\n")
+    with mock.patch("os.kill", return_value=None) as kill_mock:
+        assert v.vigia_running()
+        kill_mock.assert_called_once_with(424242, 0)
+
+    pid_file.unlink(missing_ok=True)
+    backend = v.Backend(home, extra=False, hud=False)
+    backend.watch.stop()
+    signals = []
+    backend.vigiaChanged.connect(lambda: signals.append(backend.vigiaRunning))
+    assert backend.vigiaRunning is False
+
+    # Iniciar vigía (mock Popen) y comprobar estado + señal + mensaje
+    def fake_popen(cmd, **kwargs):
+        assert cmd == [v.COMMAND, "vigia"]
+        assert kwargs.get("start_new_session") is True
+        assert kwargs.get("stdout") is subprocess.DEVNULL
+        assert kwargs.get("stderr") is subprocess.DEVNULL
+        pid_file.write_text(f"{os.getpid()}\n")
+        return mock.MagicMock()
+
+    with mock.patch.object(v.subprocess, "Popen", side_effect=fake_popen) as popen_mock:
+        backend.toggleVigia()
+        popen_mock.assert_called_once()
+    assert backend.vigiaRunning is True
+    assert signals == [True]
+    assert "Auto-vigía" in backend.message
+
+    # Detener vigía (mock subprocess.run) y comprobar estado + señal + mensaje
+    def fake_run(cmd, **kwargs):
+        assert cmd == [v.COMMAND, "vigia", "--stop"]
+        pid_file.unlink(missing_ok=True)
+        return subprocess.CompletedProcess(cmd, 0, stdout="detenido\n", stderr="")
+
+    with mock.patch.object(v.subprocess, "run", side_effect=fake_run) as run_mock:
+        backend.toggleVigia()
+        run_mock.assert_called_once()
+    assert backend.vigiaRunning is False
+    assert signals == [True, False]
+    assert "Auto-vigía" in backend.message
+
+    # Refresco periódico vía look() al aparecer/desaparecer vigia.pid externamente
+    pid_file.write_text(f"{os.getpid()}\n")
+    backend.look()
+    assert backend.vigiaRunning is True
+    pid_file.unlink(missing_ok=True)
+    backend.look()
+    assert backend.vigiaRunning is False
+    print("OK · vigiaRunning, toggleVigia y refresco en look() (mock aislado)")
 
 
 def run(home):
@@ -236,8 +379,18 @@ def run(home):
     print("OK · pestañas, mando simulado y un solo guardado durante el arrastre")
     del hud, h, app, e
     test_gpu_and_scale(home)
+    test_vigia(home)
+
+
+class TestPanel(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls._app = v.QGuiApplication.instance() or v.QGuiApplication([])
+
+    def test_panel_end_to_end(self):
+        with tempfile.TemporaryDirectory() as folder:
+            run(Path(folder))
 
 
 if __name__ == "__main__":
-    application = v.QGuiApplication([])
-    with tempfile.TemporaryDirectory() as folder: run(Path(folder))
+    unittest.main()
