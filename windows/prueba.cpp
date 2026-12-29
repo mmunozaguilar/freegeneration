@@ -6,7 +6,7 @@
 
 struct Estado { // compartido entre el motor de mentira y la prueba
     HRESULT initHr; int vivo, arranques, teclaOk, mult, smooth, extrap, perf, adaptive, target, scale, lowlat, pausa;
-    float flow, ui, sharp; wchar_t rotulo[96];
+    float flow, ui, sharp; wchar_t rotulo[96]; wchar_t gpu[128];
 };
 [[maybe_unused]] static Estado* estado() {
     static Estado* e = nullptr;
@@ -32,6 +32,7 @@ X void SetAdaptive(int v) { estado()->adaptive = v; }
 X void SetTargetFps(int v) { estado()->target = v; }
 X void SetSmooth(int v) { estado()->smooth = v && !estado()->extrap; }
 X void SetScale(int v) { estado()->scale = v; }
+X void SetGpu(const wchar_t* s) { lstrcpynW(estado()->gpu, s ? s : L"auto", 128); }
 X void SetPaused(int v) { estado()->pausa = v; }
 X void fgSetLowLatency(int v) { estado()->lowlat = v; }
 X int  fgGetLowLatency() { return estado()->lowlat; }
@@ -66,7 +67,7 @@ static bool tiene(const std::wstring& t, const wchar_t* s) {
 }
 template <class F> static bool espera(F f, int ms = 6000) { for (; ms > 0; ms -= 50) { if (f()) return true; Sleep(50); } return f(); }
 static PROCESS_INFORMATION lanza(std::wstring exe) {
-    STARTUPINFOW s{ sizeof(s) }; PROCESS_INFORMATION p{};
+    STARTUPINFOW s{}; s.cb = sizeof(s); PROCESS_INFORMATION p{};
     CreateProcessW(nullptr, exe.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &s, &p); return p;
 }
 static HWND ventana(const wchar_t* clase) { HWND h = nullptr; espera([&] { return (h = FindWindowW(clase, nullptr)) != nullptr; }); return h; }

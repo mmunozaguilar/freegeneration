@@ -12,12 +12,18 @@ HOME = Path.home()
 PROFILES = Path(os.environ.get("XDG_CONFIG_HOME") or HOME / ".config") / "freegeneration/perfiles"
 CACHE = HOME / ".cache/freegeneration"
 COMMAND = HOME / ".local/bin/freegeneration"
+FUERA = HOME / ".local/lib/freegeneration/fuera"
 LINE = "~/.local/bin/freegeneration %command%"
 VERSION = Path(__file__).resolve().with_name("version")  # lo escribe el instalador; sin él (paquete de la distribución, repositorio) no se buscan versiones
 LATEST = "https://api.github.com/repos/mmunozaguilar/freegeneration/releases/latest"
 FILES = "https://github.com/mmunozaguilar/freegeneration/releases/download/"
 APPIMAGE = "freegeneration-x86_64.AppImage"
-ONLY_AT_START = ("FG_INSIDE", "FG_MANGOHUD")
+ONLY_AT_START = ("FG_INSIDE", "FG_MANGOHUD", "FG_GPU")
+FIXED_GPUS = (
+    {"value": "auto", "label": "Automática (GPU principal)"},
+    {"value": "secundaria", "label": "Secundaria (Dual-GPU offload)"},
+    {"value": "igpu", "label": "Integrada (iGPU)"},
+)
 # Lo que explica cada opción al pasar el ratón, en las dos ventanas. «clave:valor» si cada botón hace algo distinto.
 TIPS = {
     "pestaña": "Cambie de sección con el ratón, el teclado o los botones superiores del mando.",
@@ -46,6 +52,9 @@ TIPS = {
     "FG_SCALE:1": "Agranda la imagen hasta llenar la pantalla con FSR 1, que gasta poco. El juego debe ir sin bordes y a menos resolución que la pantalla. Solo por fuera.",
     "FG_SCALE:2": "Agranda la imagen con FGNet, una red neuronal propia FP16 (MIT): más nítida en movimiento y texto/HUD. El juego debe ir sin bordes y a menos resolución que la pantalla. Solo por fuera.",
     "FG_SCALE:3": "Agranda la imagen con modo Híbrido (FGNet + acumulación temporal reutilizando el flujo óptico y la máscara de HUD): máxima nitidez y menor parpadeo/ghosting. El juego debe ir sin bordes y a menos resolución que la pantalla. Solo por fuera.",
+    "FG_SCALE:4": "Escalado entero (Integer Scaling): agranda la imagen por múltiplos enteros exactos (2x, 3x…) sin difuminar píxeles. Ideal para pixel art y juegos retro, con 0 coste extra de shader. Solo por fuera.",
+    "FG_GPU": "Elige qué GPU calcula los cuadros por fuera (Dual-GPU offload). Automática usa la GPU principal; Secundaria o Integrada descargan la GPU del juego. Vale al volver a abrir el juego. Solo por fuera.",
+    "FG_GPU:inside": "Deshabilitado con «Dentro del juego»: en modo interno siempre interpola la misma GPU del juego. Desactive «Dentro del juego» para elegir otra GPU.",
     "FG_FREESYNC": "Apaga FreeSync en la pantalla mientras se generan cuadros y lo devuelve al acabar. Pruébelo si la pantalla parpadea. Vale desde la próxima vez que se encienda. Solo por fuera.",
     "FG_SHOW_FPS": "Pone arriba a la derecha los fps que salen al monitor, con los generados incluidos. Solo por fuera.",
     "FG_LOG": "Apunta medidas cada segundo en el registro del sistema, para buscar fallos. Déjelo apagado para jugar.",
@@ -291,6 +300,44 @@ def freesync():
     return 0 if (CACHE / "freesync").exists() else 1
 
 
+def normalize_gpu(value):
+    """Normaliza FG_GPU sin saltos de línea; vacío vuelve a «auto»."""
+    s = re.sub(r"[\r\n]+", "", str(value if value is not None else "")).strip()
+    if not s: return "auto"
+    low = s.lower()
+    if low == "auto": return "auto"
+    if low in ("igpu", "integrada"): return "igpu"
+    if low in ("secundaria", "secondary", "offload"): return "secundaria"
+    return s
+
+
+def parse_gpus_output(text):
+    """Convierte la salida de «fuera --gpus» («0: [dGPU] Nombre») en entradas del selector."""
+    gpus = []
+    for line in (text or "").splitlines():
+        m = re.match(r"^\s*(\d+)\s*:\s*(?:\[([^\]]+)\]\s*)?(.+?)\s*$", line)
+        if not m: continue
+        idx, kind, name = m.group(1), (m.group(2) or "").strip(), m.group(3).strip()
+        label = f"{idx} · {name} ({kind})" if kind else f"{idx} · {name}"
+        gpus.append({"value": idx, "label": label})
+    return gpus
+
+
+def detect_gpus(fuera_bin=None, timeout=2.0):
+    """Opciones fijas + GPUs concretas de «fuera --gpus» (una vez al abrir, timeout corto y fallback seguro)."""
+    items = [dict(g) for g in FIXED_GPUS]
+    binary = Path(fuera_bin) if fuera_bin is not None else FUERA
+    if not (binary.is_file() and os.access(binary, os.X_OK)):
+        return items
+    try:
+        r = subprocess.run([str(binary), "--gpus"], capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=timeout)
+    except (OSError, subprocess.SubprocessError):
+        return items
+    if r.returncode == 0:
+        items.extend(parse_gpus_output(r.stdout))
+    return items
+
+
 _last_proc_scan = 0.0
 
 def running(force=False):
@@ -477,15 +524,16 @@ class Measurements:
 
 class Backend(QObject):
     changed = pyqtSignal()  # perfil o juego elegido
+    gpusChanged = pyqtSignal()
     listed = pyqtSignal()
     told = pyqtSignal()     # mensaje y estado del juego abierto
     found = pyqtSignal(str) # versión nueva; llega de otro hilo
     updated = pyqtSignal(str)  # por qué no se pudo actualizar, o «»; llega de otro hilo
 
-    def __init__(self, steam=HOME / ".local/share/Steam", extra=True, screens=None, hud=False):
+    def __init__(self, steam=HOME / ".local/share/Steam", extra=True, screens=None, hud=False, gpus=None):
         super().__init__()
         self.key, self.p, self._message, self._live, self._hz, self._window_hz, self._selected_screen, self.index = "", {}, "", {}, 0, 0, 0, -1
-        self._paused, self._log_touched = False, False
+        self._paused, self._log_touched, self._custom_gpu = False, False, ""
         self.measurements = Measurements()
         self._manual = {}
         self._new, self._updating = "", False
@@ -497,13 +545,17 @@ class Backend(QObject):
         self.sources = {k: "steam" for k in games}
         names = {k: name for k, (name, _, _) in games.items()}
         covers = {}
-        if extra and not Path(steam).resolve().is_relative_to(tempfile.gettempdir()):  # en una carpeta temporal de pruebas no se listan los emuladores del host
+        in_temp = Path(steam).resolve().is_relative_to(tempfile.gettempdir())
+        if extra and not in_temp:  # en una carpeta temporal de pruebas no se listan los emuladores del host
             for source, found in (("heroic", heroic_games()), ("lutris", lutris_games()), ("emulador", emulator_games())):
                 for k, (name, _, where, cover) in found.items():
                     if k in names: continue  # ya está, como en un perfil
                     names[k] = name; self.sources[k] = source
                     if where: self.dirs[k] = where
                     if cover: covers[k] = cover
+        if gpus is not None: self._gpus = [dict(g) for g in gpus]
+        elif extra and not in_temp: self._gpus = detect_gpus()
+        else: self._gpus = [dict(g) for g in FIXED_GPUS]
         if PROFILES.is_dir():
             for f in PROFILES.iterdir():
                 if not f.name.startswith("."): names.setdefault(f.name, f.name); self.sources.setdefault(f.name, "perfil")
@@ -625,7 +677,7 @@ class Backend(QObject):
 
     def read(self, notify=True):
         self._disk = p = load(self.key)
-        aliases = {"true": 1, "false": 0, "solo": 1, "no": 0, "rapido": 1, "rápido": 1, "calidad": 2, "fgnet": 2, "maximo": 3, "máximo": 3, "hibrido": 3, "híbrido": 3}
+        aliases = {"true": 1, "false": 0, "solo": 1, "no": 0, "rapido": 1, "rápido": 1, "calidad": 2, "fgnet": 2, "maximo": 3, "máximo": 3, "hibrido": 3, "híbrido": 3, "entero": 4, "integer": 4}
         def number(name, default, low, high, words=()):
             raw = p.get(name)
             if raw is None: return default
@@ -639,7 +691,9 @@ class Backend(QObject):
                   "FG_SMOOTH": int(number("FG_SMOOTH", 0, 0, 1, ("true", "false"))), "FG_LOW_LATENCY": int(number("FG_LOW_LATENCY", 0, 0, 1, ("true", "false"))),
                   "FG_EXTRAPOLATE": int(number("FG_EXTRAPOLATE", 0, 0, 1, ("true", "false"))),
                   "FG_FLOW_SCALE": number("FG_FLOW_SCALE", 0.5, 0.25, 1), "FG_UI_THRESHOLD": number("FG_UI_THRESHOLD", 0.5, 0, 1), "FG_SHARPEN": round(number("FG_SHARPEN", 0.0, 0, 1), 2),
-                  "FG_SCALE": int(number("FG_SCALE", 0, 0, 3, ("no", "rapido", "rápido", "calidad", "fgnet", "maximo", "máximo", "hibrido", "híbrido"))), "FG_MANGOHUD": int(number("FG_MANGOHUD", 0, 0, 1, ("true", "false"))), "FG_FREESYNC": int(number("FG_FREESYNC", freesync(), 0, 1, ("true", "false"))),
+                  "FG_SCALE": int(number("FG_SCALE", 0, 0, 4, ("no", "rapido", "rápido", "calidad", "fgnet", "maximo", "máximo", "hibrido", "híbrido", "entero", "integer"))),
+                  "FG_GPU": normalize_gpu(p.get("FG_GPU")),
+                  "FG_MANGOHUD": int(number("FG_MANGOHUD", 0, 0, 1, ("true", "false"))), "FG_FREESYNC": int(number("FG_FREESYNC", freesync(), 0, 1, ("true", "false"))),
                   "FG_LOG": int(number("FG_LOG", 0, 0, 1, ("true", "false")))}
         self._fps = self.p["FG_MANGOHUD"]  # sin tocarlo va con MangoHud, que también se enciende con MANGOHUD=1 en Steam: con el juego abierto manda lo que puso el lanzador
         if running() == self.key:
@@ -649,12 +703,28 @@ class Backend(QObject):
         if self.p["FG_EXTRAPOLATE"]: self.p["FG_SMOOTH"] = 0 # el motor ignora Suavizar con Extrapolación
         self._log_touched = False
         self._baseline = self.p.copy()
+        self._sync_custom_gpu()
         if notify: self.changed.emit()
+
+    def _sync_custom_gpu(self):
+        cur = self.p.get("FG_GPU", "auto")
+        custom = cur if cur and not any(g["value"] == cur for g in self._gpus) else ""
+        if custom != self._custom_gpu:
+            self._custom_gpu = custom
+            self.gpusChanged.emit()
+
+    @pyqtSlot(str)
+    def setGpu(self, value):
+        self.set("FG_GPU", value)
 
     @pyqtSlot(str, float)
     def set(self, name, value):
         if not self.key: return
-        value = round(value, 2) if name in ("FG_FLOW_SCALE", "FG_UI_THRESHOLD", "FG_SHARPEN") else int(value)
+        if name == "FG_GPU": value = normalize_gpu(value)
+        elif name in ("FG_FLOW_SCALE", "FG_UI_THRESHOLD", "FG_SHARPEN"): value = round(float(value), 2)
+        else:
+            value = int(value)
+            if name == "FG_SCALE": value = min(max(value, 0), 4)
         if name == "FG_SMOOTH" and value and self.p.get("FG_EXTRAPOLATE"): return  # Extrapolación la anula
         if self.p.get(name, value) == value:
             if name == "FG_EXTRAPOLATE" and value and self.p.get("FG_SMOOTH"):
@@ -664,9 +734,11 @@ class Backend(QObject):
         if name == "FG_EXTRAPOLATE" and value: self.p["FG_SMOOTH"] = 0
         if name == "FG_MANGOHUD" and "FG_SHOW_FPS" not in load(self.key): self.p["FG_SHOW_FPS"] = self._fps = value
         if name == "FG_LOG": self._log_touched = True
-        if running() == self.key and (name == "FG_MANGOHUD" or name == "FG_FPS_LIMIT" and not self.p["FG_INSIDE"]):
-            self.say("Guardado. " + ("MangoHud" if name == "FG_MANGOHUD" else "El límite por fuera") + " se aplica al volver a abrir el juego.")
+        if running() == self.key and (name in ("FG_MANGOHUD", "FG_GPU") or name == "FG_FPS_LIMIT" and not self.p["FG_INSIDE"]):
+            what = {"FG_MANGOHUD": "MangoHud", "FG_GPU": "La GPU para interpolar"}.get(name, "El límite por fuera")
+            self.say(f"Guardado. {what} se aplica al volver a abrir el juego.")
         self.changed.emit(); self.timer.start()
+        if name == "FG_GPU": self._sync_custom_gpu()
 
     def values(self): return {k: "auto" if k == "FG_TARGET_FPS" and not v else str(v) for k, v in self.p.items()}
 
@@ -714,7 +786,7 @@ class Backend(QObject):
             except OSError: live = ""
             if "FG_SHARPEN=" not in live: send.pop("FG_SHARPEN", None)
         r = subprocess.run([COMMAND], env=env | send, capture_output=True, text=True)
-        self.say(f"{done} y aplicado. Dentro o por fuera, MangoHud y el límite por fuera cambian al volver a abrir el juego." if r.returncode == 0
+        self.say(f"{done} y aplicado. Dentro o por fuera, la GPU, MangoHud y el límite por fuera cambian al volver a abrir el juego." if r.returncode == 0
                  else f"{done}, pero no se aplicó al juego abierto: {r.stderr.strip()}")
 
     @pyqtSlot()
@@ -817,6 +889,13 @@ class Backend(QObject):
 
     @pyqtProperty(bool, notify=told)
     def updating(self): return self._updating
+
+    @pyqtProperty("QVariantList", notify=gpusChanged)
+    def gpus(self):
+        items = list(self._gpus)
+        if self._custom_gpu:
+            items.append({"value": self._custom_gpu, "label": f"Personalizada ({self._custom_gpu})"})
+        return items
 
     @pyqtProperty("QVariantList", notify=changed)
     def screens(self): return self._screens

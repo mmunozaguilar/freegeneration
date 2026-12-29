@@ -208,6 +208,7 @@ public:
     ID3D11Texture2D* run(bool applyRcas) {
         if (!ready_) return nullptr;
         const UINT gxIn = (inW_ + 15u) / 16u, gyIn = (inH_ + 15u) / 16u;
+        const UINT gxIn8 = (inW_ + 7u) / 8u, gyIn8 = (inH_ + 7u) / 8u;
         const UINT gxOut = (viewW_ + 15u) / 16u, gyOut = (viewH_ + 15u) / 16u;
 
         updateCB();
@@ -222,7 +223,7 @@ public:
             ctx->CSSetShader(csP1.Get(), nullptr, 0);
             ctx->Dispatch(gxIn, gyIn, 1);
         }
-        // Pass 2: featA[0..3] -> featB[0..3]
+        // Pass 2: featA[0..3] -> featB[0..3] (8x8 + tile LDS 10x10)
         {
             unbind();
             ID3D11ShaderResourceView* s[4] = { featA[0].s.Get(), featA[1].s.Get(), featA[2].s.Get(), featA[3].s.Get() };
@@ -230,9 +231,9 @@ public:
             ctx->CSSetShaderResources(0, 4, s);
             ctx->CSSetUnorderedAccessViews(0, 4, u, nullptr);
             ctx->CSSetShader(csP2.Get(), nullptr, 0);
-            ctx->Dispatch(gxIn, gyIn, 1);
+            ctx->Dispatch(gxIn8, gyIn8, 1);
         }
-        // Pass 3: featB[0..3] -> featA[0..3]
+        // Pass 3: featB[0..3] -> featA[0..3] (8x8 + tile LDS 10x10)
         {
             unbind();
             ID3D11ShaderResourceView* s[4] = { featB[0].s.Get(), featB[1].s.Get(), featB[2].s.Get(), featB[3].s.Get() };
@@ -240,7 +241,7 @@ public:
             ctx->CSSetShaderResources(0, 4, s);
             ctx->CSSetUnorderedAccessViews(0, 4, u, nullptr);
             ctx->CSSetShader(csP3.Get(), nullptr, 0);
-            ctx->Dispatch(gxIn, gyIn, 1);
+            ctx->Dispatch(gxIn8, gyIn8, 1);
         }
         // Pass 4: featA[0..3] + tSrc(t4) -> outBase (2x) o y2x (no-2x)
         {

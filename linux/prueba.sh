@@ -19,7 +19,7 @@ l FG_UI_Threshold=0,8 ./freegeneration; es mezcla "$(ahora)" "FG_MULTIPLIER=3 FG
 l FG_multiplier=4 ./freegeneration; es mayúsculas "$(ahora)" "FG_MULTIPLIER=4 FG_PERFORMANCE=1 FG_UI_THRESHOLD=0.8"
 l ./freegeneration 2; es corto "$(ahora)" "FG_MULTIPLIER=2 FG_PERFORMANCE=1 FG_UI_THRESHOLD=0.8"
 l ./freegeneration > "$t/o"; es enseña "$(tail -n1 "$t/o")" "Ahora: FG_PERFORMANCE=1 FG_UI_THRESHOLD=0.8 FG_MULTIPLIER=2"
-for v in FG_Multiplier=7 FG_Multiplier=1.5 FG_Multiplier= FG_Performance=2 FG_Smooth=2 FG_Flow_Scale=0.1 FG_Flow_Scale=1.1 FG_UI_Threshold=x FG_Target_FPS=1001 FG_Target_FPS=-5 FG_Multiplicador=2 FG_Scale=9 FG_Scale= FG_GPU=; do
+for v in FG_Multiplier=7 FG_Multiplier=1.5 FG_Multiplier= FG_Performance=2 FG_Smooth=2 FG_Flow_Scale=0.1 FG_Flow_Scale=1.1 FG_UI_Threshold=x FG_Target_FPS=1001 FG_Target_FPS=-5 FG_Multiplicador=2 FG_Scale=5 FG_Scale=9 FG_Scale= FG_Crop_Top=257 FG_Crop_Top=-1 FG_Crop_Top=abc FG_Crop_Top= FG_GPU=; do
   l "$v" ./freegeneration; es "rechaza $v" "$r $(ahora)" "2 FG_MULTIPLIER=2 FG_PERFORMANCE=1 FG_UI_THRESHOLD=0.8"
 done
 l ./freegeneration true; es "juego nuevo, de serie" "$(ahora)" ""
@@ -28,7 +28,8 @@ l ./freegeneration FG_Log=1 > "$t/o"; es "ajuste como argumento" "$(ahora) $(tes
 es "ajuste como argumento no crea perfil" "$(ls "$t/.config/freegeneration/perfiles" 2>/dev/null | grep -c 'FG_LOG')" 0
 l env -u FOO ./freegeneration sh -c 'echo "${FREEGENERATION_CLAVE:-vacio}"' > "$t/o"; es "exporta FREEGENERATION_CLAVE" "$(cat "$t/o")" "sh"
 rm -f "$F"
-for v in no=0 rapido=1 Rápido=1 calidad=2 fgnet=2 maximo=3 máximo=3 hibrido=3 híbrido=3 2=2 3=3; do l "FG_Scale=${v%=*}" ./freegeneration; es "FG_Scale ${v%=*}" "$(ahora)" "FG_SCALE=${v#*=}"; done; l ./freegeneration true
+for v in no=0 rapido=1 Rápido=1 calidad=2 fgnet=2 maximo=3 máximo=3 hibrido=3 híbrido=3 entero=4 integer=4 2=2 3=3 4=4; do l "FG_Scale=${v%=*}" ./freegeneration; es "FG_Scale ${v%=*}" "$(ahora)" "FG_SCALE=${v#*=}"; done; l ./freegeneration true
+for v in auto=auto no=0 0=0 48=48 256=256; do l "FG_Crop_Top=${v%=*}" ./freegeneration; es "FG_Crop_Top ${v%=*}" "$(ahora)" "FG_CROP_TOP=${v#*=}"; done; l ./freegeneration true
 l ./freegeneration > "$t/o"; es "enseña de serie" "$(tail -n1 "$t/o")" "Ahora: todo de serie"
 rm -f "$t/avisos"; l FG_Multiplier=9 FG_Perf=true FG_Flow_Scale=.5 ./freegeneration echo 'dos  espacios' > "$t/o"
 sleep 0.2; es "con errata, el juego abre" "$r $(cat "$t/o") $(ahora)" "0 dos  espacios FG_FLOW_SCALE=.5 FG_PERFORMANCE=1"; es avisa "$(grep -c FG_Multiplier=9 "$t/avisos")" 1
@@ -274,6 +275,8 @@ for inside in (0, 1):  # RCAS disponible en ambos modos
     lost, more_seen = explained(win, s[0]); more.close(); QTest.qWait(400); assert not lost and "FG_SHARPEN" in more_seen, (lost, more_seen); seen |= more_seen
 lost, more_seen = explained(win); assert not lost, lost; seen |= more_seen
 more.open(); QTest.qWait(400); lost, more_seen = explained(win, more.property("contentItem")); more.close(); QTest.qWait(400)
+seen |= more_seen; assert not lost, lost
+b.set("FG_INSIDE", 0); more.open(); QTest.qWait(400); lost, more_seen = explained(win, more.property("contentItem")); more.close(); QTest.qWait(400)
 seen |= more_seen; assert not lost, lost; assert set(v.TIPS) - seen <= {"limitar", "pantalla", "actualizar"}, set(v.TIPS) - seen  # solo salen a veces: con un límite que no cuadra, con varias pantallas y con versión nueva
 del hud_engine, hud, found
 b.forget()
@@ -475,6 +478,56 @@ int main() {
     assert(a.set("FG_MULTIPLIER", "6") && a.mult == 6 && a.set("FG_MULTIPLIER", "3") && a.mult == 3);
     assert(!a.set("FG_MULTIPLIER", "7") && !a.set("FG_MULTIPLIER", "2x") && !a.set("FG_MULTIPLIER", "nan") && !a.set("FG_NADA", "1") && !a.set("FG_FLOW_SCALE", "") && a.mult == 3);
     assert(a.set("FG_TARGET_FPS", "auto") && a.target == 0);
+    assert(a.set("FG_SCALE", "4") && a.scale == 4 && !a.set("FG_SCALE", "5") && a.scale == 4);
+    assert(a.cropTop == -1 && a.set("FG_CROP_TOP", "48") && a.cropTop == 48 && a.set("FG_CROP_TOP", "0") && a.cropTop == 0);
+    assert(a.set("FG_CROP_TOP", "auto") && a.cropTop == -1 && !a.set("FG_CROP_TOP", "257") && !a.set("FG_CROP_TOP", "-1") && !a.set("FG_CROP_TOP", "x") && a.cropTop == -1);
+    // Recorte de área cliente (SPA_META_VideoCrop, client_geometry de KWin, FG_CROP_TOP)
+    {
+        // V Rising: 1280x720 en ventana con barra KWin +48 px -> 1280x768 capturados
+        const auto c1 = computeClientCrop(1280, 768, false, 0, 0, 0, 0, true, 100, 100, 1280, 768, 100, 148, 1280, 720, -1, 1.0);
+        assert(c1.x == 0 && c1.y == 48 && c1.w == 1280 && c1.h == 720);
+        // Con bordes laterales + barra superior
+        const auto c2 = computeClientCrop(1284, 770, false, 0, 0, 0, 0, true, 10, 20, 1284, 770, 12, 68, 1280, 720, -1, 1.0);
+        assert(c2.x == 2 && c2.y == 48 && c2.w == 1280 && c2.h == 720);
+        // HiDPI 1.5x: lógico 853x512, cliente lógico (0, 32, 853, 480), captura física 1280x768
+        const auto c3 = computeClientCrop(1280, 768, false, 0, 0, 0, 0, true, 0, 0, 853, 512, 0, 32, 853, 480, -1, 1.5);
+        assert(c3.x == 0 && c3.y == 48 && c3.w == 1280 && c3.h == 720);
+        // Sin decoración (borderless/fullscreen): no recorta nada
+        const auto c4 = computeClientCrop(1280, 720, false, 0, 0, 0, 0, true, 0, 0, 1280, 720, 0, 0, 1280, 720, -1, 1.0);
+        assert(c4.x == 0 && c4.y == 0 && c4.w == 1280 && c4.h == 720);
+        // Anti doble recorte: si PipeWire ya entregó solo el cliente (1280x720) aunque win=1280x768
+        const auto c5 = computeClientCrop(1280, 720, false, 0, 0, 0, 0, true, 100, 100, 1280, 768, 100, 148, 1280, 720, -1, 1.0);
+        assert(c5.x == 0 && c5.y == 0 && c5.w == 1280 && c5.h == 720);
+        // SPA_META_VideoCrop (buffer con padding) + client_geometry
+        const auto c6 = computeClientCrop(1280, 784, true, 0, 0, 1280, 768, true, 100, 100, 1280, 768, 100, 148, 1280, 720, -1, 1.0);
+        assert(c6.x == 0 && c6.y == 48 && c6.w == 1280 && c6.h == 720);
+        // SPA_META_VideoCrop ya recortado al cliente: no vuelve a recortar
+        const auto c7 = computeClientCrop(1280, 768, true, 0, 48, 1280, 720, true, 100, 100, 1280, 768, 100, 148, 1280, 720, -1, 1.0);
+        assert(c7.x == 0 && c7.y == 48 && c7.w == 1280 && c7.h == 720);
+        // FG_CROP_TOP=0 desactiva recorte de barra pero respeta SPA_META_VideoCrop
+        const auto c8 = computeClientCrop(1280, 784, true, 0, 0, 1280, 768, true, 100, 100, 1280, 768, 100, 148, 1280, 720, 0, 1.0);
+        assert(c8.x == 0 && c8.y == 0 && c8.w == 1280 && c8.h == 768);
+        // FG_CROP_TOP explícito sin client_geometry (p.ej. modo portal) y clamp en ventana pequeña
+        const auto c9 = computeClientCrop(1280, 768, false, 0, 0, 0, 0, false, 0, 0, 0, 0, 0, 0, 0, 0, 48, 1.0);
+        assert(c9.x == 0 && c9.y == 48 && c9.w == 1280 && c9.h == 720);
+        const auto c10 = computeClientCrop(320, 240, false, 0, 0, 0, 0, false, 0, 0, 0, 0, 0, 0, 0, 0, 256, 1.0);
+        assert(c10.x == 0 && c10.y == 176 && c10.w == 320 && c10.h == 64);
+    }
+    // Integer Scaling (FG_Scale=4 / entero)
+    {
+        const auto s1 = computeIntegerScale(1280, 720, 2560, 1440);
+        assert(s1.k == 2 && s1.upW == 2560 && s1.upH == 1440 && s1.offX == 0 && s1.offY == 0);
+        const auto s2 = computeIntegerScale(640, 360, 2560, 1440);
+        assert(s2.k == 4 && s2.upW == 2560 && s2.upH == 1440 && s2.offX == 0 && s2.offY == 0);
+        const auto s3 = computeIntegerScale(320, 240, 2560, 1440);
+        assert(s3.k == 6 && s3.upW == 1920 && s3.upH == 1440 && s3.offX == 320 && s3.offY == 0);
+        const auto s4 = computeIntegerScale(800, 600, 2560, 1440);
+        assert(s4.k == 2 && s4.upW == 1600 && s4.upH == 1200 && s4.offX == 480 && s4.offY == 120);
+        const auto s5 = computeIntegerScale(1600, 900, 2560, 1440);
+        assert(s5.k == 1 && s5.upW == 1600 && s5.upH == 900 && s5.offX == 480 && s5.offY == 270);
+        const auto s6 = computeIntegerScale(1920, 1080, 2560, 1440);
+        assert(s6.k == 1 && s6.upW == 1920 && s6.upH == 1080 && s6.offX == 320 && s6.offY == 180);
+    }
     assert(adaptiveMultiplier(1.9, 2) == 2 && adaptiveMultiplier(1.9, 1) == 1 && adaptiveMultiplier(1.8, 2) == 1); // el margen que evita el baile
     FrameMean f; f.add(33); int m = 1, n = 1; while (m < 2) { m = adaptiveMultiplier(f.add(50) / 25, m); n++; } assert(n < 20); // un primer cuadro raro se olvida pronto
     for (int from = 1; from <= 6; from++) {

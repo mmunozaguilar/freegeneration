@@ -78,7 +78,15 @@ static void portalCloseSession();
 
 struct Output { wl_output* h; int x = 0, y = 0, w = 0, hh = 0, physW = 0, physH = 0, rot = 0; std::string name; };
 static std::deque<Output> outputs;
-struct Window { std::string uuid, title; org_kde_plasma_window* h; uint32_t state = 0, pid = 0; int x = 0, y = 0, w = 0, hh = 0; bool ready = false, gone = false; };
+struct Window {
+    std::string uuid, title;
+    org_kde_plasma_window* h;
+    uint32_t state = 0, pid = 0;
+    int x = 0, y = 0, w = 0, hh = 0;
+    int cx = 0, cy = 0, cw = 0, ch = 0;
+    bool hasClient = false;
+    bool ready = false, gone = false;
+};
 static std::deque<Window> windows;
 static Window* target;
 static void targetChanged();
@@ -103,7 +111,7 @@ static const org_kde_plasma_window_listener winL = [] {
     org_kde_plasma_window_listener l{};
 #define SKIP(name, ...) l.name = [](void*, org_kde_plasma_window*, ##__VA_ARGS__) {}
     SKIP(app_id_changed, const char*); SKIP(virtual_desktop_changed, int32_t); SKIP(themed_icon_name_changed, const char*);
-    SKIP(parent_window, org_kde_plasma_window*); SKIP(client_geometry, int32_t, int32_t, uint32_t, uint32_t); SKIP(icon_changed);
+    SKIP(parent_window, org_kde_plasma_window*); SKIP(icon_changed);
     SKIP(virtual_desktop_entered, const char*); SKIP(virtual_desktop_left, const char*); SKIP(application_menu, const char*, const char*);
     SKIP(activity_entered, const char*); SKIP(activity_left, const char*); SKIP(resource_name_changed, const char*);
 #undef SKIP
@@ -113,6 +121,10 @@ static const org_kde_plasma_window_listener winL = [] {
     l.initial_state = [](void* d, org_kde_plasma_window*) { ((Window*)d)->ready = true; };
     l.geometry = [](void* d, org_kde_plasma_window*, int32_t x, int32_t y, uint32_t w, uint32_t h) {
         auto o = (Window*)d; o->x = x; o->y = y; o->w = w; o->hh = h; if (o == target) targetChanged();
+    };
+    l.client_geometry = [](void* d, org_kde_plasma_window*, int32_t x, int32_t y, uint32_t w, uint32_t h) {
+        auto o = (Window*)d; o->cx = x; o->cy = y; o->cw = (int)w; o->ch = (int)h; o->hasClient = (w > 0 && h > 0);
+        if (o == target) targetChanged();
     };
     l.unmapped = [](void* d, org_kde_plasma_window*) { auto w = (Window*)d; w->gone = true; w->state = 0; if (w == target) exit(0); };
     return l;
@@ -181,17 +193,28 @@ static org_kde_plasma_surface* plasmaSurf;
 static wp_viewport* view;
 static wp_tearing_control_v1* tearingCtrl;
 static Output* home;
-static int homeW, homeH;
-static int layerW, layerH; // la ventana o, si se agranda, toda la pantalla
+static int homeW, homeH, homeCW, homeCH;
+static bool clientPlaced;
+static int cropOffLogX, cropOffLogY;
+static int layerW, layerH; // la ventana (o su área cliente) o, si se agranda, toda la pantalla
 static int scaleUsed;      // FG_Scale con el que se hizo la capa
+static int cropTopUsed;    // FG_CROP_TOP con el que se hizo la capa / ip
 static bool scaled;
 static bool configured;
+static uint32_t capW, capH; // dimensiones completas del búfer DMA-BUF capturado
+static CropRect crop;       // región cliente dentro del DMA-BUF (W = crop.w, H = crop.h)
 static uint32_t W, H;
 static float flowScale; // con la que se creó ip
-static uint32_t pendingW, pendingH;
+static uint32_t pendingW, pendingH; // dimensiones crudas pendientes en modo portal
 static bool restarting;
 static int xdgCfgW, xdgCfgH;
 static VkSurfaceKHR vkSurf;
+
+static double outputScale(const Output* o) {
+    if (!o || o->w <= 0) return 1.0;
+    const int outW = (o->rot & 1) ? o->physH : o->physW;
+    return outW > 0 ? double(outW) / double(o->w) : 1.0;
+}
 
 static void arm(spa_source* t, int64_t inNs) {
     inNs = std::max<int64_t>(inNs, 1);
@@ -201,8 +224,10 @@ static void arm(spa_source* t, int64_t inNs) {
 
 static void place() {
     if (!target || !home) return; // no hay ventana KDE
-    if (plasmaSurf) org_kde_plasma_surface_set_position(plasmaSurf, scaled ? home->x : target->x, scaled ? home->y : target->y);
-    else if (layer && !scaled) zwlr_layer_surface_v1_set_margin(layer, target->y - home->y, 0, 0, target->x - home->x);
+    const int px = scaled ? home->x : (clientPlaced ? target->cx : target->x + cropOffLogX);
+    const int py = scaled ? home->y : (clientPlaced ? target->cy : target->y + cropOffLogY);
+    if (plasmaSurf) org_kde_plasma_surface_set_position(plasmaSurf, px, py);
+    else if (layer && !scaled) zwlr_layer_surface_v1_set_margin(layer, py - home->y, 0, 0, px - home->x);
 }
 
 static void applyTearing(bool asyncHint) {
@@ -256,7 +281,15 @@ static void makePortalOverlay() {
     if (!home && !outputs.empty()) home = &outputs.front();
     homeW = W; homeH = H;
     scaleUsed = settings().scale;
-    scaled = scaleUsed && home && home->w > 0 && home->hh > 0 && std::min(home->w / (double)W, home->hh / (double)H) > 1.01;
+    cropTopUsed = settings().cropTop;
+    if (scaleUsed && home && home->w > 0 && home->hh > 0) {
+        const int outW = (home->rot & 1) ? home->physH : home->physW;
+        const int outH = (home->rot & 1) ? home->physW : home->physH;
+        const int monW = outW > 0 ? outW : home->w;
+        const int monH = outH > 0 ? outH : home->hh;
+        if (scaleUsed == 4) scaled = (monW / int(W) >= 2 && monH / int(H) >= 2);
+        else scaled = std::min(monW / (double)W, monH / (double)H) > 1.01;
+    } else scaled = false;
     layerW = scaled ? home->w : (home && home->w > 0 && home->w < (int)W ? home->w : (int)W);
     layerH = scaled ? home->hh : (home && home->hh > 0 && home->hh < (int)H ? home->hh : (int)H);
     surf = wl_compositor_create_surface(comp);
@@ -306,9 +339,27 @@ static void makeLayer() {
     home = outputOf(*target);
     if (!home) die("la ventana no está en ninguna pantalla");
     homeW = target->w; homeH = target->hh;
+    homeCW = target->cw; homeCH = target->ch;
     scaleUsed = settings().scale;
-    scaled = scaleUsed && target->w > 0 && target->hh > 0 && std::min(home->w / (double)target->w, home->hh / (double)target->hh) > 1.01;
-    layerW = scaled ? home->w : homeW; layerH = scaled ? home->hh : homeH;
+    cropTopUsed = settings().cropTop;
+    cropOffLogX = cropOffLogY = 0;
+    const bool hasClientRect = target->hasClient && target->cw >= 64 && target->ch >= 64 &&
+        target->cx >= target->x && target->cy >= target->y &&
+        (target->cx - target->x) + target->cw <= target->w &&
+        (target->cy - target->y) + target->ch <= target->hh;
+    const bool useClientGeo = hasClientRect && cropTopUsed < 0 && (target->cw < target->w || target->ch < target->hh);
+    int effW = useClientGeo ? target->cw : target->w;
+    int effH = useClientGeo ? target->ch : target->hh;
+    if (!useClientGeo && cropTopUsed > 0) {
+        const double sc = std::max(0.5, outputScale(home));
+        const int estTop = std::max(0, int(std::lround(cropTopUsed / sc)));
+        if (target->hh > estTop + 64) { effH = target->hh - estTop; cropOffLogY = estTop; }
+    }
+    if (scaleUsed == 4) scaled = effW > 0 && effH > 0 && std::min(home->w / effW, home->hh / effH) >= 2;
+    else scaled = scaleUsed && effW > 0 && effH > 0 && std::min(home->w / (double)effW, home->hh / (double)effH) > 1.01;
+    clientPlaced = !scaled && useClientGeo;
+    if (scaled) { cropOffLogX = cropOffLogY = 0; }
+    layerW = scaled ? home->w : effW; layerH = scaled ? home->hh : effH;
     surf = wl_compositor_create_surface(comp);
     if (plasma && xdgBase) {
         // Aviso crítico: KWin lo pone sobre el juego a pantalla completa y bajo los indicadores del sistema (volumen, brillo). La capa OVERLAY los tapa.
@@ -345,9 +396,56 @@ static void makeLayer() {
     while (!configured) if (wl_display_roundtrip(dpy) < 0) die("KWin rechazó la capa");
 }
 
+// Ajusta el tamaño/posición lógica de la capa en KWin tras conocer el recorte real (SPA_META_VideoCrop / client_geometry / FG_CROP_TOP).
+static void syncOverlayForCrop() {
+    if (portalMode || !surf || !target || !home || !capW || !capH) return;
+    const int outW = (home->rot & 1) ? home->physH : home->physW;
+    const int outH = (home->rot & 1) ? home->physW : home->physH;
+    const int monW = outW > 0 ? outW : home->w;
+    const int monH = outH > 0 ? outH : home->hh;
+    bool changed = false;
+    if (!scaled && scaleUsed && monW > 0 && monH > 0) {
+        const bool nowScaled = (scaleUsed == 4)
+            ? (monW / int(W) >= 2 && monH / int(H) >= 2)
+            : (std::min(monW / double(W), monH / double(H)) > 1.01);
+        if (nowScaled) {
+            scaled = true; clientPlaced = false; cropOffLogX = cropOffLogY = 0;
+            layerW = home->w; layerH = home->hh;
+            changed = true;
+        }
+    }
+    if (!scaled) {
+        const bool cropped = (crop.x != 0 || crop.y != 0 || crop.w != capW || crop.h != capH);
+        int newW = layerW, newH = layerH, newOffX = cropOffLogX, newOffY = cropOffLogY;
+        bool newClientPlaced = clientPlaced;
+        if (cropped && !clientPlaced) {
+            newOffX = int(std::lround(crop.x * (double(target->w) / double(capW))));
+            newOffY = int(std::lround(crop.y * (double(target->hh) / double(capH))));
+            newW = std::max(1, int(std::lround(crop.w * (double(target->w) / double(capW)))));
+            newH = std::max(1, int(std::lround(crop.h * (double(target->hh) / double(capH)))));
+        } else if (!cropped && clientPlaced && cropTopUsed == 0) {
+            newClientPlaced = false; newOffX = newOffY = 0;
+            newW = target->w; newH = target->hh;
+        }
+        if (newW != layerW || newH != layerH || newOffX != cropOffLogX || newOffY != cropOffLogY || newClientPlaced != clientPlaced) {
+            clientPlaced = newClientPlaced;
+            cropOffLogX = newOffX; cropOffLogY = newOffY;
+            layerW = newW; layerH = newH;
+            changed = true;
+        }
+    }
+    if (changed) {
+        if (layer) zwlr_layer_surface_v1_set_size(layer, layerW, layerH);
+        if (view) wp_viewport_set_destination(view, layerW, layerH);
+        place();
+        wl_surface_commit(surf);
+    }
+}
+
 // ---------------------------------------------------------------- Vulkan
 
 static bool float16; // lo piden FGNet v2 y FGHíbrido
+static bool famHasGraphics; // la cola soporta VK_QUEUE_GRAPHICS_BIT (requerido por vkCmdBlitImage para FG_Scale=4)
 static uint32_t gpuVendor, gpuDevice;
 static VkInstance inst; static VkPhysicalDevice pd; static VkDevice dev; static VkQueue queue; static uint32_t fam;
 static DevFns f; static VkPhysicalDeviceMemoryProperties mp;
@@ -494,11 +592,18 @@ static void initVulkan() {
     vkGetPhysicalDeviceMemoryProperties(pd, &mp);
     vkGetPhysicalDeviceQueueFamilyProperties(pd, &n, nullptr);
     std::vector<VkQueueFamilyProperties> q(n); vkGetPhysicalDeviceQueueFamilyProperties(pd, &n, q.data());
-    fam = ~0u; // mejor una cola solo de cómputo: no espera a lo que dibuja el juego
+    const bool wantGraphics = (settings().scale == 4);
+    fam = ~0u; // mejor una cola solo de cómputo: no espera a lo que dibuja el juego (salvo FG_Scale=4 que usa vkCmdBlitImage)
+    if (wantGraphics) {
+        for (uint32_t i = 0; i < n && fam == ~0u; i++)
+            if ((q[i].queueFlags & (VK_QUEUE_COMPUTE_BIT | VK_QUEUE_GRAPHICS_BIT)) == (VK_QUEUE_COMPUTE_BIT | VK_QUEUE_GRAPHICS_BIT) &&
+                vkGetPhysicalDeviceWaylandPresentationSupportKHR(pd, i, dpy)) fam = i;
+    }
     for (VkQueueFlags avoid : { (VkQueueFlags)VK_QUEUE_GRAPHICS_BIT, (VkQueueFlags)0 })
         for (uint32_t i = 0; i < n && fam == ~0u; i++)
             if ((q[i].queueFlags & VK_QUEUE_COMPUTE_BIT) && !(q[i].queueFlags & avoid) && vkGetPhysicalDeviceWaylandPresentationSupportKHR(pd, i, dpy)) fam = i;
     if (fam == ~0u) die("la GPU no puede calcular y mostrar en la misma cola");
+    famHasGraphics = (q[fam].queueFlags & VK_QUEUE_GRAPHICS_BIT) != 0;
     float one = 1; VkDeviceQueueCreateInfo qi{ VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, nullptr, 0, fam, 1, &one };
     const char* de[] = { VK_KHR_SWAPCHAIN_EXTENSION_NAME, VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME, VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME,
                          VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME, VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME };
@@ -551,6 +656,8 @@ static int outputsFor(const Settings& cfg) {
     return cfg.adaptive || cfg.smooth ? Interpolator::MAXM - 1 : cfg.mult - 1;
 }
 static std::unique_ptr<Escala> up; static uint32_t screenW, screenH, upW, upH; // píxeles de la capa y de la imagen agrandada
+static bool integerScale; // FG_Scale=4 (entero, VK_FILTER_NEAREST sin shader extra)
+static bool centerOnly;   // FG_Scale=4 con k < 2 en capa a pantalla completa: centrado 1x sobre negro sin emborronar
 struct Slot { VkCommandBuffer c; VkFence done; };
 static Slot slot[Interpolator::SLOTS];
 struct Blit { VkCommandBuffer c; VkSemaphore acquired; VkFence done; int fps = 0; }; // fps: los que tiene pintados su trozo de «label»
@@ -791,9 +898,33 @@ static void show(const Item& it) {
             vkCmdClearColorImage(b.c, screen[i], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1, &all);
             barrier(f, b.c);
             c.dstOffset = { int32_t(screenW - upW) / 2, int32_t(screenH - upH) / 2, 0 }; c.extent = { upW, upH, 1 };
+            f.CmdCopyImage(b.c, img, VK_IMAGE_LAYOUT_GENERAL, screen[i], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &c);
+        } else if (integerScale) {
+            if (rcas && sharp > 0.01f) VK(rcas->record(b.c, img, sharp, &img));
+            if (upW < screenW || upH < screenH) {
+                VkClearColorValue black{ { 0, 0, 0, 1 } }; VkImageSubresourceRange all{ VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+                vkCmdClearColorImage(b.c, screen[i], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1, &all);
+                barrier(f, b.c);
+            }
+            const int32_t ox = int32_t(screenW - upW) / 2, oy = int32_t(screenH - upH) / 2;
+            VkImageBlit bl{};
+            bl.srcSubresource = l;
+            bl.srcOffsets[0] = { 0, 0, 0 };
+            bl.srcOffsets[1] = { int32_t(W), int32_t(H), 1 };
+            bl.dstSubresource = l;
+            bl.dstOffsets[0] = { ox, oy, 0 };
+            bl.dstOffsets[1] = { ox + int32_t(upW), oy + int32_t(upH), 1 };
+            vkCmdBlitImage(b.c, img, VK_IMAGE_LAYOUT_GENERAL, screen[i], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bl, VK_FILTER_NEAREST);
+        } else {
+            if (rcas && sharp > 0.01f) VK(rcas->record(b.c, img, sharp, &img));
+            if (centerOnly) {
+                VkClearColorValue black{ { 0, 0, 0, 1 } }; VkImageSubresourceRange all{ VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+                vkCmdClearColorImage(b.c, screen[i], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1, &all);
+                barrier(f, b.c);
+                c.dstOffset = { int32_t(screenW - W) / 2, int32_t(screenH - H) / 2, 0 };
+            }
+            f.CmdCopyImage(b.c, img, VK_IMAGE_LAYOUT_GENERAL, screen[i], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &c);
         }
-        if (rcas && sharp > 0.01f) VK(rcas->record(b.c, img, sharp, &img));
-        f.CmdCopyImage(b.c, img, VK_IMAGE_LAYOUT_GENERAL, screen[i], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &c);
         if ((fpsNow && display.showFps) || bench.active()) drawLabel(b, screen[i]);
     } else {
         VkClearColorValue zero{}; VkImageSubresourceRange all{ VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
@@ -866,6 +997,7 @@ static void resetPortalView(bool dropOverlay) {
     }
     if (label.buf) dropLabel();
     rcas.reset(); up.reset(); ip.reset();
+    integerScale = false; centerOnly = false;
     applyTearing(false);
     if (dropOverlay) destroyOverlay();
     restarting = false;
@@ -891,26 +1023,59 @@ static void build() {
     VK(ip->init(f, dev, mp, curFmt, W, H, flowScale = cfg.flow, {}, curHdr, float16, outputsFor(cfg)));
     for (auto& s : slot) s = { newCmd(), newFence() };
     for (auto& b : ring) b = { newCmd(), newSem(), newFence() };
-    screenW = W; screenH = H;
+    screenW = W; screenH = H; upW = W; upH = H;
+    integerScale = false; centerOnly = false;
     if (scaleUsed && home) {
         // Resolución física real del monitor (rotada si procede); si falta, se estima desde el tamaño lógico de la ventana.
         const int outW = (home->rot & 1) ? home->physH : home->physW, outH = (home->rot & 1) ? home->physW : home->physH;
-        const uint32_t tgtW = outW > 0 && home->w > 0 ? std::lround(outW * (layerW / (double)home->w)) : std::lround(layerW * (W / (double)homeW));
-        const uint32_t tgtH = outH > 0 && home->hh > 0 ? std::lround(outH * (layerH / (double)home->hh)) : std::lround(layerH * (H / (double)homeH));
-        const double fit = std::min(tgtW / (double)W, tgtH / (double)H);
-        if (fit > 1.01) {
-            screenW = std::max(W, tgtW); screenH = std::max(H, tgtH);
-            upW = std::min<uint32_t>(std::lround(W * fit), screenW); upH = std::min<uint32_t>(std::lround(H * fit), screenH);
-            int upMode = scaleUsed;
-            if (upMode >= 2 && (!float16 || fit <= 1.2)) {
-                LOG("FG_Scale: va con «rapido», %s", float16 ? "agranda menos de 1,2 veces" : "la GPU no admite FP16");
-                upMode = 1;
+        const double fbSx = homeW > 0 ? double(capW ? capW : W) / double(homeW) : 1.0;
+        const double fbSy = homeH > 0 ? double(capH ? capH : H) / double(homeH) : 1.0;
+        const uint32_t tgtW = outW > 0 && home->w > 0 ? uint32_t(std::lround(outW * (layerW / (double)home->w))) : uint32_t(std::lround(layerW * fbSx));
+        const uint32_t tgtH = outH > 0 && home->hh > 0 ? uint32_t(std::lround(outH * (layerH / (double)home->hh))) : uint32_t(std::lround(layerH * fbSy));
+        if (scaleUsed == 4) {
+            const uint32_t scW = std::max(W, tgtW), scH = std::max(H, tgtH);
+            const auto lay = computeIntegerScale(W, H, scW, scH);
+            if (lay.k >= 2) {
+                VkFormatProperties fmtProps{};
+                vkGetPhysicalDeviceFormatProperties(pd, curFmt, &fmtProps);
+                const bool canBlit = famHasGraphics &&
+                    (fmtProps.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_SRC_BIT) &&
+                    (fmtProps.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_DST_BIT);
+                screenW = scW; screenH = scH;
+                upW = lay.upW; upH = lay.upH;
+                if (canBlit) {
+                    integerScale = true;
+                    LOG("agranda %ux%u a %ux%u (%dx entero, centrado en %ux%u)%s", W, H, upW, upH, lay.k, screenW, screenH,
+                        curHdr == 1 ? ", HDR10" : curHdr == 2 ? ", scRGB" : "");
+                } else {
+                    LOG("FG_Scale=entero: la cola/formato actual no admite blit nearest; se usa «rapido» (FSR 1)");
+                    up.reset(new Escala);
+                    VK(up->init(f, dev, mp, curFmt, 1, W, H, upW, upH, ip->lumaW(), ip->lumaH(), curHdr, float16));
+                }
+            } else {
+                if (scaled && (tgtW > W || tgtH > H)) {
+                    screenW = scW; screenH = scH;
+                    upW = W; upH = H;
+                    centerOnly = true;
+                }
+                LOG("FG_Scale=entero: %ux%u en %ux%u no llega a 2x entero; queda a 1x sin emborronar", W, H, tgtW, tgtH);
             }
-            up.reset(new Escala);
-            VK(up->init(f, dev, mp, curFmt, upMode, W, H, upW, upH, ip->lumaW(), ip->lumaH(), curHdr, float16));
-            const char* modeName = upMode == 3 ? "híbrido (FGNet+FGTemp)" : upMode == 2 ? "calidad (FGNet)" : "rápido (FSR 1)";
-            LOG("agranda %ux%u a %ux%u, %s%s", W, H, upW, upH, modeName, curHdr == 1 ? ", HDR10" : curHdr == 2 ? ", scRGB" : "");
-        } else LOG("FG_Scale: el juego ya llena la pantalla, no hay nada que agrandar. Póngalo en una ventana sin bordes y más pequeña");
+        } else {
+            const double fit = std::min(tgtW / (double)W, tgtH / (double)H);
+            if (fit > 1.01) {
+                screenW = std::max(W, tgtW); screenH = std::max(H, tgtH);
+                upW = std::min<uint32_t>(std::lround(W * fit), screenW); upH = std::min<uint32_t>(std::lround(H * fit), screenH);
+                int upMode = scaleUsed;
+                if (upMode >= 2 && (!float16 || fit <= 1.2)) {
+                    LOG("FG_Scale: va con «rapido», %s", float16 ? "agranda menos de 1,2 veces" : "la GPU no admite FP16");
+                    upMode = 1;
+                }
+                up.reset(new Escala);
+                VK(up->init(f, dev, mp, curFmt, upMode, W, H, upW, upH, ip->lumaW(), ip->lumaH(), curHdr, float16));
+                const char* modeName = upMode == 3 ? "híbrido (FGNet+FGTemp)" : upMode == 2 ? "calidad (FGNet)" : "rápido (FSR 1)";
+                LOG("agranda %ux%u a %ux%u, %s%s", W, H, upW, upH, modeName, curHdr == 1 ? ", HDR10" : curHdr == 2 ? ", scRGB" : "");
+            } else LOG("FG_Scale: el juego ya llena la pantalla, no hay nada que agrandar. Póngalo en una ventana sin bordes y más pequeña");
+        }
     }
     buildLabel();
     if (!up || !up->includesRcas()) {
@@ -952,7 +1117,7 @@ static void restart() { hide(); arm(restartTimer, 300'000'000); }
 
 static void targetChanged() {
     if (!surf || !target) return;
-    if (target->w != homeW || target->hh != homeH || outputOf(*target) != home) { restart(); return; }
+    if (target->w != homeW || target->hh != homeH || target->cw != homeCW || target->ch != homeCH || outputOf(*target) != home) { restart(); return; }
     place(); wl_surface_commit(surf);
     if (!inFront(*target) && swap) hide();
 }
@@ -970,7 +1135,7 @@ static VkImage import(pw_buffer* b) { // la primera vez que llega cada búfer
     VkImageDrmFormatModifierExplicitCreateInfoEXT mi{ VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT, nullptr, modifier, 1, &pl };
     VkExternalMemoryImageCreateInfo ei{ VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO, &mi, VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT };
     VkImageCreateInfo ci{ VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, &ei };
-    ci.imageType = VK_IMAGE_TYPE_2D; ci.format = curFmt; ci.extent = { W, H, 1 }; ci.mipLevels = ci.arrayLayers = 1; ci.samples = VK_SAMPLE_COUNT_1_BIT;
+    ci.imageType = VK_IMAGE_TYPE_2D; ci.format = curFmt; ci.extent = { capW, capH, 1 }; ci.mipLevels = ci.arrayLayers = 1; ci.samples = VK_SAMPLE_COUNT_1_BIT;
     ci.tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT; ci.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
     VK(f.CreateImage(dev, &ci, nullptr, &im->img));
     int fd = fcntl(d.fd, F_DUPFD_CLOEXEC, 0); // Vulkan se queda con esta copia
@@ -988,8 +1153,40 @@ static VkImage import(pw_buffer* b) { // la primera vez que llega cada búfer
 static void onFrame(pw_buffer* b) {
     const Settings cfg = settings();
     pollBenchTrigger(cfg);
-    if (!ip || restarting) return;
-    if (outputsFor(cfg) > ip->outputs() || cfg.flow != flowScale || cfg.scale != scaleUsed || cfg.lowLatency != lowLatUsed) { restarting = true; restart(); return; }
+    if (restarting || capW < 64 || capH < 64) return;
+    auto cm = (spa_meta_region*)spa_buffer_find_meta_data(b->buffer, SPA_META_VideoCrop, sizeof(spa_meta_region));
+    const bool hasMeta = cm && spa_meta_region_is_valid(cm);
+    const bool hasWinCli = !portalMode && target && target->hasClient;
+    const double monScale = home ? outputScale(home) : 0.0;
+    const CropRect nextCrop = computeClientCrop(
+        capW, capH,
+        hasMeta, hasMeta ? cm->region.position.x : 0, hasMeta ? cm->region.position.y : 0,
+        hasMeta ? cm->region.size.width : 0u, hasMeta ? cm->region.size.height : 0u,
+        hasWinCli, hasWinCli ? target->x : 0, hasWinCli ? target->y : 0, hasWinCli ? target->w : 0, hasWinCli ? target->hh : 0,
+        hasWinCli ? target->cx : 0, hasWinCli ? target->cy : 0, hasWinCli ? target->cw : 0, hasWinCli ? target->ch : 0,
+        cfg.cropTop, monScale);
+    if (!ip) {
+        crop = nextCrop;
+        W = crop.w; H = crop.h;
+        cropTopUsed = cfg.cropTop;
+        if (W < 64 || H < 64) die("ventana demasiado pequeña");
+        if (!portalMode) syncOverlayForCrop();
+        if (crop.x != 0 || crop.y != 0 || crop.w != capW || crop.h != capH) {
+            const bool metaCropped = hasMeta && (cm->region.position.x > 0 || cm->region.position.y > 0 ||
+                cm->region.size.width < capW || cm->region.size.height < capH);
+            const char* src = cfg.cropTop > 0 ? "FG_CROP_TOP"
+                : (metaCropped ? ((nextCrop.w < cm->region.size.width || nextCrop.h < cm->region.size.height) ? "VideoCrop+client_geometry" : "VideoCrop") : "client_geometry");
+            LOG("recorte cliente: %ux%u -> %ux%u (+%d,+%d, %s)", capW, capH, W, H, crop.x, crop.y, src);
+        }
+        build();
+    } else {
+        if (outputsFor(cfg) > ip->outputs() || cfg.flow != flowScale || cfg.scale != scaleUsed ||
+            cfg.lowLatency != lowLatUsed || cfg.cropTop != cropTopUsed ||
+            nextCrop.w != W || nextCrop.h != H) {
+            restarting = true; restart(); return;
+        }
+        crop = nextCrop;
+    }
     auto h = (spa_meta_header*)spa_buffer_find_meta_data(b->buffer, SPA_META_Header, sizeof(spa_meta_header));
     const int64_t pts = h && h->pts > 0 ? h->pts : now();
     const double gap = double(pts - lastPts);
@@ -1021,7 +1218,7 @@ static void onFrame(pw_buffer* b) {
                              VK_QUEUE_FAMILY_FOREIGN_EXT, fam, src, { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 } };
     f.CmdPipelineBarrier(c, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &in);
     VkImageSubresourceLayers l{ VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
-    VkImageCopy r{ l, {}, l, {}, { W, H, 1 } };
+    VkImageCopy r{ l, { crop.x, crop.y, 0 }, l, {}, { W, H, 1 } };
     f.CmdCopyImage(c, src, VK_IMAGE_LAYOUT_GENERAL, ip->real(s), VK_IMAGE_LAYOUT_GENERAL, 1, &r);
     std::swap(in.srcQueueFamilyIndex, in.dstQueueFamilyIndex); in.srcAccessMask = in.dstAccessMask = 0; // y se le devuelve a KWin
     f.CmdPipelineBarrier(c, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, nullptr, 0, nullptr, 1, &in);
@@ -1229,23 +1426,24 @@ static const pw_stream_events streamL = [] {
             nf = VK_FORMAT_A2B10G10R10_UNORM_PACK32;
             if (i.transfer_function == SPA_VIDEO_TRANSFER_SMPTE2084) { ncs = VK_COLOR_SPACE_HDR10_ST2084_EXT; nh = 1; }
         }
-        if (W && (i.size.width != W || i.size.height != H || nf != curFmt || nh != curHdr)) {
+        if (ip && (i.size.width != capW || i.size.height != capH || nf != curFmt || nh != curHdr)) {
             if (portalMode) { pendingW = i.size.width; pendingH = i.size.height; modifier = i.modifier; curFmt = nf; curColorSpace = ncs; curHdr = nh; restarting = true; }
             restart(); return;
         }
         modifier = i.modifier; curFmt = nf; curColorSpace = ncs; curHdr = nh;
-        if (!W) {
-            W = i.size.width; H = i.size.height;
-            if (W < 64 || H < 64) die("ventana demasiado pequeña");
-            build();
+        if (!ip) {
+            capW = i.size.width; capH = i.size.height;
+            if (capW < 64 || capH < 64) die("ventana demasiado pequeña");
         }
         uint8_t buf[1024]; spa_pod_builder b = SPA_POD_BUILDER_INIT(buf, sizeof buf);
         const spa_pod* ps[] = {
             (spa_pod*)spa_pod_builder_add_object(&b, SPA_TYPE_OBJECT_ParamBuffers, SPA_PARAM_Buffers, SPA_PARAM_BUFFERS_buffers, SPA_POD_CHOICE_RANGE_Int(4, 3, 8),
                                                  SPA_PARAM_BUFFERS_dataType, SPA_POD_CHOICE_FLAGS_Int(1 << SPA_DATA_DmaBuf)),
             (spa_pod*)spa_pod_builder_add_object(&b, SPA_TYPE_OBJECT_ParamMeta, SPA_PARAM_Meta, SPA_PARAM_META_type, SPA_POD_Id(SPA_META_Header),
-                                                 SPA_PARAM_META_size, SPA_POD_Int(sizeof(spa_meta_header))) };
-        pw_stream_update_params(stream, ps, 2);
+                                                 SPA_PARAM_META_size, SPA_POD_Int(sizeof(spa_meta_header))),
+            (spa_pod*)spa_pod_builder_add_object(&b, SPA_TYPE_OBJECT_ParamMeta, SPA_PARAM_Meta, SPA_PARAM_META_type, SPA_POD_Id(SPA_META_VideoCrop),
+                                                 SPA_PARAM_META_size, SPA_POD_Int(sizeof(spa_meta_region))) };
+        pw_stream_update_params(stream, ps, 3);
     };
     e.add_buffer = [](void*, pw_buffer* b) { b->user_data = new Import; };
     e.remove_buffer = [](void*, pw_buffer* b) {
@@ -1265,7 +1463,8 @@ static const pw_stream_events streamL = [] {
             last = b;
         }
         if (!last) return;
-        const bool ok = portalMode ? (swap && ip && !restarting && !portalPaused) : (target && inFront(*target) && target->w == homeW && target->hh == homeH);
+        const bool ok = portalMode ? (!restarting && !portalPaused && capW >= 64 && capH >= 64)
+                                   : (target && inFront(*target) && target->w == homeW && target->hh == homeH && target->cw == homeCW && target->ch == homeCH && capW >= 64 && capH >= 64);
         if (ok) onFrame(last);
         pw_stream_queue_buffer(stream, last);
     };
@@ -1872,11 +2071,13 @@ int main(int argc, char** argv) { // sin argumentos: el atajo; «--gpus»: lista
     static char** args = argv;
     restartTimer = pw_loop_add_timer(loop, [](void*, uint64_t) {
         if (portalMode) {
-            const bool sizeChanged = pendingW >= 64 && pendingH >= 64 && (pendingW != W || pendingH != H);
-            const bool scaleChanged = settings().scale != scaleUsed;
-            resetPortalView(sizeChanged || scaleChanged);
-            if (sizeChanged) { W = pendingW; H = pendingH; pendingW = pendingH = 0; }
-            if (W >= 64 && H >= 64) build();
+            const bool sizeChanged = pendingW >= 64 && pendingH >= 64 && (pendingW != capW || pendingH != capH);
+            const auto cfg = settings();
+            const bool scaleChanged = cfg.scale != scaleUsed;
+            const bool cropChanged = cfg.cropTop != cropTopUsed;
+            resetPortalView(sizeChanged || scaleChanged || cropChanged);
+            if (sizeChanged) { capW = pendingW; capH = pendingH; pendingW = pendingH = 0; }
+            W = H = 0;
             return;
         }
         if (outputOf(*target) != home) freesyncRestore(); // si se mudó de pantalla, no dejar FreeSync apagado en la anterior

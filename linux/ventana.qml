@@ -75,6 +75,7 @@ ApplicationWindow {
         Tip { of: plain.of }
         Accessible.description: tips[of] ?? ""
         implicitHeight: 38 * win.u; implicitWidth: label.implicitWidth + 32 * win.u
+        leftPadding: 14 * win.u; rightPadding: 14 * win.u
         font.weight: Font.DemiBold
         background: Rectangle {
             radius: 4 * win.u
@@ -86,7 +87,7 @@ ApplicationWindow {
         contentItem: Text {
             id: label
             text: plain.text; font: plain.font; color: plain.strong ? win.base : win.ink; opacity: plain.enabled ? 1 : 0.5
-            horizontalAlignment: Text.AlignHCenter; verticalAlignment: Text.AlignVCenter
+            horizontalAlignment: Text.AlignHCenter; verticalAlignment: Text.AlignVCenter; elide: Text.ElideRight
         }
     }
 
@@ -632,10 +633,12 @@ ApplicationWindow {
                 Column {
                     width: parent.width; spacing: 8 * win.u; opacity: win.p.FG_INSIDE ? 0.45 : 1; enabled: !win.p.FG_INSIDE
                     Text { text: "Agrandar hasta llenar la pantalla"; color: win.ink; font: win.font }
-                    Row {
-                        spacing: 10 * win.u
+                    Flow {
+                        id: scaleFlow
+                        objectName: "scaleFlow"
+                        width: parent.width; spacing: 8 * win.u
                         Repeater {
-                            model: ["No", "Rápido", "Calidad", "Híbrido"]
+                            model: ["No", "Rápido", "Calidad", "Híbrido", "Entero"]
                             PlainButton {
                                 required property int index
                                 required property string modelData
@@ -646,7 +649,38 @@ ApplicationWindow {
                             }
                         }
                     }
-                    Text { width: parent.width; wrapMode: Text.Wrap; color: win.soft; font.family: win.font.family; font.pixelSize: 13 * win.u; text: "Ponga el juego sin bordes y a menos resolución que la pantalla. Calidad (FGNet) y Híbrido (FGNet + temporal) gastan más GPU. Solo por fuera, mejor con mando: el cursor no coincide." }
+                    Text { width: parent.width; wrapMode: Text.Wrap; color: win.soft; font.family: win.font.family; font.pixelSize: 13 * win.u; text: "Ponga el juego sin bordes y a menos resolución que la pantalla. Calidad (FGNet) y Híbrido gastan más GPU; Entero escala por múltiplos exactos (pixel art) sin coste extra. Solo por fuera, mejor con mando: el cursor no coincide." }
+                }
+                Column {
+                    id: gpuSection
+                    objectName: "gpuSection"
+                    width: parent.width; spacing: 8 * win.u; opacity: win.p.FG_INSIDE ? 0.45 : 1
+                    Tip { of: win.p.FG_INSIDE ? "FG_GPU:inside" : "FG_GPU" }
+                    Text { text: "GPU para interpolar (Dual-GPU)"; color: win.ink; font: win.font }
+                    Flow {
+                        id: gpuFlow
+                        objectName: "gpuFlow"
+                        width: parent.width; spacing: 8 * win.u; enabled: !win.p.FG_INSIDE
+                        Repeater {
+                            model: backend.gpus
+                            PlainButton {
+                                required property var modelData
+                                readonly property bool chosen: (win.p.FG_GPU ?? "auto") === modelData.value
+                                width: Math.min(implicitWidth, gpuFlow.width)
+                                of: win.p.FG_INSIDE ? "FG_GPU:inside" : "FG_GPU"
+                                text: modelData.label
+                                onClicked: backend.setGpu(modelData.value)
+                                strong: chosen; checkable: true; autoExclusive: true; checked: chosen
+                                Accessible.role: Accessible.RadioButton; Accessible.name: "GPU: " + modelData.label
+                            }
+                        }
+                    }
+                    Text {
+                        width: parent.width; wrapMode: Text.Wrap; color: win.soft; font.family: win.font.family; font.pixelSize: 13 * win.u
+                        text: win.p.FG_INSIDE
+                            ? "Deshabilitado con «Dentro del juego»: en modo interno siempre interpola la misma GPU del juego."
+                            : "Permite descargar los cálculos a una GPU secundaria o iGPU. Vale al volver a abrir el juego. Solo por fuera."
+                    }
                 }
                 Column {
                     width: parent.width; spacing: 8 * win.u; visible: backend.screens.length > 2
