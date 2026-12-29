@@ -270,6 +270,44 @@ struct PaceDt {
     }
 };
 
+// FG_VIDEO=1: deduplicación de cuadros repetidos (anime 12->24 fps 2:2, pulldown 3:2).
+// Acumula el intervalo real A -> B saltando duplicados exactos hasta maxDupRun; si una escena
+// es realmente estática (>maxDupRun duplicados seguidos), deja pasar para no congelar la salida.
+struct VideoCadenceDedup {
+    int maxDupRun = 4;
+    int dupRun = 0;
+    double pendingDt = 0.0;
+    int totalDups = 0;
+    int totalUnique = 0;
+
+    struct Step { bool skip; double effectiveDt; };
+
+    void reset() {
+        dupRun = 0;
+        pendingDt = 0.0;
+    }
+
+    Step feed(bool isExactDup, double gap) {
+        const double g = gap > 0.0 ? gap : 0.0;
+        if (!isExactDup) {
+            totalUnique++;
+            dupRun = 0;
+            const double eff = pendingDt + g;
+            pendingDt = 0.0;
+            return { false, eff };
+        }
+        if (dupRun < maxDupRun) {
+            dupRun++;
+            totalDups++;
+            pendingDt += g;
+            return { true, 0.0 };
+        }
+        const double eff = pendingDt + g;
+        pendingDt = 0.0;
+        return { false, eff };
+    }
+};
+
 // ratio = objetivo / fps del juego. No pasa del objetivo, y necesita alejarse un 15 % para bajar: así no baila entre dos.
 inline int adaptiveMultiplier(double ratio, int current) {
     int m = std::clamp((int)(ratio + 0.05), 1, 6);
