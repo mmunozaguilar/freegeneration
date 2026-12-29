@@ -1031,9 +1031,11 @@ static void onFrame(pw_buffer* b) {
     const double dt = M == 1 ? 0 : paceDt.add(gap, 0.4, 1.75, 0.1);
     // Entre dos imágenes van refrescos enteros, y cada generado se calcula para el instante en que se verá: a 60 fps x2 en 180 Hz son 1 y 2 refrescos, y toca a 2/3 del camino.
     const double step = M == 1 ? 0 : period ? std::max(1.0, std::floor(dt / M / period + 0.05)) * period : dt / M;
-    static const int64_t birth = pts; static Smoother flow; static FractionalPacer fracFlow; static double lat; Smoother::Out o[Smoother::MAX]; int n = 0;
+    static const int64_t birth = pts; static Smoother flow; static FractionalPacer fracFlow; static FillClock fillClock; static double lat; Smoother::Out o[Smoother::MAX]; int n = 0;
     const bool extrap = cfg.extrapolate && !fill && M > 1;
     const bool fracLowLat = !extrap && fill && cfg.lowLatency && !cfg.smooth && M > 1 && dt > 0;
+    const bool fillLow = fracLowLat && period && goal < period * 1.02 && fillClock.fits(mean.value / period);
+    int64_t fillAt[Smoother::MAX]; float fillT[Smoother::MAX];
     const bool smooth = !extrap && !fracLowLat && (cfg.smooth || fill) && M > 1;
     const bool lowLat = !extrap && !smooth && !fracLowLat && cfg.lowLatency && M > 1 && dt > 0;
     const double llStep = !lowLat ? step : period ? std::max(1.0, std::round(step * 0.65 / period)) * period : step * 0.65; // separación entre cuadros en pantalla
@@ -1046,7 +1048,7 @@ static void onFrame(pw_buffer* b) {
         (M != previousM && (!cfg.adaptive || previousM <= 1 || M <= 1)) ||
         extrap != wasExtrap || (!extrap && !lowLat && !fracLowLat)) { slots = {}; trend = {}; }
     previousPeriod = period; wasExtrap = extrap; previousM = M;
-    if (!fracLowLat) fracFlow.reset();
+    if (!fracLowLat || fillLow) fracFlow.reset();
     if (extrap) {
         // Extrapolación: termina la copia primero, muestra el cuadro real cuanto antes (k = 0, t = 1.0f) y programa M-1 extrapolados (t > 1) después.
         // Cada cuadro tiene su refresco (slotFor): sin eso, el que cae junto al corte de KWin unas veces entra y otras no, y KWin tira uno de cada par.
@@ -1075,7 +1077,12 @@ static void onFrame(pw_buffer* b) {
         return;
     }
     const double genStepRatio = M > 1 ? std::min(llStep / dt, 1.0 / M) : 0.0;
-    if (fracLowLat) {
+    if (fillLow) {
+        flow.live = false;
+        // El reparto se decide antes de calcular, con lo que suele tardar en estar lista la imagen.
+        n = fillClock.plan(std::max(t0, pts + int64_t(lat * 1e6)), vblank, period, lead + trend.reserve(), lastAt, 2, fillAt, fillT);
+        ip->record(c, s, std::max(n - 1, 0), fillT, cfg.perf, 2 * cfg.ui);
+    } else if (fracLowLat) {
         flow.live = false;
         n = fracFlow.plan(dt / 1e6, std::max(goal, double(period)) / 1e6, period / 1e6, o, ip->outputs());
         float t[Smoother::MAX]; int made = 0; for (int k = 0; k < n; k++) if (o[k].t < 1) t[made++] = o[k].t;
@@ -1093,7 +1100,20 @@ static void onFrame(pw_buffer* b) {
     submitShowing(c, slot[s].done);
     const int64_t t = now(); const double frameGpuMs = (t - t0) / 1e6; st.gpu += frameGpuMs;
     aim(t);
-    lat += ((t - pts) / 1e6 - lat) * (lat == 0 ? 1 : (t - pts) / 1e6 > lat ? 0.3 : 0.05);
+    // Rellenando, solo cuenta lo que tardan los que generan: una copia suelta es más rápida y haría llegar tarde al generado siguiente.
+    if (!fillLow || n > 1 || lat == 0) lat += ((t - pts) / 1e6 - lat) * (lat == 0 ? 1 : (t - pts) / 1e6 > lat ? 0.3 : 0.05);
+    if (fillLow) {
+        if (!n) st.omitted++;
+        for (int k = 0; k < n; k++) {
+            const bool real = k + 1 == n;
+            if (!real && fillAt[k] + period / 2 < t) { st.omitted++; continue; } // su refresco ya pasó
+            plan.push_back({ real ? ip->real(s) : ip->generated(s, k + 1), lastAt = fillAt[k], pts, real, fillT[k], n, real ? realGapMs : 0.0, frameGpuMs });
+        }
+        base = t;
+        st.buf += (plan.empty() ? 0 : plan.back().at - t) / 1e6;
+        tick();
+        return;
+    }
     if (fracLowLat) {
         // Rellenar + Baja latencia: acumulador de fase fraccional sin la reserva +0,3*dt de Smoother, alineado al punto seguro de KWin.
         const int64_t safe = period ? slotFor(t, dt) : t;

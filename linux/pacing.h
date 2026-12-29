@@ -57,6 +57,33 @@ struct SlotClock {
     }
 };
 
+// Rellenar + Baja latencia a los Hz de la pantalla, con el juego entre la mitad y el total. KWin captura al ritmo de la pantalla:
+// cada real llega 1 o 2 refrescos después del anterior. Guardar siempre uno deja sitio para generar justo el que falte; sin él, al notar el hueco ya pasó.
+struct FillClock {
+    double margin = 0.1;
+    bool on = false;
+
+    // turns: refrescos por cuadro del juego. Más lento (mitad de los Hz o menos) lo lleva mejor FractionalPacer.
+    bool fits(double turns) { return on = turns < (on ? 1.95 : 1.85); }
+
+    // Escribe el instante de cada imagen (la última es la real) y su t. Devuelve cuántas; 0: el real no cabe.
+    int plan(int64_t ready, int64_t vblank, int64_t period, double lead, int64_t lastAt, int room, int64_t* at, float* t) {
+        const int64_t zero = vblank - int64_t(lead * period);
+        auto slot = [&](int64_t v, double m) { return int64_t(std::floor(double(v - zero) / period + m)); };
+        const int64_t n = slot(ready, margin);
+        margin = n > slot(ready, 0) ? 0.3 : 0.1;
+        const int64_t before = lastAt ? slot(lastAt, 0) : n, real = std::max(n + 1, before + 1);
+        if (real > n + 2) return 0; // nunca acumular cola
+        const int made = int(std::clamp<int64_t>(real - std::max(before + 1, n), 0, room));
+        for (int k = 0; k <= made; k++) {
+            const int64_t s = real - made + k;
+            at[k] = zero + s * period + period / 2;
+            t[k] = k == made ? 1.0f : float(double(s - before) / double(real - before));
+        }
+        return made + 1;
+    }
+};
+
 // En qué punto del refresco (0-1) se entregan los cuadros (phase) y en cuál empieza KWin a componer (cut): lo entregado después sale un refresco más tarde.
 struct DeliveryCut {
     double phase = 0, cut = 0.5;

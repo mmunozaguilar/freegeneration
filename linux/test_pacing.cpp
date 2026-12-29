@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <deque>
 #include <random>
+#include <vector>
 
 // A dos refrescos por real, un paso de tres deja un hueco y uno de uno
 // obliga a competir con el último generado. Medir los dos por separado.
@@ -80,8 +81,47 @@ static void testCut() {
     assert(c.lane() == lane);
 }
 
+// Rellenar + Baja latencia: el juego va irregular por debajo de los Hz y KWin lo captura una vez por refresco. Devuelve la fracción de refrescos con imagen nueva.
+static double fill(double fps, double wobble) {
+    const int64_t p = 5'555'556;
+    std::mt19937 rng(1); std::normal_distribution<double> gauss(0, 1);
+    FillClock clock; double game = 0, delay = 0; int64_t lastAt = 0; int reals = 0, dropped = 0;
+    const int total = 180 * 60; std::vector<bool> seen(total + 8);
+    for (int64_t v = 1; v < total; v++) {
+        bool fresh = false;
+        while (game <= double(v * p)) { fresh = true; game += std::max(2e6, 1e9 / fps * (1 + wobble * gauss(rng))); }
+        if (!fresh) continue;
+        const int64_t pts = v * p, ready = pts + int64_t(p * (0.25 + 0.05 * std::fabs(gauss(rng))));
+        int64_t at[3]; float t[3];
+        const int64_t before = lastAt;
+        const int n = clock.plan(ready, pts, p, 0.6, lastAt, 2, at, t);
+        reals++; dropped += !n;
+        for (int k = 0; k < n; k++) {
+            assert(at[k] > lastAt && t[k] > (k ? t[k - 1] : 0.f) && t[k] <= 1);
+            lastAt = at[k];
+            seen[size_t(std::ceil(double(std::max(at[k], ready)) / p + 0.6))] = true;
+        }
+        if (n) { assert(t[n - 1] == 1); delay = double(lastAt - pts) / p; assert(delay < 3 && lastAt > before); }
+    }
+    assert(dropped * 100 <= reals);
+    int out = 0; for (int v = 180; v < total; v++) out += seen[v];
+    return double(out) / (total - 180);
+}
+
+static void testFill() {
+    for (double fps : {120., 135., 150., 160., 170.})
+        for (double wobble : {0., 0.1}) {
+            const double full = fill(fps, wobble);
+            std::printf("Rellenar, juego a %.0f fps (temblor %.0f %%): %.1f de 180\n", fps, wobble * 100, full * 180);
+            assert(full > 0.99);
+        }
+    FillClock c;
+    assert(c.fits(1.5) && c.fits(1.9) && !c.fits(2) && !c.fits(1.9));
+}
+
 int main() {
     testCut();
+    testFill();
     DeliveryTrend trend;
     for (int i = 0; i < 40; i++) trend.observe(0.8);
     trend.observe(1.9);
