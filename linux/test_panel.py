@@ -18,6 +18,131 @@ def children(item):
         yield from children(child)
 
 
+def no_overlap_or_overflow(container, buttons):
+    cw = container.width()
+    boxes = []
+    for b in buttons:
+        x, y, w, h = b.x(), b.y(), b.width(), b.height()
+        assert w > 0 and h > 0, f"botón sin tamaño: {b.property('text')}"
+        assert x >= -1 and x + w <= cw + 1, f"desborde horizontal en {b.property('text')}: x={x}, w={w}, cw={cw}"
+        for bx, by, bw, bh, name in boxes:
+            overlap = x < bx + bw - 0.5 and x + w > bx + 0.5 and y < by + bh - 0.5 and y + h > by + 0.5
+            assert not overlap, f"solapamiento entre {b.property('text')} y {name}"
+        boxes.append((x, y, w, h, b.property("text")))
+
+
+def test_gpu_and_scale(home):
+    # Detección de GPUs con binario simulado (sin usar Vulkan/GPU real), error y timeout
+    fake_ok = home / "fuera-ok"
+    fake_ok.write_text("#!/bin/sh\necho '0: [dGPU] AMD Radeon RX 9070 XT'\necho '1: [iGPU] AMD Radeon Graphics'\n")
+    fake_ok.chmod(0o755)
+    detected = v.detect_gpus(fake_ok)
+    assert [g["value"] for g in detected] == ["auto", "secundaria", "igpu", "0", "1"]
+    assert "AMD Radeon RX 9070 XT" in detected[3]["label"] and "AMD Radeon Graphics" in detected[4]["label"]
+
+    fake_fail = home / "fuera-fail"
+    fake_fail.write_text("#!/bin/sh\nexit 1\n")
+    fake_fail.chmod(0o755)
+    assert [g["value"] for g in v.detect_gpus(fake_fail)] == ["auto", "secundaria", "igpu"]
+    assert [g["value"] for g in v.detect_gpus(home / "no-existe")] == ["auto", "secundaria", "igpu"]
+
+    fake_slow = home / "fuera-slow"
+    fake_slow.write_text("#!/bin/sh\nsleep 2\n")
+    fake_slow.chmod(0o755)
+    assert [g["value"] for g in v.detect_gpus(fake_slow, timeout=0.1)] == ["auto", "secundaria", "igpu"]
+
+    assert "FG_GPU" in v.ONLY_AT_START
+    assert "FG_GPU" in v.TIPS and "FG_GPU:inside" in v.TIPS and "FG_SCALE:4" in v.TIPS
+
+    # Persistencia y lectura de FG_GPU (auto, igpu, secundaria, 1) y FG_SCALE=4
+    v.save("42", {"FG_MULTIPLIER": "2"})
+    main = v.Backend(home, extra=False, hud=False, gpus=detected)
+    overlay = v.Backend(home, extra=False, hud=True, gpus=detected)
+    for b in (main, overlay): b.watch.stop()
+    assert main.p["FG_GPU"] == "auto" and main.values()["FG_GPU"] == "auto"
+
+    for val in ("igpu", "secundaria", "1", "auto"):
+        main.set("FG_GPU", val)
+        main.flush()
+        assert v.load("42")["FG_GPU"] == val
+        assert main.values()["FG_GPU"] == val
+        overlay.look()
+        assert overlay.p["FG_GPU"] == val
+
+    # Lectura de alias escritos a mano en el perfil
+    v.save("42", {"FG_GPU": "integrada", "FG_SCALE": "entero"})
+    main.read()
+    assert main.p["FG_GPU"] == "igpu" and main.p["FG_SCALE"] == 4
+    v.save("42", {"FG_GPU": "offload", "FG_SCALE": "integer"})
+    main.read()
+    assert main.p["FG_GPU"] == "secundaria" and main.p["FG_SCALE"] == 4
+
+    # Valor personalizado de FG_GPU también aparece visible en backend.gpus
+    main.set("FG_GPU", "Radeon Custom")
+    assert any(g["value"] == "Radeon Custom" for g in main.gpus)
+
+    # Escritura de FG_SCALE=4 y comprobación de persistencia
+    main.set("FG_SCALE", 4)
+    main.set("FG_GPU", "1")
+    main.flush()
+    assert v.load("42")["FG_SCALE"] == "4" and main.values()["FG_SCALE"] == "4"
+    assert v.load("42")["FG_GPU"] == "1" and main.values()["FG_GPU"] == "1"
+    overlay.look()
+    assert overlay.p["FG_SCALE"] == 4 and overlay.p["FG_GPU"] == "1"
+
+    # Verificación QML offscreen (software): ventana principal (Drawer) y HUD
+    e = v.show(main)
+    app = e.rootObjects()[0]
+    QTest.qWait(100)
+    more = app.findChild(QObject, "more")
+    more.open()
+    QTest.qWait(220)
+    scale_flow = app.findChild(QObject, "scaleFlow")
+    scale_btns = [i for i in scale_flow.childItems() if i.property("text")]
+    assert [b.property("text") for b in scale_btns] == ["No", "Rápido", "Calidad", "Híbrido", "Entero"]
+    no_overlap_or_overflow(scale_flow, scale_btns)
+    scale_btns[0].clicked.emit()
+    assert main.p["FG_SCALE"] == 0
+    scale_btns[4].clicked.emit()
+    assert main.p["FG_SCALE"] == 4
+
+    gpu_section = app.findChild(QObject, "gpuSection")
+    gpu_flow = app.findChild(QObject, "gpuFlow")
+    gpu_btns = [i for i in gpu_flow.childItems() if i.property("text")]
+    assert len(gpu_btns) == 5
+    no_overlap_or_overflow(gpu_flow, gpu_btns)
+    assert gpu_flow.isEnabled() and gpu_section.opacity() == 1.0
+    gpu_btns[1].clicked.emit()  # Secundaria
+    assert main.p["FG_GPU"] == "secundaria"
+    main.set("FG_INSIDE", 1)
+    QTest.qWait(60)
+    assert not gpu_flow.isEnabled() and gpu_section.opacity() < 0.6
+    main.set("FG_INSIDE", 0)
+    QTest.qWait(60)
+    assert gpu_flow.isEnabled() and gpu_section.opacity() == 1.0
+    more.close()
+    QTest.qWait(120)
+
+    h = v.show(overlay, hud=True)
+    hud = h.rootObjects()[0]
+    hud.requestActivate()
+    QTest.qWait(100)
+    hud.setProperty("page", 1)
+    QTest.qWait(100)
+    scale_grid = hud.findChild(QObject, "scaleGrid")
+    hud_btns = [i for i in scale_grid.childItems() if i.property("text")]
+    assert [b.property("text") for b in hud_btns] == ["No", "Rápido", "FGNet", "Híbrido", "Entero"]
+    no_overlap_or_overflow(scale_grid, hud_btns)
+    hud_btns[0].clicked.emit()
+    assert overlay.p["FG_SCALE"] == 0
+    hud_btns[4].clicked.emit()
+    assert overlay.p["FG_SCALE"] == 4
+    overlay.flush()
+    assert v.load("42")["FG_SCALE"] == "4"
+    del hud, h, app, e
+    print("OK · selector FG_GPU (detección, fallback, FG_INSIDE) y FG_SCALE=4 Entero en ventana y HUD")
+
+
 def run(home):
     v.PROFILES, v.CACHE = home / "perfiles", home / "cache"
     v.CACHE.mkdir()
@@ -110,6 +235,7 @@ def run(home):
     assert hud.activeFocusItem() is not None
     print("OK · pestañas, mando simulado y un solo guardado durante el arrastre")
     del hud, h, app, e
+    test_gpu_and_scale(home)
 
 
 if __name__ == "__main__":

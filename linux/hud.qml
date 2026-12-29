@@ -617,16 +617,18 @@ Window {
                     opacity: (win.p.FG_INSIDE ?? 0) === 1 ? 0.5 : 1
                     enabled: (win.p.FG_INSIDE ?? 0) === 0
                     Text { text: "Agrandar"; color: win.soft; font.pixelSize: 11; font.weight: Font.DemiBold }
-                    Row {
-                        id: scaleRow
+                    Grid {
+                        id: scaleGrid
+                        objectName: "scaleGrid"
                         width: parent.width
-                        spacing: 6
+                        columns: 3
+                        spacing: 5
                         Repeater {
-                            model: ["No", "Rápido", "FGNet", "Híbrido"]
+                            model: ["No", "Rápido", "FGNet", "Híbrido", "Entero"]
                             Chip {
                                 required property int index
                                 required property string modelData
-                                width: Math.floor((scaleRow.width - 18) / 4)
+                                width: Math.floor((scaleGrid.width - 10) / 3)
                                 text: modelData
                                 of: "FG_SCALE:" + index
                                 active: (win.p.FG_SCALE ?? 0) === index
