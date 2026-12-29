@@ -121,17 +121,9 @@ case "$1" in
     exec "$HOME/.local/lib/freegeneration/fuera" --gpus ;;
   vigia)
     shift
-    vigia_pidf="$d/vigia.pid"
     vigia_modo=run
     vigia_intervalo="${FG_VIGIA_INTERVAL:-2}"
     vigia_once=0
-    # Deja en vpid el vigilante apuntado, solo si sigue siendo él: tras un reinicio ese número puede ser de otro programa.
-    vigia_vivo() {
-      vpid=$(cat "$vigia_pidf" 2>/dev/null)
-      case "$vpid" in ''|*[!0-9]*) return 1 ;; esac
-      vcmd=$(tr '\0' '\n' 2>/dev/null < "/proc/$vpid/cmdline") || return 1
-      printf '%s\n' "$vcmd" | grep -qxF 'pid_file = cache_dir / "vigia.pid"' && printf '%s\n' "$vcmd" | grep -qxF -- "$d"
-    }
     while [ $# -gt 0 ]; do
       case "$1" in
         -h|--help|help|ayuda)
@@ -161,34 +153,20 @@ EOF
           exit 2 ;;
       esac
     done
-    case "$vigia_modo" in
-      stop)
-        if vigia_vivo; then
-          kill -TERM "$vpid" 2>/dev/null
-          i=0; while [ "$i" -lt 20 ] && vigia_vivo; do sleep 0.1; i=$((i + 1)); done
-          echo "freegeneration vigia: detenido (PID $vpid)."
-        else
-          echo "freegeneration vigia: no estaba activo."
-        fi
-        rm -f "$vigia_pidf"
-        exit 0 ;;
-      status)
-        if vigia_vivo; then echo "freegeneration vigia: activo (PID $vpid)"; exit 0; fi
-        echo "freegeneration vigia: inactivo"
-        exit 1 ;;
-    esac
-    entre 0.1 "$vigia_intervalo" 3600 || { echo "freegeneration vigia: intervalo no válido ($vigia_intervalo)" >&2; exit 2; }
-    if [ "$vigia_once" = 0 ] && vigia_vivo; then echo "freegeneration vigia: ya está activo (PID $vpid)"; exit 0; fi
+    if [ "$vigia_modo" = run ]; then
+      entre 0.1 "$vigia_intervalo" 3600 || { echo "freegeneration vigia: intervalo no válido ($vigia_intervalo)" >&2; exit 2; }
+    fi
     command -v python3 >/dev/null 2>&1 || { echo "freegeneration vigia: se necesita python3" >&2; exit 1; }
     exec python3 -c '
-import os, signal, subprocess, sys, threading
+import fcntl, os, select, signal, subprocess, sys, threading
 from pathlib import Path
 
 self_bin = os.path.abspath(sys.argv[1])
 cache_dir = Path(sys.argv[2])
 profiles_dir = Path(sys.argv[3])
 fuera_bin = os.path.abspath(sys.argv[4])
-interval = float(sys.argv[5])
+mode = sys.argv[7]
+interval = float(sys.argv[5]) if mode == "run" else 0
 once = sys.argv[6] == "1"
 pid_file = cache_dir / "vigia.pid"
 my_pid = os.getpid()
@@ -200,6 +178,46 @@ def on_sig(*_):
 
 for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
     signal.signal(sig, on_sig)
+
+# El bloqueo dura toda la vida del vigilante. Un PID antiguo no demuestra que siga activo.
+if not once or mode != "run":
+    lock = (cache_dir / "vigia.lock").open("a")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        try:
+            pid = int(pid_file.read_text())
+            if pid <= 1:
+                raise ValueError
+            # Fijar la identidad antes de leer /proc: nunca señalar un PID reciclado.
+            fd = os.pidfd_open(pid)
+            args = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
+            if (args[1:2] != [b"-c"] or b"pid_file = cache_dir" not in args[2]
+                    or args[4:5] != [os.fsencode(cache_dir)] or args[9:11] != [b"run", b""]):
+                raise ValueError
+        except (OSError, ValueError, OverflowError, AttributeError, IndexError):
+            sys.exit("freegeneration vigia: bloqueo ocupado sin identidad verificable")
+        if mode == "stop":
+            try:
+                signal.pidfd_send_signal(fd, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            poll = select.poll()
+            poll.register(fd, select.POLLIN)
+            if not poll.poll(2000):
+                sys.exit("freegeneration vigia: sigue activo")
+            state = "detenido"
+        else:
+            state = "activo" if mode == "status" else "ya está activo"
+        print(f"freegeneration vigia: {state} (PID {pid})")
+        sys.exit(0)
+    if mode == "status":
+        print("freegeneration vigia: inactivo")
+        sys.exit(1)
+    if mode == "stop":
+        pid_file.unlink(missing_ok=True)
+        print("freegeneration vigia: no estaba activo.")
+        sys.exit(0)
 
 WRAPPERS = {
     "reaper", "steam-launch-wrapper", "pressure-vessel", "bwrap", "srt-bwrap",
@@ -425,7 +443,7 @@ finally:
                 pid_file.unlink()
         except OSError:
             pass
-' "$0" "$d" "$perfiles" "$HOME/.local/lib/freegeneration/fuera" "$vigia_intervalo" "$vigia_once" ;;
+' "$0" "$d" "$perfiles" "$HOME/.local/lib/freegeneration/fuera" "$vigia_intervalo" "$vigia_once" "$vigia_modo" ;;
   -h|--help) echo "$uso"; echo; echo "Comandos: ventana | hud [--in-game] | bench [--last] | vigia [--stop] | gpus | freesync | anticheat | N [programa...]"; exit ;;
   *[!0-9]*|'') ;;
   *) n=$1; shift ;;
