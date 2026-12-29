@@ -302,6 +302,15 @@ def fuera_active():
 def find_game(steam_map, name_map):
     if not steam_map and not name_map:
         return None
+    WINE_HELPERS = {
+        "wineserver", "explorer.exe", "services.exe", "plugplay.exe",
+        "winedevice.exe", "svchost.exe", "rpcss.exe", "conhost.exe",
+        "tabtip.exe", "rundll32.exe", "start.exe", "wineboot.exe",
+        "steamwebhelper", "steamwebhelper.exe", "crashhandler.exe",
+        "crashhandler64.exe", "epicwebhelper.exe", "upc.exe",
+        "battle.net.exe", "eadesktop.exe", "origin.exe",
+        "ubisoftgamelauncher.exe",
+    }
     best = None
     try:
         it = os.scandir("/proc")
@@ -341,21 +350,27 @@ def find_game(steam_map, name_map):
             if any(a == self_bin or a.endswith("/freegeneration") or a.endswith("/freegeneration/fuera") for a in args[:2]):
                 continue
             cand = None
-            has_exe = False
+            exe_names = []
             for a in args:
                 base = a.replace("\\", "/").rsplit("/", 1)[-1]
                 bl = base.lower()
                 if bl.endswith(".exe"):
-                    has_exe = True
+                    exe_names.append(bl)
                     if bl in name_map:
                         cand = (4, pid, name_map[bl])
                         break
+            a0 = args[0].replace("\\", "/").rsplit("/", 1)[-1].lower()
+            cl = comm.lower()
+            is_wine_helper = (
+                a0 in WINE_HELPERS
+                or cl in WINE_HELPERS
+                or (bool(exe_names) and all(e in WINE_HELPERS for e in exe_names))
+            )
             if cand is None and steam_id and steam_id in steam_map:
-                prio = 3 if has_exe else (2 if comm.lower() not in WRAPPERS else 1)
-                cand = (prio, pid, steam_map[steam_id])
+                if not is_wine_helper:
+                    prio = 3 if exe_names else (2 if cl not in WRAPPERS else 1)
+                    cand = (prio, pid, steam_map[steam_id])
             if cand is None and name_map:
-                a0 = args[0].replace("\\", "/").rsplit("/", 1)[-1].lower()
-                cl = comm.lower()
                 if a0 in name_map and a0 not in WRAPPERS:
                     cand = (3, pid, name_map[a0])
                 elif cl in name_map and cl not in WRAPPERS:
