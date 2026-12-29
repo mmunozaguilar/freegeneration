@@ -288,7 +288,7 @@ for on in (0, 1):  # gris y bloqueado van siempre juntos
     assert not [i for i in items(win.contentItem()) if i.property("key") == "FG_SMOOTH" and i.isEnabled() == bool(on)], "ventana"
 def own(i): return next((c for c in i.children() if c.metaObject().indexOfProperty("of") >= 0 and c.metaObject().indexOfProperty("box") >= 0), None)
 def explained(root, top=None):  # todo lo que se toca tiene explicación, y sale al pasar el ratón, también en gris
-    lost, seen = [], set()
+    b.say(""); QTest.qWait(50); lost, seen = [], set()  # un aviso que caduca a media pasada mueve los botones bajo el ratón
     for i in [i for i in items(top or root.contentItem()) if i.isVisible() and i.width() > 0]:
         up = i
         while up and not (own(up) and own(up).property("box").property("text")): up = up.parentItem()
@@ -777,6 +777,7 @@ int main() {
     }
 }
 C
+rm -f "$F" # sin restos de pruebas anteriores, se salte o no la ventana
 l FG_Multiplier=3 FG_Flow_Scale=0.25 FG_Performance=1 FG_UI_Threshold=0 FG_Adaptive_FG=true FG_Target_FPS=141 FG_FreeSync=0 FG_FPS_Limit=72 FG_Smooth=1 FG_Log=1 ./freegeneration
 c++ -std=c++17 -Wall -Wextra -I.. "$t/p.cpp" -o "$t/p" && HOME="$t" "$t/p" || mal=1
 c++ -std=c++17 -Wall -Wextra test_pacing.cpp -o "$t/ritmo" && "$t/ritmo" || mal=1
