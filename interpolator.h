@@ -21,9 +21,9 @@ class Interpolator {
     Com<ID3D11ComputeShader> cs[SHADERS];
     Com<ID3D11Buffer> cb;
     Com<ID3D11SamplerState> smp;
-    Tex color[2], hud, layers;
+    Tex color[2], hud[2], layers;
     std::vector<Level> lv;
-    int cur = 0;
+    int cur = 0, history = 0;
     Tex old;        // luma de dos cuadros antes, para detectar cambios de plano
     size_t cut = 0; // nivel del que sale: el más parecido a la rejilla de 64x36
 
@@ -80,7 +80,10 @@ public:
         CD3D11_SAMPLER_DESC sd(D3D11_DEFAULT);
         FG_TRY(dev->CreateSamplerState(&sd, &smp));
         for (auto& c : color) FG_TRY(make(c, w, h, fmt, false));
-        FG_TRY(make(hud, w, h, DXGI_FORMAT_R16_FLOAT, true));
+        for (auto& hTex : hud) FG_TRY(make(hTex, w, h, DXGI_FORMAT_R16_FLOAT, true));
+        const float zero[4] = {};
+        for (auto& hTex : hud) ctx->ClearUnorderedAccessViewFloat(hTex.u.Get(), zero);
+        cur = 0; history = 0;
 
         UINT lw = std::max(16u, (UINT)(w * flowScale)), lh = std::max(16u, (UINT)(h * flowScale));
         do {
@@ -113,18 +116,19 @@ public:
                 if (i == 1 || (!i && !perf)) search(lv[i], dir, lv[i].flow[dir].s.Get(), 1, false); // segunda vuelta: los vecinos corrigen los bordes
             }
         run(CUT, lv[0].flow[0].u.Get(), { 1, 1 }, { lv[cut].luma[1 - cur].s.Get(), lv[cut].luma[cur].s.Get(), old.s.Get() });
-        run(HUD, hud.u.Get(), full(0, hudOpt), { color[1 - cur].s.Get(), color[cur].s.Get(), lv[0].flow[0].s.Get(), lv[0].flow[1].s.Get() });
+        run(HUD, hud[cur].u.Get(), full(history >= 2 ? 1.0f : 0.0f, hudOpt), { color[1 - cur].s.Get(), color[cur].s.Get(), lv[0].flow[0].s.Get(), lv[0].flow[1].s.Get(), hud[1 - cur].s.Get() });
+        history = std::min(history + 1, 2);
         run(LAYERS, layers.u.Get(), { (float)layers.w, (float)layers.h, (float)lv[0].luma[0].w, (float)lv[0].luma[0].h }, { lv[0].luma[1 - cur].s.Get(), lv[0].luma[cur].s.Get(), lv[0].flow[0].s.Get(), lv[0].flow[1].s.Get() });
     }
 
     // t en (0,1): cuadro interpolado; t = 1: el cuadro real más nuevo; t > 1: cuadro extrapolado hacia adelante.
     void render(float t, ID3D11UnorderedAccessView* out) {
-        run(RENDER, out, full(t, (float)perf), { color[1 - cur].s.Get(), color[cur].s.Get(), lv[0].flow[0].s.Get(), lv[0].flow[1].s.Get(), hud.s.Get(), layers.s.Get() });
+        run(RENDER, out, full(t, (float)perf), { color[1 - cur].s.Get(), color[cur].s.Get(), lv[0].flow[0].s.Get(), lv[0].flow[1].s.Get(), hud[cur].s.Get(), layers.s.Get() });
     }
 
     ID3D11ShaderResourceView* flowFwdSrv() const { return lv.empty() ? nullptr : lv[0].flow[0].s.Get(); }
     ID3D11ShaderResourceView* flowBwdSrv() const { return lv.empty() ? nullptr : lv[0].flow[1].s.Get(); }
-    ID3D11ShaderResourceView* hudMaskSrv() const { return hud.s.Get(); }
+    ID3D11ShaderResourceView* hudMaskSrv() const { return hud[cur].s.Get(); }
     UINT lumaW() const { return lv.empty() ? 0 : lv[0].luma[0].w; }
     UINT lumaH() const { return lv.empty() ? 0 : lv[0].luma[0].h; }
 };

@@ -10,7 +10,7 @@ cbuffer C : register(b0) {
 #endif
     float2 size;     // tamaño de la salida de esta pasada (celdas o píxeles)
     float2 lumaSize; // tamaño del nivel de luma (o del nivel 0 al generar)
-    float  t;        // Render: instante a generar (0 = anterior, 1 = nuevo). Search: signo del flujo previo (±1, 0 = sin él)
+    float  t;        // Render: instante a generar (0 = anterior, 1 = nuevo). Search: signo del flujo previo (±1, 0 = sin él). Hud: 1 = historial previo válido
     float  scale;    // factor del vector que llega (2 = viene del nivel grueso)
     uint   coarsest; // 1 = nivel más grueso, búsqueda exhaustiva
     float  opt;      // Hud: protección (1 = normal, 0 = ninguna). Search y Render: 1 = FG_Performance
@@ -360,7 +360,7 @@ float3 sharp(Texture2D T, float2 p) {
 float far(float3 a, float3 b) { float3 d = abs(a - b); return max(d.r, max(d.g, d.b)); }
 [numthreads(8, 8, 1)] void Hud(uint3 id : SV_DispatchThreadID) {
     if (any(id.xy >= uint2(size))) return;
-    if (opt <= 0) { OutL[id.xy] = 0; return; }
+    if (opt <= 0 || F0[uint2(0, 0)].x >= CUT * 0.99) { OutL[id.xy] = 0; return; }
     float2 p = id.xy + 0.5;
     static const float2 R[8] = { {-2,0}, {2,0}, {0,-2}, {0,2}, {-12,-12}, {12,-12}, {-12,12}, {12,12} };
     // Con todo el entorno casi parado no hay nada que proteger. Comprobar flujo antes evita leer T0/T1 en fondos quietos.
@@ -376,6 +376,7 @@ float far(float3 a, float3 b) { float3 d = abs(a - b); return max(d.r, max(d.g, 
     float still = far(a, z);
     if (HDR < 2 && still >= (HDR == 1 ? 0.4 * PQ : 0.4) * opt) { OutL[id.xy] = 0; return; }
     float ida = far(a, encHud(T1.SampleLevel(S, (p + flowLin(F0, p)) / size, 0).rgb)), vuelta = far(z, encHud(T0.SampleLevel(S, (p + flowLin(F1, p)) / size, 0).rgb)), moved = min(ida, vuelta);
+    // Guarda anti-fantasma estricta: si el flujo explica mejor el píxel (objeto móvil o HUD que desapareció), resetear a 0.
     if (still > moved + 0.01) { OutL[id.xy] = 0; return; }
     float g = 0; // contraste con el mismo vecino en los dos cuadros: si cambia de lado, es algo fino que pasa por aquí
     [unroll] for (uint i = 0; i < 4; i++) {
@@ -394,12 +395,34 @@ float far(float3 a, float3 b) { float3 d = abs(a - b); return max(d.r, max(d.g, 
     }
 #ifdef VULKAN
     // L apunta al tercer color del anillo en este pase. Exigir persistencia y contraste.
-    if (t > 0 && g > 0.12 && still < 0.02 && moved > 0.06 && F0[uint2(0,0)].x < CUT * 0.99) {
+    if (t > 0 && g > 0.12 && still < 0.02 && moved > 0.06) {
         float drift = max(still, far(a, encHud(L[id.xy].rgb)));
         g *= 1 + 0.35 * saturate(1 - 25 * drift);
     }
 #endif
-    OutL[id.xy] = saturate(2 - still / (0.2 * opt * g + 1e-4)) * saturate((g - still) * opt / 0.06 - 0.5) * saturate(fast / 2 - 1);
+    float fastW = saturate(fast / 2 - 1);
+    float curHud = saturate(2 - still / (0.2 * opt * g + 1e-4)) * saturate((g - still) * opt / 0.06 - 0.5) * fastW;
+    float hudVal = curHud;
+    // Memoria temporal para HUD semitransparente (minimapas, barras, subtítulos): exige contraste persistente,
+    // fuerte desacuerdo del flujo y consistencia de 3 cuadros (L en Vulkan) para evitar falsos positivos en paneos/desoclusiones/fundidos.
+    if (t > 0 && g > 0.08 && still < 0.18 * opt && moved > max(still * 1.5, still + 0.05)) {
+        float prevHud = M[id.xy];
+        bool hasPrev = prevHud > 0.05;
+        float maxStill = (hasPrev ? 0.18 : 0.14) * opt;
+        bool persistOk = hasPrev || (still < maxStill && moved > max(still * 1.6, still + 0.06));
+#ifdef VULKAN
+        if (persistOk) {
+            float3 cPrev2 = encHud(L[id.xy].rgb);
+            float still3 = far(a, cPrev2);
+            persistOk = still3 < maxStill && far(z, cPrev2) < maxStill * 1.5 && moved > max(still3 * (hasPrev ? 1.4 : 1.5), still3 + (hasPrev ? 0.03 : 0.04));
+        }
+#endif
+        if (persistOk) {
+            float softHud = saturate(2 - still / (0.40 * opt * g + 1e-4)) * saturate((g - 0.5 * still) * opt / 0.06 - 0.5) * fastW;
+            hudVal = hasPrev ? max(curHud, lerp(prevHud, max(curHud, softHud), 0.40)) : max(curHud, softHud * 0.35);
+        }
+    }
+    OutL[id.xy] = hudVal;
 }
 
 // Dos capas por cada 2x2 celdas: el movimiento de lo que va delante y el del fondo, si alrededor hay dos.

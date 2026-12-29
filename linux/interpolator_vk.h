@@ -89,8 +89,8 @@ private:
     VkDescriptorPool pool = VK_NULL_HANDLE;
     VkDeviceSize allocated = 0;
     VkDeviceMemory mem = VK_NULL_HANDLE;
-    int capacity = MAXM - 1, history = 0;
-    Tex color[SLOTS], out[SLOTS][MAXM - 1], hud, layers;
+    int capacity = MAXM - 1, history = 0, lastHud = 0;
+    Tex color[SLOTS], out[SLOTS][MAXM - 1], hud[SLOTS], layers;
     std::vector<Level> lv;
     std::vector<Tex*> all;
     std::vector<Pass> flow[SLOTS];
@@ -203,7 +203,7 @@ public:
             FG_VK(make(color[s], w, h, fmt, VK_IMAGE_USAGE_SAMPLED_BIT | cp, writers));
             for (int k = 0; k < capacity; k++) FG_VK(make(out[s][k], w, h, fmt, rw | cp));
         }
-        FG_VK(make(hud, w, h, VK_FORMAT_R16_SFLOAT, rw));
+        for (int s = 0; s < SLOTS; s++) FG_VK(make(hud[s], w, h, VK_FORMAT_R16_SFLOAT, rw | VK_IMAGE_USAGE_TRANSFER_DST_BIT));
         uint32_t lw = std::max(16u, (uint32_t)(w * flowScale)), lh = std::max(16u, (uint32_t)(h * flowScale));
         FG_VK(make(layers, (lw + 7) / 8, (lh + 7) / 8, VK_FORMAT_R16G16B16A16_SFLOAT, rw));
         std::vector<VkExtent2D> dim;
@@ -252,12 +252,13 @@ public:
             FG_VK(pass(flow[s].back(), CUT, { 1, 1 }, true, lv[0].flow[0], { &lv[g].luma[(s + SLOTS - 1) % SLOTS], &lv[g].luma[s], &lv[g].luma[(s + SLOTS - 2) % SLOTS] }));
             const Consts full{ (float)w, (float)h, (float)lv[0].luma[0].w, (float)lv[0].luma[0].h };
             Tex* prev = &color[(s + SLOTS - 1) % SLOTS];
+            Tex* hudPrev = &hud[(s + SLOTS - 1) % SLOTS];
             flow[s].emplace_back();
-            FG_VK(pass(flow[s].back(), HUD, full, true, hud, { prev, &color[s], &lv[0].flow[0], &lv[0].flow[1], nullptr, &color[(s + SLOTS - 2) % SLOTS] }));
+            FG_VK(pass(flow[s].back(), HUD, full, true, hud[s], { prev, &color[s], &lv[0].flow[0], &lv[0].flow[1], hudPrev, &color[(s + SLOTS - 2) % SLOTS] }));
             flow[s].emplace_back();
             FG_VK(pass(flow[s].back(), LAYERS, { (float)layers.w, (float)layers.h, full.lw, full.lh }, false, layers, { &lv[0].luma[(s + SLOTS - 1) % SLOTS], &lv[0].luma[s], &lv[0].flow[0], &lv[0].flow[1] }));
             for (int k = 0; k < capacity; k++)
-                FG_VK(pass(gen[s][k], RENDER, full, false, out[s][k], { prev, &color[s], &lv[0].flow[0], &lv[0].flow[1], &hud, &layers }));
+                FG_VK(pass(gen[s][k], RENDER, full, false, out[s][k], { prev, &color[s], &lv[0].flow[0], &lv[0].flow[1], &hud[s], &layers }));
         }
         return VK_SUCCESS;
     }
@@ -266,6 +267,7 @@ public:
     void prepare(VkCommandBuffer c) {
         for (Tex* x : all) transition(*f, c, x->i, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
         const VkClearColorValue z{}; const VkImageSubresourceRange r{ VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+        for (int s = 0; s < SLOTS; s++) f->CmdClearColorImage(c, hud[s].i, VK_IMAGE_LAYOUT_GENERAL, &z, 1, &r);
         for (auto& l : lv) for (int d = 0; d < 2; d++) f->CmdClearColorImage(c, l.flow[d].i, VK_IMAGE_LAYOUT_GENERAL, &z, 1, &r);
     }
 
@@ -279,6 +281,7 @@ public:
             if (p.shader == HUD) p.c.t = history >= 2 ? 1.f : 0.f;
             run(c, p);
         }
+        if (needFlow) lastHud = s;
         history = needFlow ? std::min(history + 1, 2) : 1;
         computeBarrier(*f, c, true, true); // el cuadro real se copia a pantalla sin más barrera
     }
@@ -315,7 +318,7 @@ public:
     VkImage generated(int s, int k) const { return out[s][k - 1].i; } // k = 1 … M-1
     VkImage flowFwd() const { return lv.empty() ? VK_NULL_HANDLE : lv[0].flow[0].i; }
     VkImage flowBwd() const { return lv.empty() ? VK_NULL_HANDLE : lv[0].flow[1].i; }
-    VkImage hudMask() const { return hud.i; }
+    VkImage hudMask() const { return hud[lastHud].i; }
     uint32_t lumaW() const { return lv.empty() ? 0 : lv[0].luma[0].w; }
     uint32_t lumaH() const { return lv.empty() ? 0 : lv[0].luma[0].h; }
 
