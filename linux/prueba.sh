@@ -272,6 +272,8 @@ for inside in (0, 1):  # RCAS disponible en ambos modos
     lost, more_seen = explained(win, s[0]); more.close(); QTest.qWait(400); assert not lost and "FG_SHARPEN" in more_seen, (lost, more_seen); seen |= more_seen
 lost, more_seen = explained(win); assert not lost, lost; seen |= more_seen
 more.open(); QTest.qWait(400); lost, more_seen = explained(win, more.property("contentItem")); more.close(); QTest.qWait(400)
+seen |= more_seen; assert not lost, lost
+b.set("FG_INSIDE", 0); more.open(); QTest.qWait(400); lost, more_seen = explained(win, more.property("contentItem")); more.close(); QTest.qWait(400)
 seen |= more_seen; assert not lost, lost; assert set(v.TIPS) - seen <= {"limitar", "pantalla", "actualizar"}, set(v.TIPS) - seen  # solo salen a veces: con un límite que no cuadra, con varias pantallas y con versión nueva
 del hud_engine, hud, found
 b.forget()

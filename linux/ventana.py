@@ -524,6 +524,7 @@ class Measurements:
 
 class Backend(QObject):
     changed = pyqtSignal()  # perfil o juego elegido
+    gpusChanged = pyqtSignal()
     listed = pyqtSignal()
     told = pyqtSignal()     # mensaje y estado del juego abierto
     found = pyqtSignal(str) # versión nueva; llega de otro hilo
@@ -532,7 +533,7 @@ class Backend(QObject):
     def __init__(self, steam=HOME / ".local/share/Steam", extra=True, screens=None, hud=False, gpus=None):
         super().__init__()
         self.key, self.p, self._message, self._live, self._hz, self._window_hz, self._selected_screen, self.index = "", {}, "", {}, 0, 0, 0, -1
-        self._paused, self._log_touched = False, False
+        self._paused, self._log_touched, self._custom_gpu = False, False, ""
         self.measurements = Measurements()
         self._manual = {}
         self._new, self._updating = "", False
@@ -702,10 +703,21 @@ class Backend(QObject):
         if self.p["FG_EXTRAPOLATE"]: self.p["FG_SMOOTH"] = 0 # el motor ignora Suavizar con Extrapolación
         self._log_touched = False
         self._baseline = self.p.copy()
+        self._sync_custom_gpu()
         if notify: self.changed.emit()
 
+    def _sync_custom_gpu(self):
+        cur = self.p.get("FG_GPU", "auto")
+        custom = cur if cur and not any(g["value"] == cur for g in self._gpus) else ""
+        if custom != self._custom_gpu:
+            self._custom_gpu = custom
+            self.gpusChanged.emit()
+
+    @pyqtSlot(str)
+    def setGpu(self, value):
+        self.set("FG_GPU", value)
+
     @pyqtSlot(str, float)
-    @pyqtSlot(str, str)
     def set(self, name, value):
         if not self.key: return
         if name == "FG_GPU": value = normalize_gpu(value)
@@ -726,6 +738,7 @@ class Backend(QObject):
             what = {"FG_MANGOHUD": "MangoHud", "FG_GPU": "La GPU para interpolar"}.get(name, "El límite por fuera")
             self.say(f"Guardado. {what} se aplica al volver a abrir el juego.")
         self.changed.emit(); self.timer.start()
+        if name == "FG_GPU": self._sync_custom_gpu()
 
     def values(self): return {k: "auto" if k == "FG_TARGET_FPS" and not v else str(v) for k, v in self.p.items()}
 
@@ -877,12 +890,11 @@ class Backend(QObject):
     @pyqtProperty(bool, notify=told)
     def updating(self): return self._updating
 
-    @pyqtProperty("QVariantList", notify=changed)
+    @pyqtProperty("QVariantList", notify=gpusChanged)
     def gpus(self):
         items = list(self._gpus)
-        cur = self.p.get("FG_GPU", "auto")
-        if cur and not any(g["value"] == cur for g in items):
-            items.append({"value": cur, "label": f"Personalizada ({cur})"})
+        if self._custom_gpu:
+            items.append({"value": self._custom_gpu, "label": f"Personalizada ({self._custom_gpu})"})
         return items
 
     @pyqtProperty("QVariantList", notify=changed)

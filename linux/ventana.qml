@@ -669,7 +669,7 @@ ApplicationWindow {
                                 width: Math.min(implicitWidth, gpuFlow.width)
                                 of: win.p.FG_INSIDE ? "FG_GPU:inside" : "FG_GPU"
                                 text: modelData.label
-                                onClicked: backend.set("FG_GPU", modelData.value)
+                                onClicked: backend.setGpu(modelData.value)
                                 strong: chosen; checkable: true; autoExclusive: true; checked: chosen
                                 Accessible.role: Accessible.RadioButton; Accessible.name: "GPU: " + modelData.label
                             }
