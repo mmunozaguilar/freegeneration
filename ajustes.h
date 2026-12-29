@@ -19,7 +19,7 @@ struct Settings {
     float flow = 0.5f;      // resolución del flujo óptico respecto al juego: 0,25 a 1
     bool perf = false;      // más barato, algo peor
     float ui = 0.5f;        // protección del HUD: 0 nada, 1 máxima
-    int scale = 0;                         // 0 no, 1 rápido (FSR 1 / Lanczos3), 2 calidad (FGNet), 3 máximo (Híbrido: FGNet + FGTemp), 4 entero (pixel art / nearest)
+    int scale = 0;                         // 0 no, 1 rápido (FSR 1 / Lanczos3), 2 calidad (FGNet), 3 máximo (Híbrido: FGNet + FGTemp), 4 entero (pixel art / nearest), 5 anime (2D/cel)
     int aspect = 0;                        // solo Linux por fuera con FG_Scale: 0 mantener (barras), 1 llenar (recorta sobrante), 2 estirar
     int cropTop = -1;       // solo Linux por fuera: -1 auto (metadatos compositor), 0 no recortar barra, 1..256 píxeles desde arriba
     int adaptive = 0;       // 1: elige el multiplicador entero que más se acerca al objetivo. 2 (solo Linux): el juego va suelto y solo se generan los cuadros que faltan
@@ -30,6 +30,8 @@ struct Settings {
     bool smooth = false;    // solo Linux: ritmo de salida constante a cambio de medio cuadro más de retraso
     bool lowLatency = false;// menor retención / tearing opcional (ideal con VRR)
     bool extrapolate = false;// extrapolación experimental (t > 1): latencia mínima, más artefactos en bordes
+    bool video = false;     // modo vídeo/anime 24 fps: prioriza ritmo constante y tolerancia a pulldown 3:2 / cadencias irregulares
+    bool cursorScale = true;// solo Linux por fuera con FG_Scale: incluye el cursor embebido en la captura para escalarlo con la imagen
     bool off = false;       // no es una variable: con inside, el atajo la ha apagado
     bool showFps = false;   // los fps que salen por la pantalla, en una esquina (Linux por fuera y por dentro con el menú cerrado)
     float sharpen = 0.0f;   // nitidez RCAS sobre lo que sale por la pantalla: 0 apagada, 1 máxima
@@ -41,6 +43,17 @@ struct Settings {
         if (end == value || *end) {
             if (!strcmp(name, "FG_TARGET_FPS") && !strcmp(value, "auto")) { target = 0; return true; }
             if (!strcmp(name, "FG_CROP_TOP") && !strcmp(value, "auto")) { cropTop = -1; return true; }
+            if (!strcmp(name, "FG_SCALE")) {
+                if (!strcmp(value, "anime") || !strcmp(value, "2d") || !strcmp(value, "2D")) { scale = 5; return true; }
+            }
+            if (!strcmp(name, "FG_VIDEO")) {
+                if (!strcmp(value, "true")) { video = true; return true; }
+                if (!strcmp(value, "false")) { video = false; return true; }
+            }
+            if (!strcmp(name, "FG_CURSOR_SCALE")) {
+                if (!strcmp(value, "true")) { cursorScale = true; return true; }
+                if (!strcmp(value, "false")) { cursorScale = false; return true; }
+            }
             if (!strcmp(name, "FG_ASPECT")) {
                 if (!strcmp(value, "mantener") || !strcmp(value, "keep")) { aspect = 0; return true; }
                 if (!strcmp(value, "llenar") || !strcmp(value, "fill")) { aspect = 1; return true; }
@@ -61,7 +74,9 @@ struct Settings {
         else if (is("FG_SMOOTH", 0, 1, true)) smooth = v;
         else if (is("FG_LOW_LATENCY", 0, 1, true)) lowLatency = v;
         else if (is("FG_EXTRAPOLATE", 0, 1, true)) extrapolate = v;
-        else if (is("FG_SCALE", 0, 4, true)) scale = (int)v;
+        else if (is("FG_VIDEO", 0, 1, true)) video = v;
+        else if (is("FG_CURSOR_SCALE", 0, 1, true)) cursorScale = v;
+        else if (is("FG_SCALE", 0, 5, true)) scale = (int)v;
         else if (is("FG_ASPECT", 0, 2, true)) aspect = (int)v;
         else if (is("FG_CROP_TOP", 0, 256, true)) cropTop = (int)v;
         else if (is("FG_SHOW_FPS", 0, 1, true)) showFps = v;
