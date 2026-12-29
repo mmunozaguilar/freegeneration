@@ -1,0 +1,154 @@
+// MIT License - FreeGeneration 2D / Anime Upscaler (Pass 2: Catmull-Rom 5-tap + Gradient Line Refinement)
+// 100% original MIT implementation. Supports SDR (HDR=0), HDR10 PQ (HDR=1), and scRGB linear (HDR=2).
+#version 460
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(constant_id = 0) const uint HDR = 0u; // 0 = SDR, 1 = HDR10 (PQ), 2 = scRGB (lineal, 1 = 80 nits)
+
+layout(push_constant) uniform PC {
+    uint  inW;
+    uint  inH;
+    uint  outW;
+    uint  outH;
+    float sharpen;
+    float pad0;
+} pc;
+
+layout(set = 0, binding = 0) uniform writeonly image2D dst;
+layout(set = 0, binding = 1) uniform sampler2D srcClean;
+layout(set = 0, binding = 2) uniform sampler2D srcGrad;
+
+const float PQ = 1.72;
+
+vec3 encL(vec3 c) {
+    if (HDR == 1u) return c * PQ;
+    if (HDR == 2u) return uintBitsToFloat(floatBitsToUint(sqrt(min(abs(c), vec3(125.0)) * (80.0 / 203.0))) | (floatBitsToUint(c) & 0x80000000u));
+    return c;
+}
+
+vec3 decL(vec3 c) {
+    if (HDR == 1u) return c / PQ;
+    if (HDR == 2u) return c * abs(c) * (203.0 / 80.0);
+    return c;
+}
+
+float lumaP(vec3 c) {
+    vec3 w = (HDR == 1u) ? vec3(0.2627, 0.6780, 0.0593) : vec3(0.2126, 0.7152, 0.0722);
+    return dot(c, w);
+}
+
+// 5-tap Catmull-Rom reconstruction (same structure as sharp() in fg.hlsl).
+vec3 catmull5(vec2 pos, vec2 inSz) {
+    vec2 c = floor(pos - 0.5) + 0.5;
+    vec2 f = pos - c;
+    vec2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f));
+    vec2 w1 = 1.0 + f * f * (1.5 * f - 2.5);
+    vec2 w2 = f * (0.5 + f * (2.0 - 1.5 * f));
+    vec2 w3 = f * f * (0.5 * f - 0.5);
+    vec2 w12 = w1 + w2;
+    vec2 m = (c + w2 / w12) / inSz;
+    vec2 a = (c - 1.0) / inSz;
+    vec2 b = (c + 2.0) / inSz;
+
+    float wc = w12.x * w12.y;
+    float wt = w12.x * w0.y;
+    float wl = w0.x * w12.y;
+    float wr = w3.x * w12.y;
+    float wb = w12.x * w3.y;
+
+    vec3 sum = encL(textureLod(srcClean, m, 0.0).rgb) * wc
+             + encL(textureLod(srcClean, vec2(m.x, a.y), 0.0).rgb) * wt
+             + encL(textureLod(srcClean, vec2(a.x, m.y), 0.0).rgb) * wl
+             + encL(textureLod(srcClean, vec2(b.x, m.y), 0.0).rgb) * wr
+             + encL(textureLod(srcClean, vec2(m.x, b.y), 0.0).rgb) * wb;
+    return sum / (wc + wt + wl + wr + wb);
+}
+
+void main() {
+    ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
+    if (gid.x >= int(pc.outW) || gid.y >= int(pc.outH)) return;
+
+    vec2 inSz = vec2(float(pc.inW), float(pc.inH));
+    vec2 outSz = vec2(float(pc.outW), float(pc.outH));
+    ivec2 inLim = ivec2(int(pc.inW) - 1, int(pc.inH) - 1);
+
+    vec2 uv = (vec2(gid) + 0.5) / outSz;
+    vec2 pos = uv * inSz;
+
+    // 1. Catmull-Rom 5-tap reconstruction + 2x2 anti-ringing clamp.
+    vec3 col = catmull5(pos, inSz);
+    ivec2 p0 = ivec2(floor(pos - 0.5));
+    vec3 c00 = encL(texelFetch(srcClean, clamp(p0,               ivec2(0), inLim), 0).rgb);
+    vec3 c10 = encL(texelFetch(srcClean, clamp(p0 + ivec2(1, 0), ivec2(0), inLim), 0).rgb);
+    vec3 c01 = encL(texelFetch(srcClean, clamp(p0 + ivec2(0, 1), ivec2(0), inLim), 0).rgb);
+    vec3 c11 = encL(texelFetch(srcClean, clamp(p0 + ivec2(1, 1), ivec2(0), inLim), 0).rgb);
+    vec3 lo2 = min(min(c00, c10), min(c01, c11));
+    vec3 hi2 = max(max(c00, c10), max(c01, c11));
+    vec3 margin2 = (hi2 - lo2) * 0.06;
+    col = clamp(col, lo2 - margin2, hi2 + margin2);
+
+    // 2. Gradient-guided 2D/Anime line refinement (tightens soft ink/cel edges without halos).
+    vec4 g = textureLod(srcGrad, uv, 0.0);
+    float mag = g.w;
+    float edgeMask = smoothstep(0.06, 0.26, mag);
+
+    if (edgeMask > 1e-4) {
+        vec2 gradVec = g.yz;
+        float gLen = length(gradVec);
+        if (gLen > 1e-4) {
+            vec2 normal = gradVec / gLen;
+            vec2 stepUv = normal * (0.45 / inSz);
+
+            vec3 cPos = encL(textureLod(srcClean, uv + stepUv, 0.0).rgb);
+            vec3 cNeg = encL(textureLod(srcClean, uv - stepUv, 0.0).rgb);
+            float yCol = lumaP(col);
+            float yPos = lumaP(cPos);
+            float yNeg = lumaP(cNeg);
+
+            vec3 cDark  = (yPos < yNeg) ? cPos : cNeg;
+            vec3 cLight = (yPos < yNeg) ? cNeg : cPos;
+            float yDark  = min(yPos, yNeg);
+            float yLight = max(yPos, yNeg);
+            float span = yLight - yDark;
+
+            // Compute strict local 3x3 envelope for zero-ringing / clamp-highlights guarantee.
+            ivec2 pNear = clamp(ivec2(floor(pos)), ivec2(0), inLim);
+            vec3 min3 = vec3( 1e9);
+            vec3 max3 = vec3(-1e9);
+            for (int dy = -1; dy <= 1; dy++) {
+                for (int dx = -1; dx <= 1; dx++) {
+                    vec3 s = encL(texelFetch(srcClean, clamp(pNear + ivec2(dx, dy), ivec2(0), inLim), 0).rgb);
+                    min3 = min(min3, s);
+                    max3 = max(max3, s);
+                }
+            }
+
+            if (span > 0.025) {
+                float rel = clamp((yCol - yDark) / span, 0.0, 1.0);
+                float contrastMask = smoothstep(0.03, 0.18, span);
+                float strength = edgeMask * contrastMask;
+
+                // Push outer flank slightly toward the lighter fill to thin blurred ink lines,
+                // and pull inner ink flank toward the darker core to restore crisp line contrast.
+                float pushLight = smoothstep(0.52, 0.88, rel) * (1.0 - rel) * 0.65;
+                float pushDark  = smoothstep(0.48, 0.12, rel) * rel * 0.55;
+                vec3 refined = col;
+                refined = mix(refined, cLight, clamp(pushLight * strength, 0.0, 0.40));
+                refined = mix(refined, cDark,  clamp(pushDark  * strength, 0.0, 0.35));
+
+                // Controlled darkening on dark-line valleys so thin lines stay solid after upscaling.
+                float yAvg = 0.5 * (yPos + yNeg);
+                float valley = smoothstep(0.02, 0.16, yAvg - yCol) * strength;
+                refined -= vec3(valley * 0.06 * span);
+
+                col = clamp(refined, min3, max3);
+            } else {
+                col = clamp(col, min3, max3);
+            }
+        }
+    }
+
+    vec3 outCol = decL(col);
+    if (HDR == 0u) outCol = clamp(outCol, 0.0, 1.0);
+    imageStore(dst, gid, vec4(outCol, 1.0));
+}

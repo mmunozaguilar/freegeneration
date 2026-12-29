@@ -45,6 +45,12 @@ foreach(e fgnet_p1 fgnet_p2 fgnet_p3 fgnet_p4_2x fgnet_p4_y2x fgtemp_spatial fgt
   add_custom_command(OUTPUT ${o16} DEPENDS ${x} VERBATIM COMMAND ${GLSLANG} --quiet --target-env vulkan1.2 -DFG_FP16 -V -S comp --vn spv_${e}_fp16 ${x} -o ${o16})
   list(APPEND escala ${o32} ${o16})
 endforeach()
+foreach(e anime_prep anime_up) # Escalador 2D / Anime (MIT)
+  set(o ${CMAKE_CURRENT_BINARY_DIR}/${e}.h)
+  set(x ${CMAKE_CURRENT_SOURCE_DIR}/escala/${e}.comp)
+  add_custom_command(OUTPUT ${o} DEPENDS ${x} VERBATIM COMMAND ${GLSLANG} --quiet --target-env vulkan1.2 -V -S comp --vn spv_${e} ${x} -o ${o})
+  list(APPEND escala ${o})
+endforeach()
 
 if(FG_BENCH_ONLY)
   add_executable(bench_scale bench_scale.cpp ${spv} ${escala})
