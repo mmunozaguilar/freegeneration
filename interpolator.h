@@ -14,14 +14,14 @@ class Interpolator {
     struct Tex { Com<ID3D11Texture2D> t; Com<ID3D11ShaderResourceView> s; Com<ID3D11UnorderedAccessView> u; UINT w = 0, h = 0; };
     struct Level { Tex luma[2], flow[2], tmp; }; // luma[cuadro], flow[sentido]
     struct Consts { float w, h, lw = 0, lh = 0, t = 0, scale = 1; UINT coarsest = 0; float opt = 0; };
-    enum { LUMA, DOWN, SEARCH, MEDIAN, CUT, HUD, LAYERS, RENDER, SHADERS };
+    enum { LUMA, DOWN, SEARCH, MEDIAN, CUT, HUD, LAYERS, CONF, RENDER, SHADERS };
 
     Com<ID3D11Device> dev;
     Com<ID3D11DeviceContext> ctx;
     Com<ID3D11ComputeShader> cs[SHADERS];
     Com<ID3D11Buffer> cb;
     Com<ID3D11SamplerState> smp;
-    Tex color[2], hud[2], layers;
+    Tex color[2], hud[2], layers, conf;
     std::vector<Level> lv;
     int cur = 0, history = 0;
     Tex old;        // luma de dos cuadros antes, para detectar cambios de plano
@@ -36,9 +36,9 @@ class Interpolator {
     }
 
     void run(int shader, ID3D11UnorderedAccessView* out, Consts c, std::initializer_list<ID3D11ShaderResourceView*> in) {
-        ID3D11ShaderResourceView* none[6] = {};
+        ID3D11ShaderResourceView* none[7] = {};
         ID3D11UnorderedAccessView* noUav = nullptr;
-        ctx->CSSetShaderResources(0, 6, none); // antes de escribir en una textura que se acaba de leer
+        ctx->CSSetShaderResources(0, 7, none); // antes de escribir en una textura que se acaba de leer
         ctx->CSSetUnorderedAccessViews(0, 1, &out, nullptr);
         ctx->CSSetShaderResources(0, (UINT)in.size(), in.begin());
         ctx->UpdateSubresource(cb.Get(), 0, nullptr, &c, 0, 0);
@@ -64,7 +64,7 @@ public:
     HRESULT init(ID3D11Device* device, UINT w, UINT h, DXGI_FORMAT fmt, float flowScale, const char* hlsl, size_t hlslSize) {
         dev = device;
         dev->GetImmediateContext(&ctx);
-        const char* entry[SHADERS] = { "Luma", "Down", "Search", "Median", "Cut", "Hud", "Layers", "Render" };
+        const char* entry[SHADERS] = { "Luma", "Down", "Search", "Median", "Cut", "Hud", "Layers", "Conf", "Render" };
         const D3D_SHADER_MACRO macros[] = {
             { "FG_HDR_MODE", fmt == DXGI_FORMAT_R16G16B16A16_FLOAT ? "2" : "0" },
             { nullptr, nullptr }
@@ -91,7 +91,10 @@ public:
             Level& l = lv.back();
             for (auto& x : l.luma) FG_TRY(make(x, lw, lh, DXGI_FORMAT_R16_FLOAT, true));
             for (Tex* x : { &l.flow[0], &l.flow[1], &l.tmp }) FG_TRY(make(*x, (lw + 3) / 4, (lh + 3) / 4, DXGI_FORMAT_R16G16_FLOAT, true));
-            if (lv.size() == 1) FG_TRY(make(layers, (lw + 7) / 8, (lh + 7) / 8, DXGI_FORMAT_R16G16B16A16_FLOAT, true));
+            if (lv.size() == 1) {
+                FG_TRY(make(layers, (lw + 7) / 8, (lh + 7) / 8, DXGI_FORMAT_R16G16B16A16_FLOAT, true));
+                FG_TRY(make(conf, (lw + 1) / 2, (lh + 1) / 2, DXGI_FORMAT_R16G16B16A16_FLOAT, true));
+            }
             lw = (lw + 1) / 2; lh = (lh + 1) / 2;
         } while (std::min(lw, lh) >= 16);
         while (cut + 1 < lv.size() && lv[cut + 1].luma[0].h >= 32) cut++;
@@ -119,11 +122,12 @@ public:
         run(HUD, hud[cur].u.Get(), full(history >= 2 ? 1.0f : 0.0f, hudOpt), { color[1 - cur].s.Get(), color[cur].s.Get(), lv[0].flow[0].s.Get(), lv[0].flow[1].s.Get(), hud[1 - cur].s.Get() });
         history = std::min(history + 1, 2);
         run(LAYERS, layers.u.Get(), { (float)layers.w, (float)layers.h, (float)lv[0].luma[0].w, (float)lv[0].luma[0].h }, { lv[0].luma[1 - cur].s.Get(), lv[0].luma[cur].s.Get(), lv[0].flow[0].s.Get(), lv[0].flow[1].s.Get() });
+        run(CONF, conf.u.Get(), { (float)conf.w, (float)conf.h, (float)lv[0].luma[0].w, (float)lv[0].luma[0].h, 0, 1, 0, (float)perf }, { lv[0].luma[1 - cur].s.Get(), lv[0].luma[cur].s.Get(), lv[0].flow[0].s.Get(), lv[0].flow[1].s.Get(), hud[cur].s.Get(), layers.s.Get() });
     }
 
     // t en (0,1): cuadro interpolado; t = 1: el cuadro real más nuevo; t > 1: cuadro extrapolado hacia adelante.
     void render(float t, ID3D11UnorderedAccessView* out) {
-        run(RENDER, out, full(t, (float)perf), { color[1 - cur].s.Get(), color[cur].s.Get(), lv[0].flow[0].s.Get(), lv[0].flow[1].s.Get(), hud[cur].s.Get(), layers.s.Get() });
+        run(RENDER, out, full(t, (float)perf), { color[1 - cur].s.Get(), color[cur].s.Get(), lv[0].flow[0].s.Get(), lv[0].flow[1].s.Get(), hud[cur].s.Get(), layers.s.Get(), conf.s.Get() });
     }
 
     ID3D11ShaderResourceView* flowFwdSrv() const { return lv.empty() ? nullptr : lv[0].flow[0].s.Get(); }

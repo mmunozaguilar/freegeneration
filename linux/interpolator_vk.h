@@ -12,6 +12,7 @@
 #include "Cut.h"
 #include "Hud.h"
 #include "Layers.h"
+#include "Conf.h"
 #include "Render.h"
 #include "Median16.h"
 #include "Layers16.h"
@@ -77,7 +78,7 @@ private:
     struct Tex { VkImage i = VK_NULL_HANDLE; VkImageView v = VK_NULL_HANDLE; uint32_t w = 0, h = 0; VkFormat f{}; };
     struct Level { Tex luma[SLOTS], flow[2], tmp[2]; }; // luma[cuadro], flow[sentido]
     struct Consts { float w, h, lw = 0, lh = 0, t = 0, scale = 1; uint32_t coarsest = 0; float opt = 0; };
-    enum { LUMA, DOWN, SEARCH, MEDIAN, CUT, HUD, LAYERS, RENDER, SHADERS };
+    enum { LUMA, DOWN, SEARCH, MEDIAN, CUT, HUD, LAYERS, CONF, RENDER, SHADERS };
     struct Pass { int shader; VkDescriptorSet set; Consts c; bool wait; }; // wait: lee lo que escribió la pasada anterior
 
     const DevFns* f = nullptr;
@@ -90,7 +91,7 @@ private:
     VkDeviceSize allocated = 0;
     VkDeviceMemory mem = VK_NULL_HANDLE;
     int capacity = MAXM - 1, history = 0, lastHud = 0;
-    Tex color[SLOTS], out[SLOTS][MAXM - 1], hud[SLOTS], layers;
+    Tex color[SLOTS], out[SLOTS][MAXM - 1], hud[SLOTS], layers, conf;
     std::vector<Level> lv;
     std::vector<Tex*> all;
     std::vector<Pass> flow[SLOTS];
@@ -111,14 +112,14 @@ private:
         VkDescriptorSetAllocateInfo ai{ VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, pool, 1, &dsl };
         p = { shader, VK_NULL_HANDLE, c, wait };
         FG_VK(f->AllocateDescriptorSets(dev, &ai, &p.set));
-        VkDescriptorImageInfo ii[7]; VkWriteDescriptorSet w[7];
-        for (uint32_t i = 0; i < 7; i++) {
-            Tex* t = i == 6 ? &o : i < in.size() && in.begin()[i] ? in.begin()[i] : *in.begin(); // hueco: algo válido que el shader no lee
+        VkDescriptorImageInfo ii[8]; VkWriteDescriptorSet w[8];
+        for (uint32_t i = 0; i < 8; i++) {
+            Tex* t = i == 7 ? &o : i < in.size() && in.begin()[i] ? in.begin()[i] : *in.begin(); // hueco: algo válido que el shader no lee
             ii[i] = { VK_NULL_HANDLE, t->v, VK_IMAGE_LAYOUT_GENERAL };
-            w[i] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, p.set, i == 6 ? 8 : i + 1, 0, 1,
-                     i == 6 ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE : VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, &ii[i], nullptr, nullptr };
+            w[i] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, p.set, i == 7 ? 9 : i + 1, 0, 1,
+                     i == 7 ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE : VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, &ii[i], nullptr, nullptr };
         }
-        f->UpdateDescriptorSets(dev, 7, w, 0, nullptr);
+        f->UpdateDescriptorSets(dev, 8, w, 0, nullptr);
         return VK_SUCCESS;
     }
 
@@ -161,11 +162,11 @@ public:
         si.addressModeU = si.addressModeV = si.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
         FG_VK(f->CreateSampler(dev, &si, nullptr, &smp));
 
-        VkDescriptorSetLayoutBinding b[8];
-        for (uint32_t i = 0; i < 8; i++)
-            b[i] = { i + 1, i < 6 ? VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE : i == 6 ? VK_DESCRIPTOR_TYPE_SAMPLER : VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
-                     1, VK_SHADER_STAGE_COMPUTE_BIT, i == 6 ? &smp : nullptr };
-        VkDescriptorSetLayoutCreateInfo li{ VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 8, b };
+        VkDescriptorSetLayoutBinding b[9];
+        for (uint32_t i = 0; i < 9; i++)
+            b[i] = { i + 1, i < 7 ? VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE : i == 7 ? VK_DESCRIPTOR_TYPE_SAMPLER : VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+                     1, VK_SHADER_STAGE_COMPUTE_BIT, i == 7 ? &smp : nullptr };
+        VkDescriptorSetLayoutCreateInfo li{ VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 9, b };
         FG_VK(f->CreateDescriptorSetLayout(dev, &li, nullptr, &dsl));
         VkPushConstantRange pr{ VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(Consts) };
         VkPipelineLayoutCreateInfo pi{ VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 1, &dsl, 1, &pr };
@@ -178,6 +179,7 @@ public:
             { spvCut, sizeof spvCut, nullptr, 0, "Cut" },
             { spvHud, sizeof spvHud, nullptr, 0, "Hud" },
             { spvLayers, sizeof spvLayers, spvLayers16, sizeof spvLayers16, "Layers" },
+            { spvConf, sizeof spvConf, nullptr, 0, "Conf" },
             { spvRender, sizeof spvRender, nullptr, 0, "Render" } };
         const VkSpecializationMapEntry se{ 0, 0, sizeof hdr }; const VkSpecializationInfo spec{ 1, &se, sizeof hdr, &hdr };
         auto buildPipe = [&](const uint32_t* words, size_t bytes, const char* entry, VkPipeline& outPipe) -> VkResult {
@@ -206,6 +208,7 @@ public:
         for (int s = 0; s < SLOTS; s++) FG_VK(make(hud[s], w, h, VK_FORMAT_R16_SFLOAT, rw | VK_IMAGE_USAGE_TRANSFER_DST_BIT));
         uint32_t lw = std::max(16u, (uint32_t)(w * flowScale)), lh = std::max(16u, (uint32_t)(h * flowScale));
         FG_VK(make(layers, (lw + 7) / 8, (lh + 7) / 8, VK_FORMAT_R16G16B16A16_SFLOAT, rw));
+        FG_VK(make(conf, (lw + 1) / 2, (lh + 1) / 2, VK_FORMAT_R8G8B8A8_UNORM, rw));
         std::vector<VkExtent2D> dim;
         do { dim.push_back({ lw, lh }); lw = (lw + 1) / 2; lh = (lh + 1) / 2; } while (std::min(lw, lh) >= 16);
         lv.resize(dim.size()); // antes de make(): `all` guarda punteros
@@ -232,8 +235,8 @@ public:
             FG_VK(f->CreateImageView(dev, &vi, nullptr, &all[i]->v));
         }
 
-        const uint32_t sets = SLOTS * ((uint32_t)lv.size() * 5 + 11 + capacity);
-        VkDescriptorPoolSize ps[] = { { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, sets * 6 }, { VK_DESCRIPTOR_TYPE_SAMPLER, sets }, { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, sets } };
+        const uint32_t sets = SLOTS * ((uint32_t)lv.size() * 5 + 12 + capacity);
+        VkDescriptorPoolSize ps[] = { { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, sets * 7 }, { VK_DESCRIPTOR_TYPE_SAMPLER, sets }, { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, sets } };
         VkDescriptorPoolCreateInfo di{ VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0, sets, 3, ps };
         FG_VK(f->CreateDescriptorPool(dev, &di, nullptr, &pool));
         for (int s = 0; s < SLOTS; s++) {
@@ -257,8 +260,10 @@ public:
             FG_VK(pass(flow[s].back(), HUD, full, true, hud[s], { prev, &color[s], &lv[0].flow[0], &lv[0].flow[1], hudPrev, &color[(s + SLOTS - 2) % SLOTS] }));
             flow[s].emplace_back();
             FG_VK(pass(flow[s].back(), LAYERS, { (float)layers.w, (float)layers.h, full.lw, full.lh }, false, layers, { &lv[0].luma[(s + SLOTS - 1) % SLOTS], &lv[0].luma[s], &lv[0].flow[0], &lv[0].flow[1] }));
+            flow[s].emplace_back();
+            FG_VK(pass(flow[s].back(), CONF, { (float)conf.w, (float)conf.h, full.lw, full.lh }, true, conf, { &lv[0].luma[(s + SLOTS - 1) % SLOTS], &lv[0].luma[s], &lv[0].flow[0], &lv[0].flow[1], &hud[s], &layers }));
             for (int k = 0; k < capacity; k++)
-                FG_VK(pass(gen[s][k], RENDER, full, false, out[s][k], { prev, &color[s], &lv[0].flow[0], &lv[0].flow[1], &hud[s], &layers }));
+                FG_VK(pass(gen[s][k], RENDER, full, false, out[s][k], { prev, &color[s], &lv[0].flow[0], &lv[0].flow[1], &hud[s], &layers, &conf }));
         }
         return VK_SUCCESS;
     }
