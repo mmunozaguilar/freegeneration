@@ -155,7 +155,7 @@ struct Swap {
 
     std::thread th; std::mutex m; std::condition_variable cv;
     struct Pending { int s, n; Smoother::Out o[Smoother::MAX]; bool fixed, split, extrap, lowLat; Clock::time_point at; double realGap; int mult; }; // fixed: instantes desde `birth`; si no, desde que la GPU termina
-    const Clock::time_point birth = Clock::now(); Smoother smooth; std::atomic<double> lat{ 0 }, realHz{ 0 }; // lat: ms GPU; realHz: refresco real de esta pantalla
+    const Clock::time_point birth = Clock::now(); Smoother smooth; std::atomic<double> lat{ 0 }, realHz{ 0 }, behind{ 0 }; // lat: ms GPU; behind: ms que el último cuadro esperó por la cola de la pantalla; realHz: refresco real de esta pantalla
     bool has = false, stop = false, replaced = false, hasTiming = false, fifoRelaxed = false; Pending pending{};
     std::atomic<VkResult> state{ VK_SUCCESS };
 
@@ -394,7 +394,9 @@ struct Swap {
 
         // Tope del juego (aplicado just-in-time en acquire()). MangoHud no sirve: va por debajo y contaría los generados.
         const int mult = fill ? 1 : cfg.adaptive ? 2 : cfg.mult; // con Auto no cuenta el que quedó elegido; ×2 es el tope más alto que aún genera
-        const double asked = cfg.limit ? cfg.limit : userCap, cap = asked > 0 ? asked : most / mult;
+        // En calma, casi al ras de los Hz (menos repetidos); si los cuadros esperan más de medio refresco, más lento para vaciar la cola de la pantalla y devolver el retraso.
+        const double calm = behind > 500 / hz ? 0.98 : 0.995;
+        const double asked = cfg.limit ? cfg.limit : userCap, cap = asked > 0 ? asked : (hz > 0 && !fill ? std::min(goal, hz * calm) : most) / mult;
         paceCap = (cap > 0 && (asked > 0 || ((fill || mult > 1) && !cfg.off))) ? cap : 0; // el que pide el usuario vale también sin interpolar
         return state;
     }
@@ -468,6 +470,7 @@ struct Swap {
                 if (stop) return;
                 p = pending;
             }
+            behind = ms(Clock::now() - p.at);
             auto updateLat = [&](bool late, Clock::time_point done) {
                 if (const double x = ms(done - p.at), y = lat; !late || x < y) lat = y + (x - y) * (x > y ? 0.3 : 0.05); // si ya había terminado, x es de más
             };

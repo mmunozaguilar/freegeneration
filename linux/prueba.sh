@@ -193,8 +193,8 @@ b.set("FG_MULTIPLIER", 1); b.set("FG_ADAPTIVE", 1); assert not b.rate["free"]  #
 b.set("FG_ADAPTIVE", 2); assert not b.rate["free"] and "Usted ve hasta" in b.rate["text"]; b.store(); assert v.load("42")["FG_ADAPTIVE"] == "2"  # y con 2 por dentro lo pone la capa
 b.forget(); assert not (v.PROFILES / "42").exists() and b.p["FG_MULTIPLIER"] == 2 and b.p["FG_INSIDE"] == 0
 assert b.rate["free"]
-b.set("FG_INSIDE", 1); hz = round(app.primaryScreen().refreshRate()); assert b.rate["real"] == int(hz * 0.98 / 2) and b.rate["shown"] == 2 * b.rate["real"], b.rate
-b.setScreenHz(144); assert b.rate["real"] == int(144 * 0.98 / 2) and b.rate["shown"] == 2 * b.rate["real"], b.rate; b.setScreenHz(hz)
+b.set("FG_INSIDE", 1); hz = round(app.primaryScreen().refreshRate()); assert b.rate["real"] == int(hz * 0.995 / 2) and b.rate["shown"] == 2 * b.rate["real"], b.rate
+b.setScreenHz(144); assert b.rate["real"] == int(144 * 0.995 / 2) and b.rate["shown"] == 2 * b.rate["real"], b.rate; b.setScreenHz(hz)
 b.set("FG_MULTIPLIER", 4); b.set("FG_FPS_LIMIT", hz // 2); r = b.rate; assert (r["real"], r["shown"]) == (hz // 4, hz // 4 * 4) and "frena" in r["note"], r  # nunca promete más que la pantalla
 b.set("FG_SMOOTH", 1); r = b.rate; assert (r["real"], r["shown"]) == (hz // 2, hz) and r["note"] and "frena" not in r["note"], r
 b.forget(); (v.PROFILES / "42").write_text("FG_MULTIPLIER=dos\nFG_FPS_LIMIT=auto\n\nbasura\n"); b.pick(0); assert b.p["FG_MULTIPLIER"] == 2 and b.p["FG_FPS_LIMIT"] == 0
@@ -350,8 +350,8 @@ ns = v.HOME / "nsteam"; (ns / "steamapps").mkdir(parents=True)
 b = v.Backend(steam=ns, screens=[{"name": "", "hz": 0, "label": "Automática (ventana)"}, {"name": "A", "hz": 180, "label": "A · 180 Hz"}, {"name": "B", "hz": 144, "label": "B · 144 Hz"}])
 assert b.games[0]["name"] == "Nueve" and b.games[0]["source"] == "steam", b.games
 b.pick(0); b.set("FG_INSIDE", 1)
-b.selectScreen(1); assert b.selectedScreen == 1 and b._hz == 180 and b.rate["real"] == int(180 * 0.98 / 2), b.rate
-b.selectScreen(2); assert b._hz == 144 and b.rate["real"] == int(144 * 0.98 / 2), b.rate
+b.selectScreen(1); assert b.selectedScreen == 1 and b._hz == 180 and b.rate["real"] == int(180 * 0.995 / 2), b.rate
+b.selectScreen(2); assert b._hz == 144 and b.rate["real"] == int(144 * 0.995 / 2), b.rate
 b.selectScreen(0); assert b.selectedScreen == 0 and b._hz == b._window_hz
 b.setScreenHz(120); assert b._hz == 120 and b._window_hz == 120, b.rate
 b.timer.stop(); del b

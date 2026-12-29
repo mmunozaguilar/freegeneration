@@ -847,7 +847,7 @@ class Backend(QObject):
         text = note = ""; advice = 0
         if self.p["FG_ADAPTIVE"]: real, text = 0, f"Usted ve hasta {min(self.p['FG_TARGET_FPS'] or hz, hz)}"
         elif not real and m == 1: text = "Sin generar cuadros"
-        elif not real and inside: real = int(hz * 0.98 / m)  # como layer.cpp
+        elif not real and inside: real = int(hz * 0.995 / m)  # como layer.cpp
         elif not real and self.p["FG_MANGOHUD"]: real = hz // m
         elif not real: text, advice = "El juego va sin límite", hz // m
         if real * m > hz > 0:  # la pantalla no enseña más; por dentro y sin suavizar, además, el juego espera a que salgan todos
