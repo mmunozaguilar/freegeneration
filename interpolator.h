@@ -14,7 +14,7 @@ class Interpolator {
     struct Tex { Com<ID3D11Texture2D> t; Com<ID3D11ShaderResourceView> s; Com<ID3D11UnorderedAccessView> u; UINT w = 0, h = 0; };
     struct Level { Tex luma[2], flow[2], tmp; }; // luma[cuadro], flow[sentido]
     struct Consts { float w, h, lw = 0, lh = 0, t = 0, scale = 1; UINT coarsest = 0; float opt = 0; };
-    enum { LUMA, DOWN, SEARCH, MEDIAN, CUT, HUD, LAYERS, CONF, RENDER, SHADERS };
+    enum { LUMA, DOWN, SEARCH, MEDIAN, CUT, HUD, LAYERS, CONF, RENDER, RENDER2, SHADERS };
 
     Com<ID3D11Device> dev;
     Com<ID3D11DeviceContext> ctx;
@@ -35,18 +35,20 @@ class Interpolator {
         return uav ? dev->CreateUnorderedAccessView(x.t.Get(), nullptr, &x.u) : S_OK;
     }
 
-    void run(int shader, ID3D11UnorderedAccessView* out, Consts c, std::initializer_list<ID3D11ShaderResourceView*> in) {
+    void run(int shader, ID3D11UnorderedAccessView* out, Consts c, std::initializer_list<ID3D11ShaderResourceView*> in, ID3D11UnorderedAccessView* out2 = nullptr) {
         ID3D11ShaderResourceView* none[7] = {};
-        ID3D11UnorderedAccessView* noUav = nullptr;
+        ID3D11UnorderedAccessView* uavs[2] = { out, out2 };
+        ID3D11UnorderedAccessView* noUavs[2] = {};
+        UINT uavCount = out2 ? 2u : 1u;
         ctx->CSSetShaderResources(0, 7, none); // antes de escribir en una textura que se acaba de leer
-        ctx->CSSetUnorderedAccessViews(0, 1, &out, nullptr);
+        ctx->CSSetUnorderedAccessViews(0, uavCount, uavs, nullptr);
         ctx->CSSetShaderResources(0, (UINT)in.size(), in.begin());
         ctx->UpdateSubresource(cb.Get(), 0, nullptr, &c, 0, 0);
         ctx->CSSetConstantBuffers(0, 1, cb.GetAddressOf());
         ctx->CSSetSamplers(0, 1, smp.GetAddressOf());
         ctx->CSSetShader(cs[shader].Get(), nullptr, 0);
         ctx->Dispatch(((UINT)c.w + 7) / 8, ((UINT)c.h + 7) / 8, 1);
-        ctx->CSSetUnorderedAccessViews(0, 1, &noUav, nullptr);
+        ctx->CSSetUnorderedAccessViews(0, uavCount, noUavs, nullptr);
     }
 
     Consts full(float t, float opt) const { return { (float)color[0].w, (float)color[0].h, (float)lv[0].luma[0].w, (float)lv[0].luma[0].h, t, 1, 0, opt }; }
@@ -64,7 +66,7 @@ public:
     HRESULT init(ID3D11Device* device, UINT w, UINT h, DXGI_FORMAT fmt, float flowScale, const char* hlsl, size_t hlslSize) {
         dev = device;
         dev->GetImmediateContext(&ctx);
-        const char* entry[SHADERS] = { "Luma", "Down", "Search", "Median", "Cut", "Hud", "Layers", "Conf", "Render" };
+        const char* entry[SHADERS] = { "Luma", "Down", "Search", "Median", "Cut", "Hud", "Layers", "Conf", "Render", "Render2" };
         const D3D_SHADER_MACRO macros[] = {
             { "FG_HDR_MODE", fmt == DXGI_FORMAT_R16G16B16A16_FLOAT ? "2" : "0" },
             { nullptr, nullptr }
@@ -128,6 +130,14 @@ public:
     // t en (0,1): cuadro interpolado; t = 1: el cuadro real más nuevo; t > 1: cuadro extrapolado hacia adelante.
     void render(float t, ID3D11UnorderedAccessView* out) {
         run(RENDER, out, full(t, (float)perf), { color[1 - cur].s.Get(), color[cur].s.Get(), lv[0].flow[0].s.Get(), lv[0].flow[1].s.Get(), hud[cur].s.Get(), layers.s.Get(), conf.s.Get() });
+    }
+
+    // Dos cuadros interpolados en una sola pasada (t0, t1 en (0, 1)).
+    void render2(float t0, float t1, ID3D11UnorderedAccessView* o0, ID3D11UnorderedAccessView* o1) {
+        if (t0 >= 1.0f || t1 >= 1.0f) { render(t0, o0); render(t1, o1); return; }
+        Consts c = full(t0, (float)perf);
+        c.scale = t1;
+        run(RENDER2, o0, c, { color[1 - cur].s.Get(), color[cur].s.Get(), lv[0].flow[0].s.Get(), lv[0].flow[1].s.Get(), hud[cur].s.Get(), layers.s.Get(), conf.s.Get() }, o1);
     }
 
     ID3D11ShaderResourceView* flowFwdSrv() const { return lv.empty() ? nullptr : lv[0].flow[0].s.Get(); }

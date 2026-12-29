@@ -27,8 +27,10 @@ RWTexture2D<float>  OutL : register(u0);
 RWTexture2D<float2> OutF : register(u0);
 #if !defined(VULKAN) && defined(FG_HDR_MODE) && FG_HDR_MODE == 2
 RWTexture2D<float4> OutC : register(u0);
+RWTexture2D<float4> OutC2 : register(u1);
 #else
 RWTexture2D<unorm float4> OutC : register(u0);
+RWTexture2D<unorm float4> OutC2 : register(u1);
 #endif
 RWTexture2D<float4> OutV : register(u0);
 
@@ -852,4 +854,172 @@ float far(float3 a, float3 b) { float3 d = abs(a - b); return max(d.r, max(d.g, 
         acc += sum[j] = float4((w.x * (i ? sharp(T0, a) : cA) + w.y * (i ? sharp(T1, z) : cZ)) / (w.x + w.y), 1) * k;
     }
     OutC[id.xy] = float4(dec(hud > 0 ? lerp(acc.rgb / acc.a, fijo, hud) : acc.rgb / acc.a), 1);
+}
+
+// Helper compartido para Render2: equivalente a la rama de interpolación (sub en (0, 1)) de Render.
+float3 renderSub(float sub, float2 p, float hud, float3 c0, float3 c1, float4 lay, float4 kc, bool useConf, float2 f0p) {
+    static const float2 D[5] = { {-1.5,-1.5}, {1.5,-1.5}, {-1.5,1.5}, {1.5,1.5}, {0,0} };
+    float3 fijo = hud > 0 ? lerp(c0, c1, sub) : 0;
+    bool good = false; float4 acc = 0, sum[3]; float2 done[3]; uint i, j;
+    [unroll] for (i = 0; i < 3; i++) { done[i] = 1e9; sum[i] = 0; }
+    if (any(lay != 0)) {
+        float2 bg = lay.xy, v = lay.zw, a = p - sub * v, z = p + (1 - sub) * v; float3 e = 0;
+        [unroll] for (j = 0; j < 5; j++) {
+            float3 A = enc(T0.SampleLevel(S, (a + D[j]) / size, 0).rgb), Z = enc(T1.SampleLevel(S, (z + D[j]) / size, 0).rgb);
+            e += float3(dot(abs(A - Z), 1.0 / 15), dot(abs(A - enc(T1.SampleLevel(S, (a + bg + D[j]) / size, 0).rgb)), 1.0 / 15), dot(abs(Z - enc(T0.SampleLevel(S, (z - bg + D[j]) / size, 0).rgb)), 1.0 / 15));
+        }
+        if (e.x < 1 && min(e.y, e.z) - 2 * e.x > 0.015) return dec(lerp(lerp(sharp(T0, a), sharp(T1, z), sub), fijo, hud));
+        a = p - sub * bg; z = p + (1 - sub) * bg;
+        if (all(a > 0 && a < size && z > 0 && z < size)) {
+            float3 A = enc(T0.SampleLevel(S, a / size, 0).rgb), Z = enc(T1.SampleLevel(S, z / size, 0).rgb); float2 r = v - bg, d = 0;
+            [unroll] for (j = 0; j < 6; j++) {
+                float2 o = r * float(int(j) < 3 ? int(j) - 3 : int(j) - 2) / 4;
+                d += float2(dot(abs(A - enc(T0.SampleLevel(S, (a + o) / size, 0).rgb)), 1.0 / 18), dot(abs(Z - enc(T1.SampleLevel(S, (z + o) / size, 0).rgb)), 1.0 / 18));
+            }
+            float m = dot(abs(A - Z), 1.0 / 3);
+            if (m > 0.06) {
+                float2 dfBg = float2(length(flowLin(F0, a) - bg), length(flowLin(F1, z) + bg));
+                bool flowClear = min(dfBg.x, dfBg.y) < 2.0 && max(dfBg.x, dfBg.y) > max(8.0, 0.5 * length(r));
+                if (flowClear && (dfBg.x < dfBg.y ? d.y - d.x : d.x - d.y) > 0.15 * m)
+                    return dec(lerp(dfBg.x < dfBg.y ? sharp(T0, a) : sharp(T1, z), fijo, hud));
+                if (abs(d.x - d.y) > 0.5 * m) return dec(lerp(d.x < d.y ? sharp(T0, a) : sharp(T1, z), fijo, hud));
+            }
+        }
+    }
+    [loop] for (i = 0; i < 11; i++) {
+        if (good) break;
+        if (opt && i > 1 && i < 10) continue;
+        float2 v = 0;
+        if (i == 0) v = flowLin(F0, p - sub * f0p);
+        else if (i == 1) v = -flowLin(F1, p - (1 - sub) * flowLin(F1, p));
+        else if (i < 6) v = flowNear(F0, p + 2 * D[i - 2]);
+        else if (i < 10) v = -flowNear(F1, p + 2 * D[i - 6]);
+        bool dup = false;
+        [unroll] for (j = 0; j < 3; j++) if (!dup && distance(v, done[j]) < (i == 10 ? 0.1 : 0.75)) { acc += sum[j]; dup = true; }
+        if (dup) continue;
+        float2 a = p - sub * v, z = p + (1 - sub) * v;
+        float2 df = float2(length(flowLin(F0, a) - v), length(flowLin(F1, z) + v));
+        float vLen = length(v);
+        float tol = 8 + 0.05 * vLen;
+        float2 inB = float2(inside(a), inside(z));
+        float2 c = saturate(2 - df / tol) * inB;
+        float2 seen = i < 10 ? 1 - float2(M.SampleLevel(S, a / size, 0), M.SampleLevel(S, z / size, 0)) : 1;
+        c *= seen;
+        float3 cA = 0, cZ = 0;
+        if (i == 0) {
+            cA = sharp(T0, a); cZ = sharp(T1, z);
+            if (c.x * c.y > 0.99 && far(cA, cZ) < 0.012) { acc = float4(lerp(cA, cZ, sub), 1); break; }
+        }
+        float e = 0, eStruct = 0, blendT = sub;
+        if (c.x * c.y > 0) {
+            float3 dm = 0, d2 = 0, mA = 0, a2 = 0;
+            [unroll] for (j = 0; j < 5; j++) {
+                float3 A = enc(T0.SampleLevel(S, (a + D[j]) / size, 0).rgb);
+                float3 d = A - enc(T1.SampleLevel(S, (z + D[j]) / size, 0).rgb);
+                float diff = dot(abs(d), 1.0 / 15);
+                if (j == 4 && !useConf && hud == 0 && i < 10 && c.x * c.y > 0.99) {
+                    float spark = smoothstep(0.12, 0.36, 5 * diff) * (1 - smoothstep(0.01, 0.04, 1.25 * e));
+                    blendT = lerp(sub, smoothstep(0.0, 1.0, sub), spark);
+                }
+                e += diff;
+                dm += d * 0.2; d2 += d * d * 0.2;
+                mA += A * 0.2; a2 += A * A * 0.2;
+            }
+            float stdD = sqrt(max(0.0, dot(d2 - dm * dm, 1.0 / 3)));
+            float stdA = sqrt(max(0.0, dot(a2 - mA * mA, 1.0 / 3)));
+            float relShift = min(0.5, abs(dot(dm, 1.0 / 3)) / (dot(mA, 1.0 / 3) + 0.05));
+            eStruct = max(0.0, stdD - relShift * stdA);
+        }
+        float fadeTrust = smoothstep(0.55, 0.85, c.x * c.y) * smoothstep(0.05, 0.015, eStruct);
+        float eRank = lerp(e, eStruct + 0.02 * e, fadeTrust);
+        float occPen = 0, eForK = eRank;
+        if (useConf) {
+            if (max(kc.x, kc.y) > 0.35 && kc.z < 0.4 && c.x * c.y < 0.15 && i == 10 && min(seen.x, seen.y) > 0.95) {
+                float visDf = kc.x > kc.y ? df.x : df.y;
+                occPen = 0.08 * smoothstep(0.35, 0.75, max(kc.x, kc.y)) * saturate((visDf - 1.0) / 5.0);
+            }
+            if (kc.w < 0.60 && kc.z > 0.25 && i < 2 && c.x * c.y > 0.75 && max(kc.x, kc.y) > 0.25 && min(seen.x, seen.y) > 0.95) {
+                float ephBg = smoothstep(0.25, 0.65, kc.z) * (1.0 - smoothstep(0.20, 0.60, kc.w));
+                eForK = lerp(eRank, min(eRank, 0.025), ephBg);
+            }
+        }
+        float k = 0.01 / (lerp(0.3 + 0.5 * (1 - max(c.x, c.y)), eForK, c.x * c.y) + (i < 10 ? 0.002 : 0) + occPen + 0.01);
+        k *= k;
+        if (useConf && min(seen.x, seen.y) > 0.95) {
+            if (max(kc.x, kc.y) > 0.35 && kc.z < 0.4 && max(c.x, c.y) < 0.25)
+                k *= lerp(1.0, 0.15, smoothstep(0.35, 0.75, max(kc.x, kc.y)));
+            if (kc.w < 0.60 && kc.z > 0.25 && i >= 2) {
+                float ephW = smoothstep(0.25, 0.65, kc.z) * (1.0 - smoothstep(0.20, 0.60, kc.w));
+                if (i < 10) k *= lerp(1.0, 0.15, ephW * smoothstep(0.04, 0.14, eRank));
+                else if (max(kc.x, kc.y) < 0.25) k *= lerp(1.0, 1.4, ephW * (1.0 - smoothstep(0.08, 0.22, eRank)));
+            }
+        }
+        j = min(i, 2); done[j] = v; sum[j] = 0;
+        if (k < 0.02 * acc.a) continue;
+        float2 wBase = c + 0.1;
+        if (eRank > 0.14 && inB.x * inB.y > 0) {
+            float2 cGood = saturate(1.5 - df / (1.8 + 0.03 * vLen)) * seen;
+            float2 cBad  = saturate(1.5 - df / (7.5 + 0.08 * vLen)) * seen;
+            float disocc = max(cGood.x * (1 - cBad.y), cGood.y * (1 - cBad.x));
+            wBase = lerp(wBase, cGood + 0.005, disocc * saturate((eRank - 0.14) / 0.12));
+        }
+        if (useConf && max(kc.x, kc.y) > 0.25) {
+            if (kc.z < 0.4) {
+                float occStr = smoothstep(0.35, 0.75, max(kc.x, kc.y));
+                if (kc.x > kc.y && c.x > c.y + 0.35 && (c.x * c.y < 0.15 || eRank > 0.04))
+                    wBase.y = lerp(wBase.y, 0.002, occStr * (c.x * c.y < 0.15 ? 1.0 : smoothstep(0.04, 0.14, eRank)));
+                else if (kc.y > kc.x && c.y > c.x + 0.35 && (c.x * c.y < 0.15 || eRank > 0.04))
+                    wBase.x = lerp(wBase.x, 0.002, occStr * (c.x * c.y < 0.15 ? 1.0 : smoothstep(0.04, 0.14, eRank)));
+            } else if (eRank > 0.025 && c.x * c.y > 0.5 && min(seen.x, seen.y) > 0.95) {
+                float ephSide = smoothstep(0.25, 0.60, max(kc.x, kc.y)) * smoothstep(0.025, 0.09, eRank);
+                if (kc.x > kc.y) wBase.y = lerp(wBase.y, 0.005, ephSide);
+                else wBase.x = lerp(wBase.x, 0.005, ephSide);
+            }
+        }
+        if (!useConf && i < 10 && hud == 0 && min(seen.x, seen.y) > 0.99 && inB.x * inB.y > 0 &&
+            min(df.x, df.y) < 1.5 && max(df.x, df.y) > 2 * tol) {
+            if (df.x > df.y) wBase.x = 0.005;
+            else wBase.y = 0.005;
+        }
+        float2 w = float2(1 - blendT, blendT) * wBase * (seen + 1e-3);
+#ifdef VULKAN
+        if (eRank > 0.035 && abs(c.x - c.y) > 0.25) {
+            float trust = smoothstep(0.035, 0.15, eRank) * saturate(abs(c.x - c.y));
+            w *= lerp(float2(1, 1), max(c, 0.08), trust);
+        }
+#endif
+        if (i < 2) good = eRank < 0.012 && c.x * c.y > 0.99;
+        acc += sum[j] = float4((w.x * (i ? sharp(T0, a) : cA) + w.y * (i ? sharp(T1, z) : cZ)) / (w.x + w.y), 1) * k;
+    }
+    return dec(hud > 0 ? lerp(acc.rgb / acc.a, fijo, hud) : acc.rgb / acc.a);
+}
+
+// Dos sub-cuadros interpolados en una sola pasada: t0 = t (OutC), t1 = scale (OutC2), ambos en (0, 1).
+[numthreads(8, 8, 1)] void Render2(uint3 id : SV_DispatchThreadID) {
+    if (any(id.xy >= uint2(size))) return;
+    float t0 = t, t1 = scale;
+    float2 cutSig = F0[uint2(0, 0)];
+    if (cutSig.x >= CUT * 0.99) {
+        bool p0 = cutSig.y > 0.5 || t0 >= 0.5, p1 = cutSig.y > 0.5 || t1 >= 0.5;
+        float3 r0 = (!p0 || !p1) ? T0[id.xy].rgb : 0;
+        float3 r1 = ( p0 ||  p1) ? T1[id.xy].rgb : 0;
+        OutC[id.xy]  = float4(p0 ? r1 : r0, 1);
+        OutC2[id.xy] = float4(p1 ? r1 : r0, 1);
+        return;
+    }
+    float hud = M[id.xy];
+    float3 c0 = hud > 0 ? enc(T0[id.xy].rgb) : 0;
+    float3 c1 = hud > 0 ? enc(T1[id.xy].rgb) : 0;
+    if (hud > 0.99) {
+        OutC[id.xy]  = float4(dec(lerp(c0, c1, t0)), 1);
+        OutC2[id.xy] = float4(dec(lerp(c0, c1, t1)), 1);
+        return;
+    }
+    float2 p = id.xy + 0.5;
+    float4 lay = L[uint2(p * cells()) / 2] * (size / lumaSize).xyxy;
+    float4 kc = hud < 0.02 ? K.SampleLevel(S, p / size, 0) : float4(0, 0, 0, 1);
+    bool useConf = kc.w <= 0.85 && (max(kc.x, kc.y) > 0.25 || kc.z > 0.25);
+    float2 f0p = flowLin(F0, p);
+    OutC[id.xy]  = float4(renderSub(t0, p, hud, c0, c1, lay, kc, useConf, f0p), 1);
+    OutC2[id.xy] = float4(renderSub(t1, p, hud, c0, c1, lay, kc, useConf, f0p), 1);
 }
