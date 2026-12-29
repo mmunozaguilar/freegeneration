@@ -3,6 +3,7 @@
 //   2 = Calidad: FGNet v2 (CNN propia FP16, 4 pases, 5.380 params + Catmull-Rom 5-tap + Lanczos2 no-2x + RCAS)
 //   3 = Máximo:  FGHíbrido (FGNet v2 en cuadros reales + FGTemp temporal-espacial con flujo óptico/HUD de Interpolator;
 //                cuadros interpolados usan FGNet v2 sin contaminar el historial temporal)
+//   4 = Entero:  resuelto en fuera.cpp vía vkCmdBlitImage(VK_FILTER_NEAREST) con 0 pases de shader extra (pixel art)
 #pragma once
 #include "interpolator_vk.h"
 #include "Easu.h"

@@ -2,6 +2,7 @@
 #pragma once
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #ifndef _WIN32
@@ -18,7 +19,8 @@ struct Settings {
     float flow = 0.5f;      // resolución del flujo óptico respecto al juego: 0,25 a 1
     bool perf = false;      // más barato, algo peor
     float ui = 0.5f;        // protección del HUD: 0 nada, 1 máxima
-    int scale = 0;                         // 0 no, 1 rápido (FSR 1 / Lanczos3), 2 calidad (FGNet), 3 máximo (Híbrido: FGNet + FGTemp)
+    int scale = 0;                         // 0 no, 1 rápido (FSR 1 / Lanczos3), 2 calidad (FGNet), 3 máximo (Híbrido: FGNet + FGTemp), 4 entero (pixel art / nearest)
+    int cropTop = -1;       // solo Linux por fuera: -1 auto (metadatos compositor), 0 no recortar barra, 1..256 píxeles desde arriba
     int adaptive = 0;       // 1: elige el multiplicador entero que más se acerca al objetivo. 2 (solo Linux): el juego va suelto y solo se generan los cuadros que faltan
     int target = 0;         // objetivo de adaptive, en fps; 0 = los Hz de la pantalla
     int limit = 0;          // fps del juego, sin contar los generados; 0 = automático. Solo lo aplica la capa de Linux
@@ -35,7 +37,11 @@ struct Settings {
     // Un valor que no vale se ignora y devuelve false.
     bool set(const char* name, const char* value) {
         char* end; const float v = strtof(value, &end);
-        if (end == value || *end) { if (strcmp(name, "FG_TARGET_FPS") || strcmp(value, "auto")) return false; target = 0; return true; }
+        if (end == value || *end) {
+            if (!strcmp(name, "FG_TARGET_FPS") && !strcmp(value, "auto")) { target = 0; return true; }
+            if (!strcmp(name, "FG_CROP_TOP") && !strcmp(value, "auto")) { cropTop = -1; return true; }
+            return false;
+        }
         auto is = [&](const char* n, float lo, float hi, bool whole) { return !strcmp(name, n) && v >= lo && v <= hi && (!whole || v == (int)v); };
         if (is("FG_MULTIPLIER", 1, 6, true)) mult = (int)v;
         else if (is("FG_FLOW_SCALE", 0.25f, 1, false)) flow = v;
@@ -49,7 +55,8 @@ struct Settings {
         else if (is("FG_SMOOTH", 0, 1, true)) smooth = v;
         else if (is("FG_LOW_LATENCY", 0, 1, true)) lowLatency = v;
         else if (is("FG_EXTRAPOLATE", 0, 1, true)) extrapolate = v;
-        else if (is("FG_SCALE", 0, 3, true)) scale = (int)v;
+        else if (is("FG_SCALE", 0, 4, true)) scale = (int)v;
+        else if (is("FG_CROP_TOP", 0, 256, true)) cropTop = (int)v;
         else if (is("FG_SHOW_FPS", 0, 1, true)) showFps = v;
         else if (is("FG_SHARPEN", 0, 1, false)) sharpen = v;
         else if (is("FG_LOG", 0, 1, true)) log = v;
@@ -57,6 +64,78 @@ struct Settings {
         return true;
     }
 };
+
+// Recorte seguro de área cliente sobre una captura (prioriza SPA_META_VideoCrop, luego FG_CROP_TOP y por último
+// la geometría cliente real reportada por KWin en org_kde_plasma_window::client_geometry).
+struct CropRect { int x = 0, y = 0; uint32_t w = 0, h = 0; };
+
+inline CropRect computeClientCrop(uint32_t capW, uint32_t capH,
+                                  bool hasMetaCrop, int metaX, int metaY, uint32_t metaW, uint32_t metaH,
+                                  bool hasWinClient, int winX, int winY, int winW, int winH,
+                                  int cliX, int cliY, int cliW, int cliH,
+                                  int cropTopSetting, double monScale = 0.0) {
+    CropRect r{ 0, 0, capW, capH };
+    if (capW < 64 || capH < 64) return r;
+
+    if (hasMetaCrop && metaX >= 0 && metaY >= 0 && metaW >= 64 && metaH >= 64 &&
+        uint32_t(metaX) + metaW <= capW && uint32_t(metaY) + metaH <= capH) {
+        r = { metaX, metaY, metaW, metaH };
+    }
+
+    if (cropTopSetting == 0) return r;
+    if (cropTopSetting > 0) {
+        if (r.h <= 64) return r;
+        const uint32_t top = std::min<uint32_t>(uint32_t(cropTopSetting), r.h - 64);
+        r.y += int(top);
+        r.h -= top;
+        return r;
+    }
+
+    if (hasWinClient && winW >= 64 && winH >= 64 && cliW >= 64 && cliH >= 64 &&
+        cliX >= winX && cliY >= winY &&
+        (cliX - winX) + cliW <= winW && (cliY - winY) + cliH <= winH &&
+        (cliW < winW || cliH < winH)) {
+        const double sx = double(r.w) / double(winW);
+        const double sy = double(r.h) / double(winH);
+        const double maxS = std::max(sx, sy);
+        if (maxS > 0.0 && std::fabs(sx - sy) <= 0.03 * maxS) {
+            bool alreadyClient = false;
+            if (monScale > 0.0) {
+                const double errCli = std::fabs(double(r.w) - cliW * monScale) + std::fabs(double(r.h) - cliH * monScale);
+                const double errWin = std::fabs(double(r.w) - winW * monScale) + std::fabs(double(r.h) - winH * monScale);
+                if (errCli <= 2.0 && errWin > 4.0) alreadyClient = true;
+            }
+            if (!alreadyClient) {
+                const uint32_t dx = uint32_t(std::max(0L, std::lround((cliX - winX) * sx)));
+                const uint32_t dy = uint32_t(std::max(0L, std::lround((cliY - winY) * sy)));
+                if (dx + 64 <= r.w && dy + 64 <= r.h) {
+                    const uint32_t dw = std::clamp<uint32_t>(uint32_t(std::lround(cliW * sx)), 64u, r.w - dx);
+                    const uint32_t dh = std::clamp<uint32_t>(uint32_t(std::lround(cliH * sy)), 64u, r.h - dy);
+                    r.x += int(dx);
+                    r.y += int(dy);
+                    r.w = dw;
+                    r.h = dh;
+                }
+            }
+        }
+    }
+    return r;
+}
+
+// Escalado por múltiplos enteros (FG_Scale=4 / entero): k >= 2 agranda exacto sin emborronar; k < 2 queda 1x centrado.
+struct IntegerScaleLayout { int k = 1; uint32_t upW = 0, upH = 0; int32_t offX = 0, offY = 0; };
+
+inline IntegerScaleLayout computeIntegerScale(uint32_t inW, uint32_t inH, uint32_t screenW, uint32_t screenH) {
+    IntegerScaleLayout out{};
+    if (!inW || !inH) return out;
+    const int k = std::min(int(screenW / inW), int(screenH / inH));
+    out.k = std::max(1, k);
+    out.upW = out.k >= 2 ? inW * uint32_t(out.k) : std::min(inW, screenW);
+    out.upH = out.k >= 2 ? inH * uint32_t(out.k) : std::min(inH, screenH);
+    out.offX = screenW >= out.upW ? int32_t(screenW - out.upW) / 2 : 0;
+    out.offY = screenH >= out.upH ? int32_t(screenH - out.upH) / 2 : 0;
+    return out;
+}
 
 // Duración media de un cuadro del juego. Al empezar es la media exacta: con 0,05 fijo, un primer cuadro raro tardaba segundos en olvidarse.
 struct FrameMean {

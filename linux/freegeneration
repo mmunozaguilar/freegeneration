@@ -15,7 +15,8 @@ FG_Performance=0|1      más barato para la GPU, algo peor (0)
 FG_Smooth=0|1           ritmo parejo y tirones más cortos, con algo más de retraso (0)
 FG_Low_Latency=0|1      baja latencia: suelta antes el cuadro real / tearing por fuera; ideal con VRR (0)
 FG_Extrapolate=0|1      extrapolación experimental (t > 1): latencia mínima, más artefactos en bordes (0)
-FG_Scale=no|rapido|calidad|maximo  agranda el juego, en una ventana más pequeña que la pantalla, hasta llenarla. Solo por fuera (no)
+FG_Scale=no|rapido|calidad|maximo|entero  agranda el juego, en una ventana más pequeña que la pantalla, hasta llenarla. Solo por fuera (no)
+FG_Crop_Top=auto|0|N    recorta N px arriba (barra de título); auto usa metadatos del compositor. Solo por fuera (auto)
 FG_Flow_Scale=0.25…1    resolución a la que busca el movimiento (0.5)
 FG_UI_Threshold=0…1     protección del HUD: 0 ninguna, 1 máxima (0.5)
 FG_Sharpen=0…1          nitidez FidelityFX RCAS por dentro y por fuera (0)
@@ -43,7 +44,8 @@ ajuste() {
     FG_ADAPTIVE) case $v in 0|1|2) ;; true) v=1 ;; false) v=0 ;; *) fallo "$1=$2 no vale: 0, 1 o 2"; return ;; esac ;;
     FG_PERFORMANCE|FG_SMOOTH|FG_LOW_LATENCY|FG_EXTRAPOLATE|FG_FREESYNC|FG_MANGOHUD|FG_SHOW_FPS|FG_LOG) case $v in 0|1) ;; true) v=1 ;; false) v=0 ;; *) fallo "$1=$2 no vale: 0 o 1"; return ;; esac ;;
     FG_INSIDE) case $v in 0|1|solo) ;; true) v=1 ;; false) v=0 ;; *) fallo "$1=$2 no vale: 0, 1 o solo"; return ;; esac ;;
-    FG_SCALE) case $v in 0|no) v=0 ;; 1|rapido|rápido) v=1 ;; 2|calidad|fgnet) v=2 ;; 3|maximo|máximo|hibrido|híbrido) v=3 ;; *) fallo "$1=$2 no vale: no, rapido, calidad o maximo"; return ;; esac ;;
+    FG_SCALE) case $v in 0|no) v=0 ;; 1|rapido|rápido) v=1 ;; 2|calidad|fgnet) v=2 ;; 3|maximo|máximo|hibrido|híbrido) v=3 ;; 4|entero|integer) v=4 ;; *) fallo "$1=$2 no vale: no, rapido, calidad, maximo o entero"; return ;; esac ;;
+    FG_CROP_TOP) case $v in auto) ;; no) v=0 ;; *[!0-9]*|'') fallo "$1=$2 no vale: auto o píxeles (0 a 256)"; return ;; *) entre 0 "$v" 256 || { fallo "$1=$2 no vale: de 0 a 256"; return; } ;; esac ;;
     FG_FLOW_SCALE) entre 0.25 "$v" 1 || { fallo "$1=$2 no vale: de 0.25 a 1"; return; } ;;
     FG_UI_THRESHOLD) entre 0 "$v" 1 || { fallo "$1=$2 no vale: de 0 a 1"; return; } ;;
     FG_SHARPEN) entre 0 "$v" 1 || { fallo "$1=$2 no vale: de 0 a 1"; return; } ;;
