@@ -86,6 +86,7 @@ struct Window {
     int cx = 0, cy = 0, cw = 0, ch = 0;
     bool hasClient = false;
     bool ready = false, gone = false;
+    std::string app;
 };
 static std::deque<Window> windows;
 static Window* target;
@@ -110,13 +111,14 @@ static bool inFront(const Window& w) {
 static const org_kde_plasma_window_listener winL = [] {
     org_kde_plasma_window_listener l{};
 #define SKIP(name, ...) l.name = [](void*, org_kde_plasma_window*, ##__VA_ARGS__) {}
-    SKIP(app_id_changed, const char*); SKIP(virtual_desktop_changed, int32_t); SKIP(themed_icon_name_changed, const char*);
+    SKIP(virtual_desktop_changed, int32_t); SKIP(themed_icon_name_changed, const char*);
     SKIP(parent_window, org_kde_plasma_window*); SKIP(icon_changed);
     SKIP(virtual_desktop_entered, const char*); SKIP(virtual_desktop_left, const char*); SKIP(application_menu, const char*, const char*);
     SKIP(activity_entered, const char*); SKIP(activity_left, const char*); SKIP(resource_name_changed, const char*);
 #undef SKIP
     l.state_changed = [](void* d, org_kde_plasma_window*, uint32_t s) { auto w = (Window*)d; w->state = s; if (w == target || active(*w)) targetChanged(); };
     l.pid_changed = [](void* d, org_kde_plasma_window*, uint32_t p) { ((Window*)d)->pid = p; };
+    l.app_id_changed = [](void* d, org_kde_plasma_window*, const char* a) { ((Window*)d)->app = a; };
     l.title_changed = [](void* d, org_kde_plasma_window*, const char* t) { ((Window*)d)->title = t; };
     l.initial_state = [](void* d, org_kde_plasma_window*) { ((Window*)d)->ready = true; };
     l.geometry = [](void* d, org_kde_plasma_window*, int32_t x, int32_t y, uint32_t w, uint32_t h) {
@@ -1977,12 +1979,13 @@ static bool ofGame(uint32_t pid, int game) {
 
 // Espera a que una ventana del juego lleve dos segundos delante sin cambiar de tamaño: así se salta la mayoría de presentaciones.
 static Window* waitFor(int game) {
+    const char* only = getenv("FREEGENERATION_VENTANA"); // app_id del juego, si su lanzador también abre ventanas
     Window* last = nullptr; int w = 0, h = 0;
     for (int still = 0;; usleep(500'000)) {
         if (kill(game, 0) && errno == ESRCH) { unlink(cache("dentro").c_str()); exit(STOPPED); } // el juego se cerró, quizá a lo bruto
         if (wl_display_roundtrip(dpy) < 0 || wl_display_roundtrip(dpy) < 0) exit(STOPPED); // las ventanas nuevas y sus datos
         Window* now = nullptr;
-        for (auto& i : windows) if (active(i) && i.w >= 640 && i.hh >= 360 && ofGame(i.pid, game)) now = &i;
+        for (auto& i : windows) if (active(i) && i.w >= 640 && i.hh >= 360 && (!only || i.app == only) && ofGame(i.pid, game)) now = &i;
         still = !byLayer() && now && now == last && now->w == w && now->hh == h ? still + 1 : 0;
         if (still == (settings().inside ? 20 : 4)) {
             if (settings().inside && access(cache("motivo").c_str(), F_OK)) tell("motivo", "por dentro no llegó a arrancar; casi siempre es porque el juego usa OpenGL o es de 32 bits");

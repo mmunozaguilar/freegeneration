@@ -49,6 +49,7 @@ mkdir -p "$t/.local/lib/freegeneration"; printf '#!/bin/sh\necho "$1 $2 [$LD_PRE
 l FG_Multiplier=3 ./freegeneration; sleep 0.3; es "sin juego no enciende" "$(cat "$t/auto" 2>/dev/null)" ""
 l STEAM_X=1 ./freegeneration sh -c 'echo $FREEGENERATION_JUEGO $$' > "$t/o"; sleep 0.3; read -r a b < "$t/o"
 es "marca del juego" "$a" "$b"; es "enciende solo, entorno limpio" "$(cat "$t/auto")" "--juego $b []"
+sed -i 's/\[\$LD_PRELOAD/[$FREEGENERATION_VENTANA$LD_PRELOAD/' "$t/.local/lib/freegeneration/fuera"; l FREEGENERATION_VENTANA=juego ./freegeneration true; sleep 0.3; es "ventana elegida" "$(cut -d' ' -f3 "$t/auto")" "[juego]"
 
 l FG_Inside=1 ./freegeneration; es "FG_Inside solo al abrir" "$r $(ahora)" "2 "
 Q='echo "[$FREEGENERATION] [$FREEGENERATION_HZ] $MANGOHUD_CONFIG"'; rm -f "$t/auto" "$t/avisos"

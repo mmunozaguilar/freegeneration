@@ -3,6 +3,7 @@
 # FG_X=valor … freegeneration             cambia solo esos ajustes, también con el juego abierto. Sin nada: los enseña.
 # freegeneration N [programa…]            atajo de FG_Multiplier=N.
 # freegeneration ventana                 abre la ventana de ajustes, con un perfil por juego. Lo que diga la línea de Steam manda sobre el perfil.
+# FREEGENERATION_VENTANA=app_id freegeneration programa…   espera a la ventana con ese app_id: para lanzadores con ventana propia.
 # freegeneration hud [--in-game]         abre o cierra el menú HUD flotante (con --in-game o sin entorno gráfico, alterna ~/.cache/freegeneration/hud-toggle).
 # freegeneration bench [--last]          inicia/detiene la grabación CSV en el juego abierto (o muestra el último resumen con --last).
 # freegeneration freesync                 activa o desactiva apagar FreeSync mientras interpola (lo devuelve al apagar). Viene desactivado.
@@ -259,6 +260,6 @@ fuera=$HOME/.local/lib/freegeneration/fuera
 if [ -x "$fuera" ] && [ ! "$sinfuera" ]; then # se enciende solo cuando sale la ventana del juego (dentro, solo si la capa no puede con él); con el entorno limpio, para que no se le enganche nada de Steam
   log=; [ -S /run/systemd/journal/stdout ] && command -v systemd-cat >/dev/null 2>&1 && log="systemd-cat -t freegeneration"
   env -i HOME="$HOME" PATH="$PATH" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" WAYLAND_DISPLAY="$WAYLAND_DISPLAY" DBUS_SESSION_BUS_ADDRESS="$DBUS_SESSION_BUS_ADDRESS" \
-    ${XDG_CURRENT_DESKTOP:+XDG_CURRENT_DESKTOP="$XDG_CURRENT_DESKTOP"} ${XDG_CACHE_HOME:+XDG_CACHE_HOME="$XDG_CACHE_HOME"} setsid -f $log "$fuera" --juego $$ </dev/null >/dev/null 2>&1
+    ${XDG_CURRENT_DESKTOP:+XDG_CURRENT_DESKTOP="$XDG_CURRENT_DESKTOP"} ${XDG_CACHE_HOME:+XDG_CACHE_HOME="$XDG_CACHE_HOME"} ${FREEGENERATION_VENTANA:+FREEGENERATION_VENTANA="$FREEGENERATION_VENTANA"} setsid -f $log "$fuera" --juego $$ </dev/null >/dev/null 2>&1
 fi
 exec "$@"
