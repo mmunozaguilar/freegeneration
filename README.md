@@ -10,8 +10,8 @@ It does **not** read game memory or motion vectors, does **not** modify game fil
 On **Windows**, it always runs **outside** the game: it captures the window and draws above it on a click-through overlay.
 On **Linux**, it also runs outside by default unless you explicitly enable [inside mode](#inside-vs-outside), which reduces latency. Even in external mode, some anticheats may reject overlay windows.
 
-- **Windows (10 1903+ / 11 x64):** D3D11 + Windows Graphics Capture DLL (`BufferCount=2` with `ALLOW_TEARING`, immediate `Flush`, hybrid waitable timer + spin-tail, optional RCAS-only sharpening via `FG_SHARPEN`) with a native Win32 GUI (`freegeneration-gui.exe`), in-game `Insert` HUD with live GPU/tearing/HDR telemetry, system tray icon, per-game profiles, and global `Ctrl+Alt+S` hotkey.
-- **Linux (Wayland):** standalone external process (`fuera`) for **KDE Plasma 6** (native, with `wl_surface_set_opaque_region` direct scanout and `wp_tearing_control_v1` low-latency support) with automatic **XDG Desktop Portal** (`ScreenCast` + `GlobalShortcuts`) fallback for **GNOME, Hyprland, and Sway**, plus an optional implicit Vulkan layer (`FG_Inside=1`, featuring a just-in-time FPS limiter + spin-tail, automatic `VK_AMD_anti_lag` / `VK_KHR_present_wait`, `3x`/`4x` pipeline split, automatic Vulkan FP16 on `Median`/`Layers`, optional RCAS sharpening via `FG_SHARPEN`, `FG_Show_FPS` mini-pill, live HUD telemetry, `VK_PRESENT_MODE_FIFO_RELAXED_KHR`, high-priority compute queue, and Gamescope/SteamOS support). For clean single-player games in external mode without MangoHud, the launcher automatically uses a lightweight **JIT-only FPS limiter** (`FREEGENERATION_CAP_ONLY=1`).
+- **Windows (10 1903+ / 11 x64):** D3D11 + Windows Graphics Capture DLL (`BufferCount=2` with `ALLOW_TEARING`, immediate `Flush`, hybrid waitable timer + spin-tail, `1x`–`6x` multipliers, optional RCAS-only sharpening via `FG_SHARPEN`, MIT upscalers, and `F7` CSV benchmark recorder) with a native Win32 GUI (`freegeneration-gui.exe`), in-game `Insert` HUD with live GPU/tearing/HDR telemetry, system tray icon, per-game profiles, and global `Ctrl+Alt+S` hotkey.
+- **Linux (Wayland):** standalone external process (`fuera`) for **KDE Plasma 6** (native, with `wl_surface_set_opaque_region` direct scanout, `wp_tearing_control_v1` low-latency support, `FG_GPU` Dual-GPU offload selector, client-area cropping, and MIT upscalers including integer scaling) with automatic **XDG Desktop Portal** (`ScreenCast` + `GlobalShortcuts`) fallback for **GNOME, Hyprland, and Sway**, plus an optional implicit Vulkan layer (`FG_Inside=1`, featuring a just-in-time FPS limiter + spin-tail, dynamic auto-cap `99.5% → 98%` based on display queue depth, automatic `VK_AMD_anti_lag` / `VK_KHR_present_wait`, `1x`–`6x` multipliers with `3x`–`6x` pipeline split, automatic Vulkan FP16 on `Median`/`Layers`, optional RCAS sharpening via `FG_SHARPEN`, `FG_Show_FPS` mini-pill, live HUD telemetry, `F7` / `freegeneration bench` CSV telemetry recorder, `VK_PRESENT_MODE_FIFO_RELAXED_KHR`, high-priority compute queue, and Gamescope/SteamOS support). For clean single-player games in external mode without MangoHud, the launcher automatically uses a lightweight **JIT-only FPS limiter** (`FREEGENERATION_CAP_ONLY=1`).
 
 Both platforms share the same optical-flow shader (`fg.hlsl`).
 
@@ -135,11 +135,13 @@ The checksum catches a damaged download; it is not a signature. The portable ZIP
 | `freegeneration %command%` | Loads the game's profile from `~/.config/freegeneration/perfiles/`, applies any `FG_*` overrides from the command line, sets `DISABLE_LSFGVK=1` so `lsfg-vk` won't collide, configures MangoHud/FPS cap, spawns `fuera` (unless `FG_Inside=solo`), and launches the game. Outside mode activates ~2 s after the game window takes focus; inside mode starts from the first frame. |
 | `freegeneration ventana` | Launches the PyQt6/QtQuick settings window (`ventana.py`). |
 | `freegeneration hud [--in-game]` | Toggles the compact floating HUD overlay (`ventana.py --hud`, mouse + keyboard, works both inside and outside games; bound to `Ctrl+Alt+O` on KDE/Portal). With `--in-game` (or without GUI/PyQt6), toggles the Vulkan compute HUD inside `FG_Inside=1` games (`~/.cache/freegeneration/hud-toggle`). |
+| `freegeneration bench [--last]` | Starts or stops per-frame telemetry recording in the running game (also triggered with **`F7`**), writing a CSV + summary (`1% / 0.1% low`, `p99`, pacing `jitter`, `GPU ms`, `e2e ms`) to `~/.cache/freegeneration/bench/` (or `FG_BENCH_DIR`). With `--last`, prints the most recent summary. |
+| `freegeneration gpus` | Lists detected Vulkan GPUs (index, type, and name) for use with `FG_GPU` in external mode (*Dual-GPU offload*). |
 | `freegeneration freesync` | Toggles automatic FreeSync disabling on KDE Plasma (`kscreen-doctor`) while interpolating. Off by default. If power fails mid-session, FreeSync is restored on the next launch. |
 | `freegeneration anticheat <dir> <id>` | Internal check used by the UI: scans `<dir>` for known anticheat filenames (EasyAntiCheat, BattlEye, GameGuard, EQU8, XIGNCODE, PunkBuster, etc.) and checks Steam IDs for CS2 (`730`), TF2 (`440`), Dota 2 (`570`), and Overwatch 2 (`2357570`). Prints `anticheat`, `limpio`, or `desconocido`. |
 | `FG_X=val … freegeneration` | Updates only those settings live (even while a game is running). `FG_Flow_Scale` briefly resets interpolation; `FG_FreeSync` takes effect on the next activation. |
 | `freegeneration` *(no args)* | Prints the help text and the currently active `FG_*` values. |
-| `freegeneration <N> [program…]` | Shorthand for `FG_Multiplier=N [program…]` (e.g. `freegeneration 3 %command%`). |
+| `freegeneration <N> [program…]` | Shorthand for `FG_Multiplier=N [program…]` (`1`–`6`, e.g. `freegeneration 3 %command%`). |
 | `freegeneration --help` / `-h` | Prints all supported `FG_*` flags and defaults. |
 
 **Refresh rate (Hz) auto-detection order:** `kscreen-doctor -j` → `GAMESCOPE_REFRESH` → `wlr-randr` → `xrandr --current` → `/sys/class/drm/*/modes` → fallback `60 Hz`.
@@ -186,6 +188,19 @@ Game Configure → System options → **Command prefix**:
 ~/.local/bin/freegeneration gamescope -W 2560 -H 1440 -r 120 -f -- %command%
 ```
 
+**Dual-GPU offload in external mode (list GPUs and offload interpolation):**
+```bash
+freegeneration gpus
+FG_GPU=igpu ~/.local/bin/freegeneration %command%
+FG_GPU=secundaria ~/.local/bin/freegeneration %command%
+```
+
+**Record CSV telemetry in-game (`F7` or terminal) and inspect summary:**
+```bash
+freegeneration bench        # start / stop recording (or press F7 in-game)
+freegeneration bench --last # show 1%/0.1% low, p99, jitter, GPU ms & e2e ms
+```
+
 **Live changes from a terminal while a game is open:**
 ```bash
 FG_Multiplier=3 freegeneration
@@ -194,6 +209,7 @@ FG_Smooth=1 freegeneration
 FG_Low_Latency=1 freegeneration
 FG_Extrapolate=1 freegeneration
 FG_Sharpen=0.4 freegeneration
+FG_Scale=entero freegeneration
 freegeneration # inspect current settings
 ```
 
@@ -208,26 +224,28 @@ Variables are case-insensitive (aliases `FG_PERFORMANCE_MODE` / `FG_PERF` → `F
 
 | Variable | Values (default) | Platform / When | What it does |
 |---|---|---|---|
-| `FG_Multiplier` | `1`–`4` (`2`) | Linux & Windows · live | Frames shown per real game frame. `1` = pass-through (no generation). |
+| `FG_Multiplier` | `1`–`6` (`2`) | Linux & Windows · live | Frames shown per real game frame. `1` = pass-through (no generation). In `3x`–`6x` (Vulkan layer), split submission delivers the first generated frame without waiting for the rest. |
 | `FG_Performance` | `0` or `1` (`0`) | Linux & Windows · live | Saves ~23% GPU time in 2x with a small quality trade-off (see benchmarks below). |
 | `FG_Flow_Scale` | `0.25`–`1` (`0.5`) | Linux & Windows · live | Resolution scale for optical flow search. Changing it live briefly resets interpolation. |
 | `FG_UI_Threshold` | `0`–`1` (`0.5`) | Linux & Windows · live | HUD protection strength: `0` = none, `1` = maximum. Raise if static HUD elements shimmer. |
-| `FG_Adaptive` | `0`, `1`, or `2` (`0`) | Linux & Windows · live | `0` = fixed multiplier. `1` = auto integer multiplier (1x to 6x) to approach `FG_Target_FPS` without exceeding it. `2` = *Fill mode*: game runs uncapped and only missing frames are generated up to ~98% of Hz. |
+| `FG_Adaptive` | `0`, `1`, or `2` (`0`) | Linux & Windows · live | `0` = fixed multiplier (auto-capped in Linux inside mode at `99.5%` of Hz, dropping to `98%` while display queue builds up). `1` = auto integer multiplier (`1x` to `6x`) to approach `FG_Target_FPS` without exceeding it. `2` = *Fill mode*: game runs uncapped and only missing frames are generated up to ~98% of Hz. |
 | `FG_Target_FPS` | `auto` or `0`–`1000` (`auto`) | Linux & Windows · live | Target FPS for `FG_Adaptive=1` or `2`. `auto` = monitor refresh rate. |
 | `FG_Smooth` | `0` or `1` (`0`) | Linux & Windows · live | Buffers half a frame extra for even frame pacing and shorter stutters, at the cost of extra latency (see [Smooth mode](#smooth-mode)). Automatically disabled and locked while `FG_Extrapolate=1`. |
 | `FG_Low_Latency` | `0` or `1` (`0`) | Linux & Windows · live | Low-latency mode: releases the real frame earlier (`0.65×` step inside/outside Linux, `0.67×` on Windows but never under one refresh; ~2.7–2.9 ms less retention at 60→120 FPS) and enables shorter queues / tearing (`minImageCount=2` + `wp_tearing_control_v1` + `IMMEDIATE` in Linux outside mode; `BufferCount=2` + `ALLOW_TEARING` on Windows). Ideal with VRR/FreeSync; with `FG_Smooth=1` or `FG_Extrapolate=1` it no longer releases the real frame early, but queue reduction and tearing stay active. |
 | `FG_Extrapolate` | `0` or `1` (`0`) | Linux & Windows · live | **Experimental extrapolation (`t > 1`):** presents the real frame immediately and projects forward without waiting for the next game frame. Lowest possible latency, at the cost of noticeably more edge/disocclusion artifacts during fast turns than standard interpolation. Automatically disables/locks `FG_Smooth` and takes priority over `FG_Low_Latency`. Ignored on Linux outside the game with `FG_Adaptive=2`. |
-| `FG_Sharpen` | `0`–`1` (`0`) | Linux & Windows · live | Optional RCAS sharpening (`0` = off, zero GPU/VRAM cost). Supports SDR, HDR10 PQ, and scRGB (`Rcas.comp` before the HUD in Linux inside mode; lightweight RCAS-only D3D11 pass on Windows, also adjusting Lanczos3 scaler sharpness when active). Accepts `.` or `,` decimal separator. With external FSR 1, positive values override the existing RCAS strength. Zero preserves the scaler default. |
-| `FG_Scale` | `no`, `rapido`, `calidad`/`fgnet`, `maximo`/`hibrido` (`no`) | Linux (outside) & Windows · live | Upscales a smaller borderless window to fill the screen: `rapido` = FSR 1 (Linux) / Lanczos3+RCAS (Windows); `calidad` = **FGNet v2** (4-pass FP16 CNN, MIT); `hibrido` = **FGHíbrido** (FGNet v2 + temporal **FGTemp** reusing motion flow & HUD mask on real frames, MIT). Ignored with `FG_Inside=1`. |
+| `FG_Sharpen` | `0`–`1` (`0`) | Linux & Windows · live | Optional RCAS sharpening (`0` = off, zero GPU/VRAM cost). Supports SDR, HDR10 PQ, and scRGB (`Rcas.comp` before the HUD in Linux inside mode; lightweight RCAS-only D3D11 pass on Windows, also adjusting Lanczos3 scaler sharpness when active). Accepts `.` or `,` decimal separator. With external FSR 1, positive values override the existing RCAS strength (values `<= 0.01` skip the RCAS pass in FSR 1). |
+| `FG_Scale` | `no`, `rapido`, `calidad`/`fgnet`, `maximo`/`hibrido`, `entero`/`4` (`no`) | Linux (outside) & Windows · live | Upscales a smaller borderless window to fill the screen: `rapido` = FSR 1 (Linux) / Lanczos3+RCAS (Windows); `calidad` = **FGNet v2** (4-pass FP16 CNN, MIT); `hibrido` = **FGHíbrido** (FGNet v2 + temporal **FGTemp** reusing motion flow & HUD mask on real frames, MIT); `entero` (`4` / `integer`) = **Integer Scaling** for pixel art (largest integer factor `k ≥ 2` centered with nearest/point filtering and clean black bars, zero extra shader passes; if `k < 2`, keeps `1×` without blurring). Ignored with `FG_Inside=1`. |
 | `FG_Inside` | `0`, `1`, or `solo` (`0`) | Linux · launch only | `0` = external mode (default). `1` = Vulkan layer inside the game (lower latency, falls back to external after 10 s if unsupported). `solo` = inside only, never falls back (for games with their own launcher). **Do not use `1`/`solo` in online games with anticheat.** |
+| `FG_GPU` | `auto`, `igpu`, `secundaria`, `N`, or `name` (`auto`) | Linux (outside) · launch only | Selects the Vulkan GPU that computes optical flow and generated frames in external mode (*Dual-GPU offload*). Accepts `auto`, `igpu`/`integrada`, `secundaria`/`secondary`/`offload`, index `N`, or device-name substring. Run `freegeneration gpus` to list detected GPUs. |
 | `FG_FPS_Limit` | `auto` or `0`–`1000` (`auto`) | Linux · launch only (outside)* | Caps real game FPS (excluding generated frames); overrides MangoHud's `fps_limit`. In external mode without MangoHud, **clean games** (no anticheat and not `desconocido`) automatically use the lightweight **JIT-only limiter** (`FREEGENERATION_CAP_ONLY=1`); otherwise it safely falls back to MangoHud (`no_display,fps_limit=...`). |
 | `FG_MangoHud` | `0` or `1` (`0`) | Linux · launch only | `1` = enables `MANGOHUD=1` automatically. MangoHud only counts the game's own frames; see `FG_Show_FPS`. |
 | `FG_FreeSync` | `0` or `1` *(unset)* | Linux · next toggle | `0` = disable FreeSync while interpolating, `1` = leave untouched. When unset, follows `freegeneration freesync`. |
 | `FG_Show_FPS` | `0` or `1` (`1` with MangoHud, else `0`) | Linux · live | `1` = draws the FPS reaching the monitor (generated frames included) in the top-right corner, without MangoHud `exec=`. Works both **outside** (`fuera`) and **inside** (`FG_Inside=1`, compact HDR/4K-aware mini-pill in `hud.comp`, `< 0.01 ms`, zero cost when off). |
 | `FG_Log` | `0` or `1` (`0`) | Linux · live | Writes per-second performance stats to `journalctl --user`. |
+| `FG_BENCH_DIR` | path *(optional)* | Linux & Windows · on record | Output directory for the CSV telemetry recorder (`F7` or `freegeneration bench`). Defaults to `~/.cache/freegeneration/bench/` on Linux and `%LOCALAPPDATA%\freegeneration\bench\` on Windows. |
 | `FG_HDR` | `0` or `1` *(auto-detect)* | Windows · launch only | Optional scRGB HDR override: `0` = force SDR, `1` = force HDR if monitor/capture support it. |
 
-*\*In `FG_Inside=1` and `FREEGENERATION_CAP_ONLY=1`, changing `FG_FPS_Limit` updates the live JIT limiter without restarting the game. On Windows and Linux, **live** settings apply immediately; **launch-only** settings (`FG_Inside`, `FG_MangoHud`, `FG_HDR`, and external MangoHud `FG_FPS_Limit`) take effect only after reopening the game.*
+*\*In `FG_Inside=1` and `FREEGENERATION_CAP_ONLY=1`, changing `FG_FPS_Limit` updates the live JIT limiter without restarting the game. On Windows and Linux, **live** settings apply immediately; **launch-only** settings (`FG_Inside`, `FG_GPU`, `FG_MangoHud`, `FG_HDR`, and external MangoHud `FG_FPS_Limit`) take effect only after reopening the game.*
 
 On **Windows**, `FG_*` variables can be set in the environment before launching `host.exe` (e.g. `set FG_Multiplier=3 && host.exe 2 0.5`), or changed live via `freegeneration-gui.exe` / the DLL API.
 
@@ -256,7 +274,8 @@ Open **"freegeneration"** from your application menu or run `freegeneration vent
   - **Protección del HUD (`FG_UI_THRESHOLD`):** 0%–100% slider.
   - **Nitidez (RCAS) (`FG_SHARPEN`):** 0%–100% slider (step `0.05`). Available in both modes.
   - **Fps que busca Auto (`FG_TARGET_FPS`)** & **Generar solo los que falten (`FG_ADAPTIVE=2`)**: target FPS and fill mode toggle (enabled when `Auto` is selected).
-  - **Agrandar hasta llenar la pantalla (`FG_SCALE`):** `No`, `Rápido` (FSR 1), `Calidad` (FGNet v2, MIT), or `Híbrido` (FGNet v2 + FGTemp temporal, MIT). External mode only; best with a controller because mouse cursor coordinates won't match the scaled image.
+  - **Agrandar hasta llenar la pantalla (`FG_SCALE`):** `No`, `Rápido` (FSR 1), `Calidad` (FGNet v2, MIT), `Híbrido` (FGNet v2 + FGTemp temporal, MIT), or `Entero` (Integer Scaling for pixel art). External mode only; best with a controller because mouse cursor coordinates won't match the scaled image.
+  - **GPU para calcular (`FG_GPU`):** Dual-GPU offload selector for external mode (`auto`, `secundaria`, `igpu`, or detected GPU via `fuera --gpus`; disabled under `FG_Inside=1`, takes effect on game launch).
   - **Baja latencia (VRR) (`FG_LOW_LATENCY`):** releases the real frame earlier and requests tearing/shorter queues in external mode (`wp_tearing_control_v1`); recommended for VRR/FreeSync displays.
   - **Extrapolación (experimental) (`FG_EXTRAPOLATE`):** shows the real frame immediately and projects forward (`t > 1`) for minimum latency, with a clear warning about extra edge/disocclusion artifacts on fast turns. Automatically disables and locks `Suavizar` (`FG_SMOOTH`).
   - **Pantalla para calcular Hz:** shown when more than one display is connected, letting you pick which monitor's refresh rate drives the displayed FPS calculations.
@@ -279,7 +298,7 @@ A zero-dependency native Win32 DPI-aware app that sits in the system tray and sa
 - **Flow Scale (`FG_FLOW_SCALE`):** slider from `0.25` to `1.00` (default `0.50`).
 - **Protección HUD (`FG_UI_THRESHOLD`):** slider from `0.00` to `1.00` (default `0.50`).
 - **Nitidez RCAS (`FG_SHARPEN`):** slider from `0%` to `100%` in `10%` steps (default `0%`, zero cost when off).
-- **Escalado (`FG_SCALE`):** `No (tamaño nativo)`, `Rápido (Lanczos3 + RCAS)`, `Calidad (FGNet v2)`, or `Híbrido (FGNet v2 + temporal)`.
+- **Escalado (`FG_SCALE`):** `No (tamaño nativo)`, `Rápido (Lanczos3 + RCAS)`, `Calidad (FGNet v2)`, `Híbrido (FGNet v2 + temporal)`, or `Entero (pixel art)`.
 - **Checkboxes:**
   - `Modo rendimiento (más rápido, algo menos preciso)` (`FG_PERFORMANCE`)
   - `Suavizar ritmo de salida (FG_Smooth)` (`FG_SMOOTH`, automatically disabled/locked when `Extrapolar` is checked)
@@ -294,7 +313,7 @@ A zero-dependency native Win32 DPI-aware app that sits in the system tray and sa
 | Function | Description |
 |---|---|
 | `HRESULT Init()` | Hooks the active foreground window (`S_FALSE` if already running). Can be called again after a game closes. |
-| `void SetMultiplier(int)` | `1`–`4` output frames per real frame (default `2`). |
+| `void SetMultiplier(int)` | `1`–`6` output frames per real frame (default `2`). |
 | `void SetFlowScale(float)` | Optical flow scale `0.25`–`1.0` (default `0.5`). |
 | `void SetPerformance(int)` / `SetUiThreshold(float)` / `SetAdaptive(int)` / `SetTargetFps(int)` / `SetSmooth(int)` / `SetScale(int)` / `SetPaused(int)` / `ToggleHud()` | Live updates, pause/resume, and HUD toggle from the GUI or a custom host. |
 | `void fgSetLowLatency(int)` / `int fgGetLowLatency()` / `void fgSetExtrapolate(int)` / `int fgGetExtrapolate()` / `void fgSetSharpen(float)` / `float fgGetSharpen()` | Live getters/setters for low-latency mode (`FG_LOW_LATENCY`), experimental extrapolation (`FG_EXTRAPOLATE`), and RCAS sharpening (`FG_SHARPEN`, 20 DLL exports total). |
@@ -306,8 +325,8 @@ A zero-dependency native Win32 DPI-aware app that sits in the system tray and sa
 
 Adjust settings live without leaving the game — changes take effect immediately and are persisted to the active game profile:
 
-- **Windows (`Insert`):** while frame generation is active on a game, pressing **`Insert`** opens a dark, compact Win32 HUD panel on top of the game (mouse + keyboard, `Insert` or `Esc` closes and returns focus to the game). The header shows live FPS and a compact telemetry line (`GPU X.Xms · Tearing/Cola · HDR/SDR`). Frame generation keeps running live behind the menu so you can compare `Pause / Resume`, `1x–6x`, `Fixed / Adaptive / Fill`, `Target FPS`, `Flow Scale`, `HUD Protection`, `Nitidez RCAS` (`0%–100%` in `10%` steps), `Scaling` (`No / Lanczos / FGNet / Híbrido`), `Performance`, `Smooth` (auto-disabled/locked when `Extrapolar` is active), `Baja latencia (VRR)`, and `Extrapolar (exp.)` in real time. All changes sync automatically back to `freegeneration-gui.exe` and `config.ini`.
-- **Linux — inside the game (`FG_Inside=1` → `Insert`):** a zero-dependency **100% Vulkan compute shader HUD** (`linux/hud.comp`, SDR / HDR10 PQ / scRGB aware, 0 GPU cost when hidden) drawn directly onto the game's presented frames — works even inside **Gamescope / SteamOS** and **GNOME** fullscreen. Open/close with **`Insert`** (via `dlopen` X11 in Proton/XWayland, optional `/dev/input` on native Wayland, or `freegeneration hud --in-game`), select with **↑ / ↓**, adjust with **← / → / Enter**, close with **`Insert` / `Esc`**. Includes live GPU telemetry + capability badges (`GPU 0.8ms | FP16 AL PW FR RCAS` or `FP32`), live toggles for `Estado`, `Multiplicador`, `Modo`, `Objetivo FPS`, `Rendimiento`, `Suavizar` (auto-disabled when activating `Extrapolar`), `Baja latencia`, `Extrapolar (exp)`, `Flujo (Flow Scale)`, `Proteccion HUD`, `Nitidez RCAS` (`OFF` / `10%–100%`), and `Log`. When the menu is closed and `FG_SHOW_FPS=1`, it draws a compact top-right FPS mini-pill (`90->180 FPS`, `180 FPS`, or `OFF`, `< 0.01 ms`, zero cost when off).
+- **Windows (`Insert`):** while frame generation is active on a game, pressing **`Insert`** opens a dark, compact Win32 HUD panel on top of the game (mouse + keyboard, `Insert` or `Esc` closes and returns focus to the game). The header shows live FPS and a compact telemetry line (`GPU X.Xms · Tearing/Cola · HDR/SDR`). Frame generation keeps running live behind the menu so you can compare `Pause / Resume`, `1x–6x`, `Fixed / Adaptive / Fill`, `Target FPS`, `Flow Scale`, `HUD Protection`, `Nitidez RCAS` (`0%–100%` in `10%` steps), `Scaling` (`No / Lanczos / FGNet / Híbrido / Entero`), `Performance`, `Smooth` (auto-disabled/locked when `Extrapolar` is active), `Baja latencia (VRR)`, and `Extrapolar (exp.)` in real time. Pressing **`F7`** starts or stops the CSV telemetry recorder in `%LOCALAPPDATA%\freegeneration\bench\`. All changes sync automatically back to `freegeneration-gui.exe` and `config.ini`.
+- **Linux — inside the game (`FG_Inside=1` → `Insert`):** a zero-dependency **100% Vulkan compute shader HUD** (`linux/hud.comp`, SDR / HDR10 PQ / scRGB aware, 0 GPU cost when hidden) drawn directly onto the game's presented frames — works even inside **Gamescope / SteamOS** and **GNOME** fullscreen. Open/close with **`Insert`** (via `dlopen` X11 in Proton/XWayland, optional `/dev/input` on native Wayland, or `freegeneration hud --in-game`), select with **↑ / ↓**, adjust with **← / → / Enter**, close with **`Insert` / `Esc`**. Pressing **`F7`** (or running `freegeneration bench`) starts or stops CSV telemetry recording in `~/.cache/freegeneration/bench/`. Includes live GPU telemetry + capability badges (`GPU 0.8ms | FP16 AL PW FR RCAS` or `FP32`), live toggles for `Estado`, `Multiplicador`, `Modo`, `Objetivo FPS`, `Rendimiento`, `Suavizar` (auto-disabled when activating `Extrapolar`), `Baja latencia`, `Extrapolar (exp)`, `Flujo (Flow Scale)`, `Proteccion HUD`, `Nitidez RCAS` (`OFF` / `10%–100%`), and `Log`. When the menu is closed and `FG_SHOW_FPS=1`, it draws a compact top-right FPS mini-pill (`90->180 FPS`, `180 FPS`, or `OFF`, `< 0.01 ms`, zero cost when off).
 - **Linux · Medir y comparar**. Keep the settings window open and play the same scene with at least two presets for 10 valid samples each. The first sample after each change is discarded. Calibration picks the highest stable percentage, breaking ties by gaps, FPS and capture-to-presentation latency. Each configuration retains up to 60 samples for the session. Personalizado restores the last manual settings for the game.
 - **External measurements**. The graph shows Wayland presentation intervals. Stable samples are within 0.5 FPS of the refresh rate with no gaps, drops or timeouts. Live samples expire after 2.5 seconds. GPU load requires a unique matching sysfs device.
 - **Optional SDL2 controller**. With the panel focused, use LB/RB for tabs, up/down to navigate, left/right to adjust, A to activate and B to close. The game can still receive input.
@@ -351,14 +370,15 @@ Adjust settings live without leaving the game — changes take effect immediatel
 ### Project files
 
 - `ajustes.h`: shared `FG_*` settings parser.
+- `bench.h`: per-frame telemetry recorder (CSV + summary with `1% / 0.1% low`, `p99`, `jitter`, `GPU ms`, and `e2e ms`, toggled via `F7` or `freegeneration bench`, zero cost when idle and no I/O on the presentation thread).
 - `dllmain.cpp`: Windows DLL API, overlay, pacing, client-rect cropping, GPU selection, and optional scRGB HDR.
 - `capture.h`: Windows Graphics Capture integration.
 - `interpolator.h` & `fg.hlsl`: D3D11 compute shader optical-flow interpolator.
 - `windows/gui.cpp`, `windows/hud.h`, `windows/setup.cpp`, `windows/scaler.h`, `windows/fgnet_d3d11.h`, `windows/fgnet.hlsl`, `windows/fgtemp.hlsl`: Win32 GUI, in-game `Insert` HUD, installer/uninstaller, and Windows scalers (100% MIT).
 - `host.cpp` & `test.cpp`: console loader and quality/GPU benchmark harness.
-- `linux/fuera.cpp` & `linux/protocolos/`: Linux external capture, pacing, `wp_tearing_control_v1` / HDR Wayland protocols, and overlay process.
+- `linux/fuera.cpp` & `linux/protocolos/`: Linux external capture, pacing, `wp_tearing_control_v1` / HDR Wayland protocols, Dual-GPU offload (`FG_GPU`), client-area cropping, integer scaling, and overlay process.
 - `linux/layer.cpp`, `linux/hud_vk.h` & `linux/hud.comp`: optional implicit Vulkan layer (sleeps unless `FREEGENERATION=1`; leaves `~/.cache/freegeneration/dentro` while active so `fuera` stays off) and zero-dependency Vulkan compute HUD.
-- `linux/interpolator_vk.h`: Vulkan port of `interpolator.h` (with automatic FP16 pipelines and `3x`/`4x` split recording).
+- `linux/interpolator_vk.h`: Vulkan port of `interpolator.h` (with automatic FP16 pipelines and `3x`–`6x` split recording).
 - `linux/escala_vk.h` & `linux/escala/`: FSR 1 (AMD, MIT), **FGNet v2** (4-pass FP16 CNN, MIT), and **FGTemp** (temporal-spatial accumulator + RCAS, MIT).
 - `linux/ventana.py`, `linux/ventana.qml` & `linux/hud.qml`: PyQt6/QtQuick settings UI and floating HUD.
 - `linux/freegeneration`: launcher script (loads profiles, sets `FG_*`, writes `~/.cache/freegeneration/ajustes`).
@@ -492,12 +512,12 @@ Each extra frame (3x, 4x) adds ~0.5 ms.
 
 Interpolating requires the next frame, so the real frame waits:
 
-| Base FPS | 2x | 3x | 4x |
-|---|---|---|---|
-| 30 | 16.7 ms | 22.2 ms | 25.0 ms |
-| 60 | **8.3 ms** | 11.1 ms | 12.5 ms |
-| 90 | 5.6 ms | 7.4 ms | 8.3 ms |
-| 120 | 4.2 ms | 5.6 ms | 6.3 ms |
+| Base FPS | 2x | 3x | 4x | 5x | 6x |
+|---|---|---|---|---|---|
+| 30 | 16.7 ms | 22.2 ms | 25.0 ms | 26.7 ms | 27.8 ms |
+| 60 | **8.3 ms** | 11.1 ms | 12.5 ms | 13.3 ms | 13.9 ms |
+| 90 | 5.6 ms | 7.4 ms | 8.3 ms | 8.9 ms | 9.3 ms |
+| 120 | 4.2 ms | 5.6 ms | 6.3 ms | 6.7 ms | 6.9 ms |
 
 ### Fill mode (`FG_Adaptive=2`)
 
@@ -514,17 +534,32 @@ Average pacing deviation is 0.5 ms (with spikes up to 200 ms on scene loads).
 
 ### Upscaling (`FG_Scale`)
 
-RX 9070 XT, 100% MIT upscalers (2026-12-27, `--sharp 0.5`). `FGNet v2` (4-pass FP16 CNN, 5,380 params) and `FGHíbrido` (`FGNet v2` + `FGTemp` reusing optical flow and HUD mask on real frames only) replace CuNNy 3×12 DS (LGPL-3.0):
+RX 9070 XT, 100% MIT upscalers (2026-12-27 to 2026-12-28, 1440p FP16, `--sharp 0.5`). `FGNet v2` (4-pass FP16 CNN, 5,380 params, `8×8` hidden passes) and `FGHíbrido` (`FGNet v2` + `FGTemp` reusing optical flow and HUD mask on real frames only) replace CuNNy 3×12 DS (LGPL-3.0). `entero` (`FG_Scale=4`) adds Integer Scaling for pixel art (`VK_FILTER_NEAREST` / D3D11 point filtering, centered at the largest integer factor `k ≥ 2`, zero extra shader passes):
 
-| Mode | Scenario | PSNR static | PSNR motion | SSIM | HUD PSNR | GPU ms |
+| Mode | Scenario | PSNR static | PSNR motion | SSIM | HUD PSNR | GPU ms (1440p FP16) |
 |---|---|---|---|---|---|---|
-| `rapido` (FSR 1) | 1080p → 1440p | 22.84 | 26.86 | 0.9469 | 24.90 | — |
-| `hibrido` (**FGHíbrido v2**) | 1080p → 1440p | **23.04** | **28.63** | **0.9513** | **29.32** | 1.188 |
-| `hibrido` (**FGHíbrido v2**) | 720p → 1440p | 21.25 | 24.75 | 0.8905 | **24.24** | **0.547** |
+| `rapido` (FSR 1) | 720p / 1080p → 1440p | 22.84 *(1080p)* | 26.86 *(1080p)* | 0.9469 *(1080p)* | 24.90 *(1080p)* | **0.128–0.161** |
+| `calidad` (**FGNet v2 `8×8`**) | 720p / 1080p → 1440p | — | — | — | — | **0.35–0.98** |
+| `hibrido` (**FGHíbrido v2**) | 1080p → 1440p | **23.04** | **28.63** | **0.9513** | **29.32** | 1.19 *(1.188)* |
+| `hibrido` (**FGHíbrido v2**) | 720p → 1440p | 21.25 | 24.75 | 0.8905 | **24.24** | **0.55** *(0.547)* |
 
-Held-out real validation set (6 images including native 2560×1440 V Rising with/without HUD, `--sharp 0.5`): `FSR 1` `37.699 / 0.95805`, `CuNNy` `38.390 / 0.95847`, `FGNet v2` **`38.696 / 0.96541`**.
+- On `2×` motion, **FGHíbrido**'s temporal motion handling adds **`+0.34 / +0.39 dB`**.
+- Held-out real validation set (6 images including native 2560×1440 V Rising with/without HUD, `--sharp 0.5`): `FSR 1` `37.699 / 0.95805`, `CuNNy` `38.390 / 0.95847`, `FGNet v2` **`38.696 / 0.96541`**.
 
-*Note:* for scale factors ≤1.2× or GPUs without FP16 compute (Linux), `calidad`/`hibrido` automatically fall back to `rapido`. The bundled FSR 1 includes a fix for a divide-by-zero near clamped highlights.
+*Note:* for scale factors ≤1.2× or GPUs without FP16 compute (Linux), `calidad`/`hibrido` automatically fall back to `rapido`. When `FG_Sharpen <= 0.01`, FSR 1 skips the RCAS pass. The bundled FSR 1 includes a fix for a divide-by-zero near clamped highlights.
+
+### Recent real measurements (2026-12-28, RX 9070 XT, 180 Hz)
+
+**Inside layer (`FG_Inside=1`) `×3` and `×4` vs `lsfg-vk` (LSFG 4.0) on *Zelda* (Longshot) and *Rift* (180 Hz):**
+
+| Mode | `FG_Inside=1` latency | `lsfg-vk` (LSFG 4.0) latency | GPU power | Pacing at 180 Hz |
+|---|---|---|---|---|
+| `×3` | **22–26 ms** | 53.6 ms | **4–12 W lower** | **179.1 fps** *(dynamic auto-cap `99.5% → 98%`)* |
+| `×4` | **27–31 ms** | 64.6 ms | **4–12 W lower** | **179.1 fps** *(dynamic auto-cap `99.5% → 98%`)* |
+
+- **Dynamic auto-cap (`99.5% → 98%`):** at steady state caps at `99.5%` of Hz (`179.1 fps` on 180 Hz, minimizing repeated frames); if display queue delay (`behind`) exceeds half a refresh, drops temporarily to `98%` until the backlog clears.
+- **Fades & `Search`/`Render` optimization (`fg.hlsl`):** structural cost in `cost()` and `Render` separates global brightness shifts from motion, reaching **`35.97 dB`** on real fades while cutting fade-scene GPU time by **`−35%` to `−41%`**.
+- **Explicit limits of these measurements:** **1 run per mode**, with no paired visual quality captures of `×3`/`×4` vs LSFG yet; upscaler and fade benchmarks were measured on RX 9070 XT on Linux Vulkan (not yet measured on native Windows).
 
 ### HDR & Search LDS optimization (2026-12-24)
 
@@ -576,15 +611,17 @@ Held-out real validation set (6 images including native 2560×1440 V Rising with
 
 ### Known limits
 
-- **Linux:** tested primarily on KDE Plasma Wayland (one commercial game, Clair Obscur, tested manually without benchmarks; XDG Desktop Portal fallback covers GNOME/Hyprland/Sway). Not yet tested on a TV or with a second GPU. Outside mode has higher latency than inside mode.
+- **Linux:** tested primarily on KDE Plasma Wayland (commercial games such as *Clair Obscur* tested manually without benchmarks; *Zelda* (Longshot) and *Rift* measured on 2026-12-28 with **1 run per mode** and **no paired visual quality captures of `×3`/`×4` vs LSFG yet**; XDG Desktop Portal fallback covers GNOME/Hyprland/Sway). Not yet tested on a TV. Outside mode has higher latency than inside mode.
+- **Dual-GPU (`FG_GPU`):** GPU selection (`freegeneration gpus`, `FG_GPU=auto|igpu|secundaria|N|name`) is implemented for external mode (`fuera`), but **has not yet been tested live in a commercial game across two GPUs**.
 - **Anticheat detection:** tested with mock folders and a minimal app; no real anticheat game has been tested.
-- **Inside mode:** tested with `vkcube`, minimal D3D11/D3D12 apps in Wine, and manually in Clair Obscur. Never tested with an anticheat.
-- **Windows:** earlier benchmarks predate the scene-cut detector and Catmull-Rom filter. Current code compiles cleanly with `mingw-w64` and matches Linux closely under Wine (avg diff ≤0.045/255 across 4 scenes; isolated pixel peaks up to 129), but has not yet been compiled with MSVC or captured from a real game (Wine lacks WGC).
+- **Inside mode:** tested with `vkcube`, minimal D3D11/D3D12 apps in Wine, *Zelda* (Longshot), *Rift*, and manually in *Clair Obscur*. Never tested with an anticheat.
+- **Windows:** earlier benchmarks predate the scene-cut detector and Catmull-Rom filter. Current code compiles cleanly with `mingw-w64` and matches Linux closely under Wine (avg diff ≤0.045/255 across 4 scenes; isolated pixel peaks up to 129), but **has not yet been compiled with MSVC or tested on a native Windows PC** (Wine lacks WGC).
 - **`FG_Adaptive` & live updates:** verified with `vkcube` at 20 FPS on a virtual 60 Hz KDE display (iGPU, 720p), not yet with a commercial game.
 - **Artifacts:** particles, transparencies, dark fog near edges, and fine repeating lines remain challenging.
 - **GPU hang watchdog:** if the GPU takes >5 s to respond, freegeneration disables itself so the game keeps running; the UI reports the reason.
-- **No exclusive fullscreen on Windows** and no manual GPU selector on Linux (Windows auto-selects the GPU driving the game's monitor).
-- **Window borders:** if a game window has a title bar/frame, it may also be captured/interpolated in Linux external mode (Windows crops to the client area).
+- **Windows GUI & installer:** `bash windows/prueba.sh` exercises them in Wine with a mock engine and game (profiles, hotkeys, errors, install/update/uninstall). Real capture on a native Windows machine remains untested.
+- **No exclusive fullscreen on Windows** (WGC requires windowed or borderless windowed mode; Windows auto-selects the GPU driving the game's monitor).
+- **Window borders & `entero` scaling:** Windows automatically crops to the client area; Linux external mode (`fuera`) adds client-area cropping to skip KWin title bars and integer scaling (`FG_Scale=4`), though **borderless windowed** remains recommended and both features still need broader live testing on windowed commercial games.
 - **HUD detection:** works pixel-by-pixel by detecting static high-contrast features at 2 px and 12 px. Moving, translucent, or low-contrast HUDs may shimmer.
 
 </details>

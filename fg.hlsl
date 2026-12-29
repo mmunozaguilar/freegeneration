@@ -153,7 +153,7 @@ float self(float2 c, float2 v) {
             else if (k < bc2) { bc2 = k; best2 = float2(x, y); }
         }
         float2 c1 = best, c2 = best2;
-        bool tryC2 = bc2 < bc + 0.015 && dot(c2 - c1, c2 - c1) > 1.5;
+        bool tryC2 = dot(c2 - c1, c2 - c1) > 1.5;
         [loop] for (int dy = -1; dy <= 1; dy++) [loop] for (int dx = -1; dx <= 1; dx++) {
             if (dx == 0 && dy == 0) continue;
             float2 v = c1 + float2(dx, dy);
@@ -167,15 +167,17 @@ float self(float2 c, float2 v) {
         }
     } else {
         int2 lim; F0.GetDimensions(lim.x, lim.y);
+        // En niveles gruesos un umbral ancho (0.1 px) equivale a varios píxeles en pantalla y descarta vecinos precisos en paneos lentos.
+        float dupEps = lumaSize.x < 320 ? 1e-5 : 1e-4;
         float2 prevV = float2(1e9, 1e9);
         [loop] for (i = 0; i < 9; i++) {
             float2 v = F0[clamp(int2((id.xy + 0.5) / scale) + int2(N[i]), 0, lim - 1)] * scale;
-            if (dot(v, v) < 1e-4) {
+            if (dot(v, v) < 1e-6) {
                 float k = c0 + (i ? 0.0005 : 0);
                 if (k < bc) { bc = k; bs = s0; best = v; }
                 continue;
             }
-            if (i > 0 && (dot(v - prevV, v - prevV) < 0.01 || dot(v - best, v - best) < 0.01)) continue;
+            if (i > 0 && (dot(v - prevV, v - prevV) < dupEps || (dot(best, best) >= 1e-6 && dot(v - best, v - best) < dupEps))) continue;
             prevV = v;
             float k = cost(c, v) + (i ? 0.0005 : 0);
             if (k < bc) { bc = k; bs = lastS; best = v; }
@@ -193,10 +195,10 @@ float self(float2 c, float2 v) {
         }
         // Nada encaja (estructuralmente, sin confundir fundidos globales con mal flujo): probar más lejos.
         if (scale > 1 && bs > 0.02) {
-            float2 prevFar = best;
+            float2 prevFar = float2(1e9, 1e9);
             [loop] for (i = 0; i < 24; i++) {
                 float2 v = F0[clamp(int2((id.xy + 0.5) / scale + N[1 + i % 8] * float(2u << (i / 8))), 0, lim - 1)] * scale;
-                if (dot(v, v) < 1e-4 || dot(v - best, v - best) < 0.01 || dot(v - prevFar, v - prevFar) < 0.01) continue;
+                if (dot(v, v) < 1e-6 || (dot(best, best) >= 1e-6 && dot(v - best, v - best) < dupEps) || dot(v - prevFar, v - prevFar) < dupEps) continue;
                 prevFar = v;
                 float k = cost(c, v) + 0.002;
                 if (k < bc) { bc = k; bs = lastS; best = v; }
@@ -254,7 +256,6 @@ float self(float2 c, float2 v) {
         float k = cost(c, v);
         if (k < bc) {
             bc = k; best = v;
-            if (dot(delta, delta) < 0.0004) break;
         } else {
             break; // sin mejora, la siguiente iteración repetiría el mismo cálculo
         }
