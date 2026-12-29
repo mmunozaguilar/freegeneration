@@ -437,6 +437,22 @@ static bool sameAdapter(IDXGIAdapter1* a, IDXGIAdapter1* b) {
     return SUCCEEDED(a->GetDesc1(&da)) && SUCCEEDED(b->GetDesc1(&db)) && sameLuid(da.AdapterLuid, db.AdapterLuid);
 }
 
+static float halfToFloat(uint16_t h) {
+    const uint32_t s = uint32_t(h & 0x8000u) << 16, e = (h >> 10) & 0x1Fu, m = h & 0x03FFu;
+    if (e == 0) return m ? std::ldexp(float(m), -24) * (s ? -1.0f : 1.0f) : (s ? -0.0f : 0.0f);
+    const uint32_t bits = s | ((e == 31 ? 0xFFu : e + 112u) << 23) | (m << 13);
+    float out; std::memcpy(&out, &bits, 4); return out;
+}
+
+static int decodeCutSignal(uint16_t rx, uint16_t ry) {
+    const float x = halfToFloat(rx);
+    const float y = halfToFloat(ry);
+    if (!(x >= 59400.0f)) return 0;
+    if (y < 0.5f) return 1;
+    if (y < 1.5f) return 2;
+    return 3;
+}
+
 static double queryMonitorRefresh(HWND hwnd) {
     MONITORINFOEXW mi{}; mi.cbSize = sizeof(mi);
     DEVMODEW dm{}; dm.dmSize = sizeof(dm);
@@ -494,6 +510,11 @@ struct Engine {
     PaceDt paceDt;
     Smoother smoother;
     FractionalPacer fracPacer;
+    VideoCadenceDedup videoDedup;
+    ComPtr<ID3D11Texture2D> cutStaging[2];
+    bool cutStagingPending[2] = {};
+    int cutStagingIdx = 0;
+    bool lastVideoMode = false;
     Smoother::Out plan[Smoother::MAX]{};
     INT64 planBase100 = 0;
     int planIdx = 0, planCount = 0;
@@ -517,6 +538,8 @@ struct Engine {
         meanMs = {};
         paceDt.reset();
         fracPacer.reset();
+        videoDedup.reset();
+        cutStagingPending[0] = cutStagingPending[1] = false;
         planBase100 = 0;
         smoother.live = false;
         smoother.next = 0;
@@ -620,6 +643,48 @@ struct Engine {
         return S_OK;
     }
 
+    void initCutStaging() {
+        cutStaging[0].Reset();
+        cutStaging[1].Reset();
+        cutStagingPending[0] = cutStagingPending[1] = false;
+        cutStagingIdx = 0;
+        if (!dev) return;
+        D3D11_TEXTURE2D_DESC sd{};
+        sd.Width = 1; sd.Height = 1; sd.MipLevels = 1; sd.ArraySize = 1;
+        sd.Format = DXGI_FORMAT_R16G16_FLOAT;
+        sd.SampleDesc.Count = 1;
+        sd.Usage = D3D11_USAGE_STAGING;
+        sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        for (int i = 0; i < 2; i++) {
+            if (FAILED(dev->CreateTexture2D(&sd, nullptr, &cutStaging[i]))) cutStaging[i].Reset();
+        }
+    }
+
+    void enqueueCutReadback() {
+        if (!ctx || !ip || !cutStaging[cutStagingIdx]) return;
+        ID3D11ShaderResourceView* fwdSrv = ip->flowFwdSrv();
+        if (!fwdSrv) return;
+        ComPtr<ID3D11Resource> fwdRes;
+        fwdSrv->GetResource(&fwdRes);
+        if (!fwdRes) return;
+        D3D11_BOX b{ 0, 0, 0, 1, 1, 1 };
+        ctx->CopySubresourceRegion(cutStaging[cutStagingIdx].Get(), 0, 0, 0, 0, fwdRes.Get(), 0, &b);
+        cutStagingPending[cutStagingIdx] = true;
+    }
+
+    int pollCutSignalDeferred() {
+        const int prevIdx = 1 - cutStagingIdx;
+        if (!ctx || !cutStaging[prevIdx] || !cutStagingPending[prevIdx]) return 0;
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        const HRESULT hr = ctx->Map(cutStaging[prevIdx].Get(), 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &mapped);
+        if (FAILED(hr)) return 0; // GPU aún ocupada: cero stalls
+        uint16_t raw[2]{};
+        if (mapped.pData) std::memcpy(raw, mapped.pData, sizeof raw);
+        ctx->Unmap(cutStaging[prevIdx].Get(), 0);
+        cutStagingPending[prevIdx] = false;
+        return decodeCutSignal(raw[0], raw[1]);
+    }
+
     HRESULT buildFlow() {
         flowScale = g_flowScale.load();
         resetPacing();
@@ -635,7 +700,9 @@ struct Engine {
         ip->perf = g_perf.load() != 0;
         ip->hudOpt = 2.0f * g_ui.load();
         monitorHz = queryMonitorRefresh(g_target);
-        return ip->init(dev.Get(), (UINT)srcSize.cx, (UINT)srcSize.cy, cap.dxgiFormat(), flowScale, hlsl, hlslSize);
+        HRESULT hr = ip->init(dev.Get(), (UINT)srcSize.cx, (UINT)srcSize.cy, cap.dxgiFormat(), flowScale, hlsl, hlslSize);
+        if (SUCCEEDED(hr)) initCutStaging();
+        return hr;
     }
 
     HRESULT buildSize(SIZE newCapSize) {
@@ -819,6 +886,10 @@ struct Engine {
         rcasOnly.reset();
         fgnet.reset();
         fgtemp.reset();
+        cutStaging[0].Reset();
+        cutStaging[1].Reset();
+        cutStagingPending[0] = cutStagingPending[1] = false;
+        videoDedup.reset();
         ip.reset();
         cap.stop();
         back.Reset();
@@ -1072,14 +1143,28 @@ struct Engine {
 
         if (!follow()) { cap.release(); return S_FALSE; }
 
+        const bool videoMode = g_videoMode.load() != 0;
+        if (!videoMode && lastVideoMode) {
+            videoDedup.reset();
+            cutStagingPending[0] = cutStagingPending[1] = false;
+        }
+        lastVideoMode = videoMode;
+
         const INT64 t0 = now();
         ip->push(tex.Get(), hasCrop ? &cropBox : nullptr);
+        if (videoMode) enqueueCutReadback();
         ctx->Flush();
         tex.Reset(); cap.release();
         const INT64 t1 = now();
 
+        // Lectura diferida 1x1 R16G16_FLOAT con DO_NOT_WAIT (cero stalls en D3D11), solo bajo FG_VIDEO=1.
+        int cutSigDeferred = 0;
+        if (videoMode) {
+            cutSigDeferred = pollCutSignalDeferred();
+            cutStagingIdx = 1 - cutStagingIdx;
+        }
+
         if (!birthTime) birthTime = t1; // mismo reloj QPC que now() en present()
-        const bool videoMode = g_videoMode.load() != 0;
         const double d100 = double(capTime - lastCapTime);
         lastCapTime = capTime;
         const double maxGap100 = videoMode ? 2.5e6 : 1e6; // vídeo/anime: tolerar hasta 250 ms (cadencia 12 fps / pausas cortas)
@@ -1088,10 +1173,20 @@ struct Engine {
         lastRealGapMs = steady ? gapMs : 0.0;
         if (!steady) {
             paceDt.reset();
+            videoDedup.reset();
             dt100 = 0;
             meanMs = {};
+        } else if (videoMode) {
+            if (cutSigDeferred == 1) videoDedup.reset(); // corte real de escena
+            const auto dedup = videoDedup.feed(cutSigDeferred == 3, d100);
+            if (!dedup.skip) {
+                const double effD100 = dedup.effectiveDt;
+                dt100 = paceDt.add(effD100, 0.30, 2.25, 0.08);
+                meanMs.add(effD100 / 1e4);
+                lastRealGapMs = effD100 / 1e4;
+            }
         } else {
-            dt100 = videoMode ? paceDt.add(d100, 0.30, 2.25, 0.08) : paceDt.add(d100);
+            dt100 = paceDt.add(d100);
             meanMs.add(gapMs);
         }
 
@@ -1274,6 +1369,8 @@ struct Engine {
         rcasOnly.reset();
         fgnet.reset();
         fgtemp.reset();
+        cutStaging[0].Reset();
+        cutStaging[1].Reset();
         backTex.Reset();
         cap.stop();
         if (wnd) DestroyWindow(wnd);

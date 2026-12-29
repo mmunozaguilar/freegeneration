@@ -701,6 +701,67 @@ int main() {
             assert(std::fabs(dn.ratio - 3.0) > std::fabs(up.ratio - 1.5));
         }
     }
+    // VideoCadenceDedup (FG_VIDEO=1): anime 12->24 fps (2:2), pulldown 3:2, 24 fps puro, escena estática (>maxDupRun) y reset
+    {
+        const double gap24 = 1000.0 / 24.0;
+        const double gap60 = 1000.0 / 60.0;
+        // 1) Anime 12->24 fps (A, A, B, B, C, C): omite duplicados y entrega 2 * gap en B y C
+        {
+            VideoCadenceDedup d;
+            const bool dups[] = { false, true, false, true, false, true };
+            auto s0 = d.feed(dups[0], gap24); assert(!s0.skip && std::fabs(s0.effectiveDt - gap24) < 1e-6);
+            auto s1 = d.feed(dups[1], gap24); assert(s1.skip && s1.effectiveDt == 0.0);
+            auto s2 = d.feed(dups[2], gap24); assert(!s2.skip && std::fabs(s2.effectiveDt - 2.0 * gap24) < 1e-6);
+            auto s3 = d.feed(dups[3], gap24); assert(s3.skip && s3.effectiveDt == 0.0);
+            auto s4 = d.feed(dups[4], gap24); assert(!s4.skip && std::fabs(s4.effectiveDt - 2.0 * gap24) < 1e-6);
+            auto s5 = d.feed(dups[5], gap24); assert(s5.skip && s5.effectiveDt == 0.0);
+            assert(d.totalUnique == 3 && d.totalDups == 3);
+        }
+        // 2) Pulldown 3:2 (A, A, A, B, B, C): omite duplicados y entrega 3 * gap en B y 2 * gap en C
+        {
+            VideoCadenceDedup d;
+            auto a0 = d.feed(false, gap60); assert(!a0.skip && std::fabs(a0.effectiveDt - gap60) < 1e-6);
+            auto a1 = d.feed(true, gap60);  assert(a1.skip && a1.effectiveDt == 0.0);
+            auto a2 = d.feed(true, gap60);  assert(a2.skip && a2.effectiveDt == 0.0);
+            auto b0 = d.feed(false, gap60); assert(!b0.skip && std::fabs(b0.effectiveDt - 3.0 * gap60) < 1e-6);
+            auto b1 = d.feed(true, gap60);  assert(b1.skip && b1.effectiveDt == 0.0);
+            auto c0 = d.feed(false, gap60); assert(!c0.skip && std::fabs(c0.effectiveDt - 2.0 * gap60) < 1e-6);
+            assert(d.totalUnique == 3 && d.totalDups == 3);
+        }
+        // 3) 24 fps puro (A, B, C): no omite ninguno
+        {
+            VideoCadenceDedup d;
+            for (int i = 0; i < 3; i++) {
+                auto st = d.feed(false, gap24);
+                assert(!st.skip && std::fabs(st.effectiveDt - gap24) < 1e-6);
+            }
+            assert(d.totalUnique == 3 && d.totalDups == 0);
+        }
+        // 4) Escena estática (>4 duplicados seguidos): deja pasar tras maxDupRun = 4 y no se queda congelado
+        {
+            VideoCadenceDedup d;
+            auto u0 = d.feed(false, gap24); assert(!u0.skip && std::fabs(u0.effectiveDt - gap24) < 1e-6);
+            for (int i = 0; i < 4; i++) {
+                auto dp = d.feed(true, gap24);
+                assert(dp.skip && dp.effectiveDt == 0.0);
+            }
+            assert(d.dupRun == 4 && d.totalDups == 4);
+            auto pass1 = d.feed(true, gap24);
+            assert(!pass1.skip && std::fabs(pass1.effectiveDt - 5.0 * gap24) < 1e-6 && d.pendingDt == 0.0);
+            auto pass2 = d.feed(true, gap24);
+            assert(!pass2.skip && std::fabs(pass2.effectiveDt - gap24) < 1e-6);
+        }
+        // 5) reset() limpia racha y tiempo pendiente (cortes de escena / salir de FG_VIDEO=1)
+        {
+            VideoCadenceDedup d;
+            d.feed(false, gap24);
+            assert(d.feed(true, gap24).skip && d.dupRun == 1 && d.pendingDt > 0.0);
+            d.reset();
+            assert(d.dupRun == 0 && d.pendingDt == 0.0);
+            auto after = d.feed(false, gap24);
+            assert(!after.skip && std::fabs(after.effectiveDt - gap24) < 1e-6);
+        }
+    }
 }
 C
 l FG_Multiplier=3 FG_Flow_Scale=0.25 FG_Performance=1 FG_UI_Threshold=0 FG_Adaptive_FG=true FG_Target_FPS=141 FG_FreeSync=0 FG_FPS_Limit=72 FG_Smooth=1 FG_Log=1 ./freegeneration

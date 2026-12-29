@@ -681,7 +681,7 @@ struct Item { VkImage img; int64_t at, pts; bool real; float t = 1.0f; int mult 
 static std::deque<Item> plan; // cuadros por mostrar, en orden
 static fg_bench::Recorder bench;
 static int64_t benchPollAt = 0;
-static uint64_t frame; static int64_t lastPts, base; static PaceDt paceDt;
+static uint64_t frame; static int64_t lastPts, base; static PaceDt paceDt; static VideoCadenceDedup videoDedup;
 static bool visible;
 
 static int64_t vblank, period, lastAt; // último refresco conocido y su duración
@@ -961,7 +961,7 @@ static void show(const Item& it) {
 static void hide() {
     unlink(cache("ritmo").c_str());
     st = {}; trend = {}; lostAt = 0;
-    plan.clear(); frame = 0; paceDt.reset(); lastAt = 0; delivery.lateRun = 0; fpsNow = 0;
+    plan.clear(); frame = 0; paceDt.reset(); videoDedup.reset(); lastAt = 0; delivery.lateRun = 0; fpsNow = 0;
     if (up) up->resetHistory();
     if (visible) { show({}); unlink(cache("fps").c_str()); }
 }
@@ -994,7 +994,7 @@ static void submitShowing(VkCommandBuffer c, VkFence done) {
 
 static void resetPortalView(bool dropOverlay) {
     if (dev) VK(f.DeviceWaitIdle(dev));
-    plan.clear(); frame = 0; paceDt.reset(); lastAt = 0; delivery.lateRun = 0; visible = false; turn = 0;
+    plan.clear(); frame = 0; paceDt.reset(); videoDedup.reset(); lastAt = 0; delivery.lateRun = 0; visible = false; turn = 0;
     setOpaque(false); swapAlpha = false;
     for (auto s : ready) f.DestroySemaphore(dev, s, nullptr);
     ready.clear(); screen.clear();
@@ -1241,12 +1241,18 @@ static void onFrame(pw_buffer* b) {
     const double maxGap = cfg.video ? 2.5e8 : 1e8; // en vídeo/anime aguanta pausas cortas y cadencias de 12 fps (hasta 250 ms)
     const bool steady = frame && gap > 0 && gap < maxGap; // tras un parón real no se interpola
     lastPts = pts;
+    static bool wasVideo = false;
+    if (!cfg.video && wasVideo) videoDedup.reset();
+    wasVideo = cfg.video;
+    if (!steady) videoDedup.reset();
     static FrameMean mean; static int chosen = 1;
-    if (steady) mean.add(gap); else mean = {};
     const double goal = cfg.target ? 1e9 / cfg.target : period; // ns por cuadro; aún sin saber los Hz, manda FG_Multiplier
     const bool fill = cfg.adaptive == 2 && goal > 0;
-    if (steady) chosen = fill ? 1 + fillGaps(mean.value / goal, chosen > 1) : cfg.adaptive && goal > 0 ? adaptiveMultiplier(mean.value / goal, chosen) : cfg.mult;
-    const int M = steady ? chosen : 1, s = frame++ % Interpolator::SLOTS;
+    if (!cfg.video || !steady) {
+        if (steady) mean.add(gap); else mean = {};
+        if (steady) chosen = fill ? 1 + fillGaps(mean.value / goal, chosen > 1) : cfg.adaptive && goal > 0 ? adaptiveMultiplier(mean.value / goal, chosen) : cfg.mult;
+    }
+    const int s = frame++ % Interpolator::SLOTS;
     st.in++;
     // Si el juego pasa de lento a rápido aún puede quedar en cola algo de este hueco, que se va a reescribir.
     auto mine = [&](const Item& i) { bool m = i.img == ip->real(s); for (int k = 1; k <= ip->outputs(); k++) m |= i.img == ip->generated(s, k); return m; };
@@ -1272,6 +1278,71 @@ static void onFrame(pw_buffer* b) {
     std::swap(in.srcQueueFamilyIndex, in.dstQueueFamilyIndex); in.srcAccessMask = in.dstAccessMask = 0; // y se le devuelve a KWin
     f.CmdPipelineBarrier(c, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, nullptr, 0, nullptr, 1, &in);
 
+    static const int64_t birth = pts; static Smoother flow; static FractionalPacer fracFlow; static FillClock fillClock; static double lat; Smoother::Out o[Smoother::MAX]; int n = 0;
+    static int64_t previousPeriod;
+    static bool wasExtrap;
+    static int previousM;
+
+    // Deduplicación automática de cuadros repetidos: se activa SOLO con FG_VIDEO=1 (anime 12->24 fps 2:2, pulldown 3:2).
+    // Con FG_VIDEO=0 el camino de juegos permanece 100 % idéntico.
+    if (cfg.video && steady) {
+        ip->recordFlow(c, s, true, cfg.perf, 2 * cfg.ui);
+        submitShowing(c, slot[s].done);
+        const int cutSig = ip->cutSignal(s); // slot[s].done ya señalado: cero stalls
+        if (cutSig == 1) videoDedup.reset(); // corte real de escena
+        const auto dedup = videoDedup.feed(cutSig == 3, gap);
+        if (dedup.skip) {
+            // Cuadro duplicado exacto: evita resetear Smoother y evita emitir un cuadro congelado; acumula el intervalo real A -> B.
+            st.gpu += (now() - t0) / 1e6;
+            tick();
+            return;
+        }
+        const double effGap = dedup.effectiveDt;
+        mean.add(effGap);
+        chosen = fill ? 1 + fillGaps(mean.value / goal, chosen > 1)
+                      : cfg.adaptive && goal > 0 ? adaptiveMultiplier(mean.value / goal, chosen)
+                      : cfg.mult;
+        const int Mv = chosen;
+        if (Mv == 1) paceDt.reset();
+        else paceDt.add(effGap, 0.30, 2.25, 0.08);
+        const double realGapMs = effGap / 1e6;
+        slots = {}; trend = {};
+        previousPeriod = period; wasExtrap = false; previousM = Mv;
+        fracFlow.reset();
+        if (Mv > 1) {
+            if (flow.live && flow.next) flow.next = (grid(birth + int64_t(flow.next * 1e6)) - birth) / 1e6;
+            n = flow.plan((pts - birth) / 1e6, lat, Mv, period / 1e6, o, fill ? std::max(goal, double(period)) / 1e6 : 0);
+            float tArr[Smoother::MAX]; int made = 0;
+            for (int k = 0; k < n; k++) if (o[k].t < 1) tArr[made++] = o[k].t;
+            if (made > 0) {
+                begin(c);
+                ip->recordGen(c, s, 0, made, tArr, cfg.perf);
+                submitShowing(c, slot[s].done);
+            }
+            const int64_t t = now(); const double frameGpuMs = (t - t0) / 1e6; st.gpu += frameGpuMs;
+            aim(t);
+            lat += ((t - pts) / 1e6 - lat) * (lat == 0 ? 1 : (t - pts) / 1e6 > lat ? 0.3 : 0.05);
+            for (int k = 0, genIdx = 0; k < n; k++) {
+                const bool real = o[k].t == 1;
+                plan.push_back({ real ? ip->real(s) : ip->generated(s, ++genIdx), lastAt = birth + int64_t(o[k].at * 1e6), pts, real, o[k].t, n, real ? realGapMs : 0.0, frameGpuMs });
+            }
+            base = t;
+            st.buf += (plan.empty() ? 0 : plan.back().at - t) / 1e6;
+            tick();
+            return;
+        }
+        if (frame <= 1 || effGap > 2.5e8) flow.live = false;
+        const int64_t t = now(); const double frameGpuMs = (t - t0) / 1e6; st.gpu += frameGpuMs;
+        aim(t);
+        lat += ((t - pts) / 1e6 - lat) * (lat == 0 ? 1 : (t - pts) / 1e6 > lat ? 0.3 : 0.05);
+        base = t;
+        plan.push_back({ ip->real(s), base, pts, true, 1.0f, 1, realGapMs, frameGpuMs });
+        st.buf += (plan.empty() ? 0 : plan.back().at - t) / 1e6;
+        tick();
+        return;
+    }
+
+    const int M = steady ? chosen : 1;
     // Las capturas llegan a saltos (KWin las hace al ritmo de la pantalla): el reparto sigue la duración media y solo se atrasa si no hay otra.
     // En modo vídeo/anime (FG_VIDEO=1) toleramos más variación (pulldown 3:2, cadencias 12->24 fps de navegador/mpv).
     if (M == 1) paceDt.reset();
@@ -1279,7 +1350,6 @@ static void onFrame(pw_buffer* b) {
         : (cfg.video ? paceDt.add(gap, 0.30, 2.25, 0.08) : paceDt.add(gap, 0.4, 1.75, 0.1));
     // Entre dos imágenes van refrescos enteros, y cada generado se calcula para el instante en que se verá: a 60 fps x2 en 180 Hz son 1 y 2 refrescos, y toca a 2/3 del camino.
     const double step = M == 1 ? 0 : period ? std::max(1.0, std::floor(dt / M / period + 0.05)) * period : dt / M;
-    static const int64_t birth = pts; static Smoother flow; static FractionalPacer fracFlow; static FillClock fillClock; static double lat; Smoother::Out o[Smoother::MAX]; int n = 0;
     const bool extrap = !cfg.video && cfg.extrapolate && !fill && M > 1;
     const bool fracLowLat = !cfg.video && !extrap && fill && cfg.lowLatency && !cfg.smooth && M > 1 && dt > 0;
     const bool fillLow = fracLowLat && period && goal < period * 1.02 && fillClock.fits(mean.value / period);
@@ -1289,9 +1359,6 @@ static void onFrame(pw_buffer* b) {
     const double llStep = !lowLat ? step : period ? std::max(1.0, std::round(step * 0.65 / period)) * period : step * 0.65; // separación entre cuadros en pantalla
     const double realGapMs = steady ? (gap / 1e6) : 0.0;
     // No arrastrar la fase al recuperar el foco o al cambiar de modo/pantalla.
-    static int64_t previousPeriod;
-    static bool wasExtrap;
-    static int previousM;
     if (!steady || !period || std::abs(period - previousPeriod) > period / 100 ||
         (M != previousM && (!cfg.adaptive || previousM <= 1 || M <= 1)) ||
         extrap != wasExtrap || (!extrap && !lowLat && !fracLowLat)) { slots = {}; trend = {}; }

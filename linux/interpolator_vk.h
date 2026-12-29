@@ -2,7 +2,9 @@
 #pragma once
 #include <vulkan/vulkan.h>
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <initializer_list>
 #include <vector>
 #include "Luma.h"
@@ -14,6 +16,7 @@
 #include "Layers.h"
 #include "Conf.h"
 #include "Render.h"
+#include "Render2.h"
 #include "Median16.h"
 #include "Layers16.h"
 
@@ -22,12 +25,13 @@
 #define FG_DEVICE_FNS(X) \
     X(DestroyDevice) X(GetDeviceQueue) X(QueueSubmit) X(QueueWaitIdle) X(DeviceWaitIdle) \
     X(CreateImage) X(DestroyImage) X(GetImageMemoryRequirements) X(AllocateMemory) X(FreeMemory) X(BindImageMemory) \
+    X(CreateBuffer) X(DestroyBuffer) X(GetBufferMemoryRequirements) X(BindBufferMemory) X(MapMemory) X(UnmapMemory) \
     X(CreateImageView) X(DestroyImageView) X(CreateSampler) X(DestroySampler) \
     X(CreateShaderModule) X(DestroyShaderModule) X(CreateComputePipelines) X(DestroyPipeline) \
     X(CreatePipelineLayout) X(DestroyPipelineLayout) X(CreateDescriptorSetLayout) X(DestroyDescriptorSetLayout) \
     X(CreateDescriptorPool) X(DestroyDescriptorPool) X(AllocateDescriptorSets) X(UpdateDescriptorSets) \
     X(CreateCommandPool) X(DestroyCommandPool) X(AllocateCommandBuffers) X(BeginCommandBuffer) X(EndCommandBuffer) \
-    X(CmdPipelineBarrier) X(CmdCopyImage) X(CmdClearColorImage) X(CmdBindPipeline) X(CmdBindDescriptorSets) X(CmdPushConstants) X(CmdDispatch) \
+    X(CmdPipelineBarrier) X(CmdCopyImage) X(CmdCopyImageToBuffer) X(CmdClearColorImage) X(CmdBindPipeline) X(CmdBindDescriptorSets) X(CmdPushConstants) X(CmdDispatch) \
     X(CreateFence) X(DestroyFence) X(WaitForFences) X(GetFenceStatus) X(ResetFences) X(CreateSemaphore) X(DestroySemaphore)
 
 struct DevFns {
@@ -78,7 +82,7 @@ private:
     struct Tex { VkImage i = VK_NULL_HANDLE; VkImageView v = VK_NULL_HANDLE; uint32_t w = 0, h = 0; VkFormat f{}; };
     struct Level { Tex luma[SLOTS], flow[2], tmp[2]; }; // luma[cuadro], flow[sentido]
     struct Consts { float w, h, lw = 0, lh = 0, t = 0, scale = 1; uint32_t coarsest = 0; float opt = 0; };
-    enum { LUMA, DOWN, SEARCH, MEDIAN, CUT, HUD, LAYERS, CONF, RENDER, SHADERS };
+    enum { LUMA, DOWN, SEARCH, MEDIAN, CUT, HUD, LAYERS, CONF, RENDER, RENDER2, SHADERS };
     struct Pass { int shader; VkDescriptorSet set; Consts c; bool wait; }; // wait: lee lo que escribió la pasada anterior
 
     const DevFns* f = nullptr;
@@ -90,12 +94,24 @@ private:
     VkDescriptorPool pool = VK_NULL_HANDLE;
     VkDeviceSize allocated = 0;
     VkDeviceMemory mem = VK_NULL_HANDLE;
+    static constexpr VkDeviceSize CUT_STRIDE = 16;
+    VkBuffer cutBuf = VK_NULL_HANDLE;
+    VkDeviceMemory cutMem = VK_NULL_HANDLE;
+    uint8_t* cutPtr = nullptr;
     int capacity = MAXM - 1, history = 0, lastHud = 0;
+
+    static float halfToFloat(uint16_t h) {
+        const uint32_t s = uint32_t(h & 0x8000u) << 16, e = (h >> 10) & 0x1Fu, m = h & 0x03FFu;
+        if (e == 0) return m ? std::ldexp(float(m), -24) * (s ? -1.0f : 1.0f) : (s ? -0.0f : 0.0f);
+        const uint32_t bits = s | ((e == 31 ? 0xFFu : e + 112u) << 23) | (m << 13);
+        float out; std::memcpy(&out, &bits, 4); return out;
+    }
     Tex color[SLOTS], out[SLOTS][MAXM - 1], hud[SLOTS], layers, conf;
     std::vector<Level> lv;
     std::vector<Tex*> all;
     std::vector<Pass> flow[SLOTS];
     Pass gen[SLOTS][MAXM - 1];
+    Pass gen2[SLOTS][MAXM - 2];
 
     VkResult make(Tex& x, uint32_t w, uint32_t h, VkFormat fmt, VkImageUsageFlags use, const std::vector<uint32_t>& shared = {}) {
         x.w = w; x.h = h; x.f = fmt;
@@ -108,18 +124,18 @@ private:
         return VK_SUCCESS;
     }
 
-    VkResult pass(Pass& p, int shader, Consts c, bool wait, Tex& o, std::initializer_list<Tex*> in) {
+    VkResult pass(Pass& p, int shader, Consts c, bool wait, Tex& o, std::initializer_list<Tex*> in, Tex* o2 = nullptr) {
         VkDescriptorSetAllocateInfo ai{ VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, pool, 1, &dsl };
         p = { shader, VK_NULL_HANDLE, c, wait };
         FG_VK(f->AllocateDescriptorSets(dev, &ai, &p.set));
-        VkDescriptorImageInfo ii[8]; VkWriteDescriptorSet w[8];
-        for (uint32_t i = 0; i < 8; i++) {
-            Tex* t = i == 7 ? &o : i < in.size() && in.begin()[i] ? in.begin()[i] : *in.begin(); // hueco: algo válido que el shader no lee
+        VkDescriptorImageInfo ii[9]; VkWriteDescriptorSet w[9];
+        for (uint32_t i = 0; i < 9; i++) {
+            Tex* t = i == 7 ? &o : i == 8 ? (o2 ? o2 : &o) : (i < in.size() && in.begin()[i] ? in.begin()[i] : *in.begin()); // hueco: algo válido que el shader no lee
             ii[i] = { VK_NULL_HANDLE, t->v, VK_IMAGE_LAYOUT_GENERAL };
-            w[i] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, p.set, i == 7 ? 9 : i + 1, 0, 1,
-                     i == 7 ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE : VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, &ii[i], nullptr, nullptr };
+            w[i] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, p.set, i >= 7 ? i + 2 : i + 1, 0, 1,
+                     i >= 7 ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE : VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, &ii[i], nullptr, nullptr };
         }
-        f->UpdateDescriptorSets(dev, 8, w, 0, nullptr);
+        f->UpdateDescriptorSets(dev, 9, w, 0, nullptr);
         return VK_SUCCESS;
     }
 
@@ -162,11 +178,11 @@ public:
         si.addressModeU = si.addressModeV = si.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
         FG_VK(f->CreateSampler(dev, &si, nullptr, &smp));
 
-        VkDescriptorSetLayoutBinding b[9];
-        for (uint32_t i = 0; i < 9; i++)
+        VkDescriptorSetLayoutBinding b[10];
+        for (uint32_t i = 0; i < 10; i++)
             b[i] = { i + 1, i < 7 ? VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE : i == 7 ? VK_DESCRIPTOR_TYPE_SAMPLER : VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
                      1, VK_SHADER_STAGE_COMPUTE_BIT, i == 7 ? &smp : nullptr };
-        VkDescriptorSetLayoutCreateInfo li{ VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 9, b };
+        VkDescriptorSetLayoutCreateInfo li{ VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 10, b };
         FG_VK(f->CreateDescriptorSetLayout(dev, &li, nullptr, &dsl));
         VkPushConstantRange pr{ VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(Consts) };
         VkPipelineLayoutCreateInfo pi{ VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 1, &dsl, 1, &pr };
@@ -180,7 +196,8 @@ public:
             { spvHud, sizeof spvHud, nullptr, 0, "Hud" },
             { spvLayers, sizeof spvLayers, spvLayers16, sizeof spvLayers16, "Layers" },
             { spvConf, sizeof spvConf, nullptr, 0, "Conf" },
-            { spvRender, sizeof spvRender, nullptr, 0, "Render" } };
+            { spvRender, sizeof spvRender, nullptr, 0, "Render" },
+            { spvRender2, sizeof spvRender2, nullptr, 0, "Render2" } };
         const VkSpecializationMapEntry se{ 0, 0, sizeof hdr }; const VkSpecializationInfo spec{ 1, &se, sizeof hdr, &hdr };
         auto buildPipe = [&](const uint32_t* words, size_t bytes, const char* entry, VkPipeline& outPipe) -> VkResult {
             VkShaderModuleCreateInfo mi{ VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0, bytes, words };
@@ -214,8 +231,11 @@ public:
         lv.resize(dim.size()); // antes de make(): `all` guarda punteros
         for (size_t i = 0; i < lv.size(); i++) {
             for (auto& x : lv[i].luma) FG_VK(make(x, dim[i].width, dim[i].height, VK_FORMAT_R16_SFLOAT, rw));
-            for (int d = 0; d < 2; d++)
-                for (Tex* x : { &lv[i].flow[d], &lv[i].tmp[d] }) FG_VK(make(*x, (dim[i].width + 3) / 4, (dim[i].height + 3) / 4, VK_FORMAT_R16G16_SFLOAT, rw | VK_IMAGE_USAGE_TRANSFER_DST_BIT));
+            for (int d = 0; d < 2; d++) {
+                const VkImageUsageFlags flowUse = rw | VK_IMAGE_USAGE_TRANSFER_DST_BIT | (i == 0 && d == 0 ? VK_IMAGE_USAGE_TRANSFER_SRC_BIT : 0);
+                FG_VK(make(lv[i].flow[d], (dim[i].width + 3) / 4, (dim[i].height + 3) / 4, VK_FORMAT_R16G16_SFLOAT, flowUse));
+                FG_VK(make(lv[i].tmp[d], (dim[i].width + 3) / 4, (dim[i].height + 3) / 4, VK_FORMAT_R16G16_SFLOAT, rw | VK_IMAGE_USAGE_TRANSFER_DST_BIT));
+            }
         }
 
         // Una sola reserva de memoria para todo
@@ -235,8 +255,20 @@ public:
             FG_VK(f->CreateImageView(dev, &vi, nullptr, &all[i]->v));
         }
 
-        const uint32_t sets = SLOTS * ((uint32_t)lv.size() * 5 + 12 + capacity);
-        VkDescriptorPoolSize ps[] = { { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, sets * 7 }, { VK_DESCRIPTOR_TYPE_SAMPLER, sets }, { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, sets } };
+        // Buffer HOST_VISIBLE|HOST_COHERENT de SLOTS * 16 B para leer el texel (0,0) de Cut sin stalls tras el fence.
+        VkBufferCreateInfo cbi{ VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, nullptr, 0, SLOTS * CUT_STRIDE, VK_BUFFER_USAGE_TRANSFER_DST_BIT };
+        FG_VK(f->CreateBuffer(dev, &cbi, nullptr, &cutBuf));
+        VkMemoryRequirements cbr{}; f->GetBufferMemoryRequirements(dev, cutBuf, &cbr);
+        VkMemoryAllocateInfo cmi{ VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, cbr.size,
+                                  memoryType(mp, cbr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) };
+        FG_VK(f->AllocateMemory(dev, &cmi, nullptr, &cutMem));
+        FG_VK(f->BindBufferMemory(dev, cutBuf, cutMem, 0));
+        FG_VK(f->MapMemory(dev, cutMem, 0, VK_WHOLE_SIZE, 0, (void**)&cutPtr));
+        if (cutPtr) std::memset(cutPtr, 0, SLOTS * CUT_STRIDE);
+
+        const uint32_t gen2Count = capacity > 1 ? (uint32_t)(capacity - 1) : 0;
+        const uint32_t sets = SLOTS * ((uint32_t)lv.size() * 5 + 12 + capacity + gen2Count);
+        VkDescriptorPoolSize ps[] = { { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, sets * 7 }, { VK_DESCRIPTOR_TYPE_SAMPLER, sets }, { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, sets * 2 } };
         VkDescriptorPoolCreateInfo di{ VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0, sets, 3, ps };
         FG_VK(f->CreateDescriptorPool(dev, &di, nullptr, &pool));
         for (int s = 0; s < SLOTS; s++) {
@@ -264,6 +296,8 @@ public:
             FG_VK(pass(flow[s].back(), CONF, { (float)conf.w, (float)conf.h, full.lw, full.lh }, true, conf, { &lv[0].luma[(s + SLOTS - 1) % SLOTS], &lv[0].luma[s], &lv[0].flow[0], &lv[0].flow[1], &hud[s], &layers }));
             for (int k = 0; k < capacity; k++)
                 FG_VK(pass(gen[s][k], RENDER, full, false, out[s][k], { prev, &color[s], &lv[0].flow[0], &lv[0].flow[1], &hud[s], &layers, &conf }));
+            for (int k = 0; k + 1 < capacity; k++)
+                FG_VK(pass(gen2[s][k], RENDER2, full, false, out[s][k], { prev, &color[s], &lv[0].flow[0], &lv[0].flow[1], &hud[s], &layers, &conf }, &out[s][k + 1]));
         }
         return VK_SUCCESS;
     }
@@ -274,6 +308,7 @@ public:
         const VkClearColorValue z{}; const VkImageSubresourceRange r{ VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
         for (int s = 0; s < SLOTS; s++) f->CmdClearColorImage(c, hud[s].i, VK_IMAGE_LAYOUT_GENERAL, &z, 1, &r);
         for (auto& l : lv) for (int d = 0; d < 2; d++) f->CmdClearColorImage(c, l.flow[d].i, VK_IMAGE_LAYOUT_GENERAL, &z, 1, &r);
+        if (cutPtr) std::memset(cutPtr, 0, SLOTS * CUT_STRIDE);
     }
 
     // Fase 1: prepara luminancia y, si needFlow, calcula flujo óptico, corte, HUD y capas.
@@ -289,16 +324,34 @@ public:
         if (needFlow) lastHud = s;
         history = needFlow ? std::min(history + 1, 2) : 1;
         computeBarrier(*f, c, true, true); // el cuadro real se copia a pantalla sin más barrera
+        if (needFlow && cutBuf && !lv.empty()) {
+            VkBufferImageCopy reg{};
+            reg.bufferOffset = VkDeviceSize(s % SLOTS) * CUT_STRIDE;
+            reg.imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+            reg.imageOffset = { 0, 0, 0 };
+            reg.imageExtent = { 1, 1, 1 };
+            f->CmdCopyImageToBuffer(c, lv[0].flow[0].i, VK_IMAGE_LAYOUT_GENERAL, cutBuf, 1, &reg);
+            VkMemoryBarrier hb{ VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT };
+            f->CmdPipelineBarrier(c, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &hb, 0, nullptr, 0, nullptr);
+        }
     }
 
     // Fase 2: genera count cuadros a partir del índice first (0..MAXM-2) en los instantes t[0..count-1].
     // t en (0,1): interpolación; t = 1: cuadro real; t > 1: extrapolación hacia adelante.
     // Seguro en un command buffer separado para first > 0 (tras semáforo/barrera desde recordFlow).
     void recordGen(VkCommandBuffer c, int s, int first, int count, const float* t, bool perf) {
-        if (count <= 0 || first < 0 || first >= capacity) return;
-        const int end = std::min(first + count, capacity);
-        for (int idx = first; idx < end; idx++) {
-            Pass p = gen[s][idx]; p.c.t = t[idx - first]; p.c.opt = perf; run(c, p);
+        const int cap = std::clamp(capacity, 0, MAXM - 1);
+        if (count <= 0 || first < 0 || first >= cap) return;
+        const uint32_t n = (uint32_t)std::min(count, cap - first);
+        for (uint32_t i = 0; i < n; ) {
+            const uint32_t idx = (uint32_t)first + i;
+            if (n >= 2 && i + 1 < n && idx < (uint32_t)(MAXM - 2) && t[i] < 1.0f && t[i + 1] < 1.0f) {
+                Pass p = gen2[s][idx]; p.c.t = t[i]; p.c.scale = t[i + 1]; p.c.opt = perf; run(c, p);
+                i += 2;
+            } else {
+                Pass p = gen[s][idx]; p.c.t = t[i]; p.c.opt = perf; run(c, p);
+                i += 1;
+            }
         }
         computeBarrier(*f, c, true, true);
     }
@@ -327,8 +380,25 @@ public:
     uint32_t lumaW() const { return lv.empty() ? 0 : lv[0].luma[0].w; }
     uint32_t lumaH() const { return lv.empty() ? 0 : lv[0].luma[0].h; }
 
+    // Señal de Cut del slot s (solo leer tras esperar el fence del slot: cero stalls):
+    // 0 = normal, 1 = corte de escena, 2 = escena estática, 3 = cuadro duplicado exacto.
+    int cutSignal(int s) const {
+        if (!cutPtr || s < 0 || s >= SLOTS) return 0;
+        uint16_t raw[2]{};
+        std::memcpy(raw, cutPtr + size_t(s) * CUT_STRIDE, sizeof raw);
+        const float x = halfToFloat(raw[0]);
+        const float y = halfToFloat(raw[1]);
+        if (!(x >= 59400.0f)) return 0;
+        if (y < 0.5f) return 1;
+        if (y < 1.5f) return 2;
+        return 3;
+    }
+
     ~Interpolator() {
         if (!dev) return;
+        if (cutPtr && cutMem) f->UnmapMemory(dev, cutMem);
+        if (cutBuf) f->DestroyBuffer(dev, cutBuf, nullptr);
+        if (cutMem) f->FreeMemory(dev, cutMem, nullptr);
         for (Tex* x : all) { f->DestroyImageView(dev, x->v, nullptr); f->DestroyImage(dev, x->i, nullptr); }
         f->FreeMemory(dev, mem, nullptr);
         f->DestroyDescriptorPool(dev, pool, nullptr);

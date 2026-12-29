@@ -12,7 +12,7 @@ find_package(Threads REQUIRED)
 find_program(GLSLANG NAMES glslangValidator glslang REQUIRED)
 
 set(hlsl ${CMAKE_CURRENT_SOURCE_DIR}/../fg.hlsl)
-foreach(e Luma Down Search Median Cut Hud Layers Conf Render)
+foreach(e Luma Down Search Median Cut Hud Layers Conf Render Render2)
   set(o ${CMAKE_CURRENT_BINARY_DIR}/${e}.h)
   add_custom_command(OUTPUT ${o} DEPENDS ${hlsl} VERBATIM
     COMMAND ${GLSLANG} --quiet -D -V -S comp -e ${e} --shift-texture-binding 1 --shift-sampler-binding 8 --shift-image-binding 9 --shift-UAV-binding 9 --nsf --vn spv${e} ${hlsl} -o ${o})
