@@ -16,6 +16,7 @@
 #include <commctrl.h>
 #include <shlobj.h>
 #include <objbase.h>
+#include <dxgi.h>
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
@@ -73,7 +74,8 @@ enum CtrlId {
     IDC_LOWLAT_CHK     = 2019,
     IDC_EXTRAP_CHK     = 2020,
     IDC_SHARP_SLIDER   = 2021,
-    IDC_SHARP_VAL      = 2022
+    IDC_SHARP_VAL      = 2022,
+    IDC_GPU_COMBO      = 2023
 };
 
 // Firmas de freegeneration.dll cargada dinámicamente
@@ -101,6 +103,7 @@ struct DllApi {
     FnSetInt      SetTargetFps = nullptr;
     FnSetInt      SetSmooth = nullptr;
     FnSetInt      SetScale = nullptr;
+    FnSetText     SetGpu = nullptr;
     FnSetInt      SetPaused = nullptr;
     FnSetInt      fgSetLowLatency = nullptr;
     FnGetInt      fgGetLowLatency = nullptr;
@@ -142,6 +145,7 @@ struct DllApi {
         bind("SetTargetFps", SetTargetFps);
         bind("SetSmooth", SetSmooth);
         bind("SetScale", SetScale);
+        bind("SetGpu", SetGpu);
         bind("SetPaused", SetPaused);
         bind("fgSetLowLatency", fgSetLowLatency);
         bind("fgGetLowLatency", fgGetLowLatency);
@@ -175,10 +179,16 @@ struct ProfileSettings {
     float ui = 0.50f;   // 0.0..1.0
     int perf = 0;       // 0/1
     int smooth = 0;     // 0/1
-    int scale = 0;      // 0=no, 1=rapido, 2=calidad (FGNet), 3=hibrido (FGNet+FGTemp)
+    int scale = 0;      // 0=no, 1=rapido, 2=calidad (FGNet), 3=hibrido (FGNet+FGTemp), 4=entero (pixel art)
     int lowLatency = 0; // 0/1 (FG_LOW_LATENCY)
     int extrapolate = 0;// 0/1 (FG_EXTRAPOLATE)
     float sharpen = 0.0f;// 0.0..1.0 (FG_SHARPEN)
+    std::wstring gpu = L"auto"; // FG_GPU: "auto", "igpu", "secundaria", índice o nombre DXGI
+};
+
+struct GpuOption {
+    std::wstring value;
+    std::wstring label;
 };
 
 struct GameProfile {
@@ -247,9 +257,12 @@ static HWND g_chkSmooth = nullptr;
 static HWND g_chkLowLat = nullptr;
 static HWND g_chkExtrap = nullptr;
 static HWND g_cbScale = nullptr;
+static HWND g_cbGpu = nullptr;
 static HWND g_chkAutoProf = nullptr;
 static HWND g_chkAutoGlob = nullptr;
 static HWND g_chkHide = nullptr;
+static std::vector<GpuOption> g_gpuOptions;
+static std::vector<std::wstring> g_gpuComboValues;
 
 static int S(int px) { return MulDiv(px, (int)g_dpi, 96); }
 
@@ -284,6 +297,56 @@ static std::wstring configPath() {
     return dir + L"\\config.ini";
 }
 
+static std::wstring trimW(const std::wstring& s) {
+    size_t a = 0, b = s.size();
+    while (a < b && (s[a] == L' ' || s[a] == L'\t' || s[a] == L'\r' || s[a] == L'\n')) a++;
+    while (b > a && (s[b - 1] == L' ' || s[b - 1] == L'\t' || s[b - 1] == L'\r' || s[b - 1] == L'\n')) b--;
+    return s.substr(a, b - a);
+}
+
+// Enumera los adaptadores DXGI reales cargando dxgi.dll dinámicamente (sin requerir -ldxgi).
+static void enumerateDxgiAdapters() {
+    g_gpuOptions.clear();
+    g_gpuOptions.push_back({ L"auto", L"Auto (monitor del juego)" });
+
+    HMODULE dxgiMod = LoadLibraryW(L"dxgi.dll");
+    if (!dxgiMod) return;
+
+    using FnCreateDXGIFactory1 = HRESULT (WINAPI*)(REFIID, void**);
+    FnCreateDXGIFactory1 pCreate = nullptr;
+    FARPROC sym = GetProcAddress(dxgiMod, "CreateDXGIFactory1");
+    if (sym) {
+        static_assert(sizeof(sym) == sizeof(pCreate));
+        std::memcpy(&pCreate, &sym, sizeof(pCreate));
+    }
+    if (!pCreate) {
+        FreeLibrary(dxgiMod);
+        return;
+    }
+
+    static const IID kIID_IDXGIFactory1 = { 0x770aae78, 0xf26f, 0x4dba, { 0xa8, 0x29, 0x25, 0x3c, 0x83, 0xd1, 0xb3, 0x87 } };
+    IDXGIFactory1* fac = nullptr;
+    if (SUCCEEDED(pCreate(kIID_IDXGIFactory1, reinterpret_cast<void**>(&fac))) && fac) {
+        UINT hwIdx = 0;
+        for (UINT ai = 0; ; ++ai) {
+            IDXGIAdapter1* ad = nullptr;
+            if (fac->EnumAdapters1(ai, &ad) == DXGI_ERROR_NOT_FOUND) break;
+            if (!ad) continue;
+            DXGI_ADAPTER_DESC1 desc{};
+            if (SUCCEEDED(ad->GetDesc1(&desc)) && !(desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE)) {
+                std::wstring name = trimW(desc.Description);
+                std::wstring val = name.empty() ? std::to_wstring(hwIdx) : name;
+                std::wstring lbl = std::to_wstring(hwIdx) + L": " + (name.empty() ? L"GPU" : name);
+                g_gpuOptions.push_back({ std::move(val), std::move(lbl) });
+                ++hwIdx;
+            }
+            ad->Release();
+        }
+        fac->Release();
+    }
+    FreeLibrary(dxgiMod);
+}
+
 static ProfileSettings readProfileSettings(const std::wstring& path, const wchar_t* section, const ProfileSettings& def) {
     ProfileSettings s = def;
     s.mult = std::clamp((int)GetPrivateProfileIntW(section, L"FG_MULTIPLIER", def.mult, path.c_str()), 1, 6);
@@ -291,11 +354,11 @@ static ProfileSettings readProfileSettings(const std::wstring& path, const wchar
     s.targetFps = std::clamp((int)GetPrivateProfileIntW(section, L"FG_TARGET_FPS", def.targetFps, path.c_str()), 0, 1000);
     s.perf = GetPrivateProfileIntW(section, L"FG_PERFORMANCE", def.perf, path.c_str()) ? 1 : 0;
     s.smooth = GetPrivateProfileIntW(section, L"FG_SMOOTH", def.smooth, path.c_str()) ? 1 : 0;
-    s.scale = std::clamp((int)GetPrivateProfileIntW(section, L"FG_SCALE", def.scale, path.c_str()), 0, 3);
+    s.scale = std::clamp((int)GetPrivateProfileIntW(section, L"FG_SCALE", def.scale, path.c_str()), 0, 4);
     s.lowLatency = GetPrivateProfileIntW(section, L"FG_LOW_LATENCY", def.lowLatency, path.c_str()) ? 1 : 0;
     s.extrapolate = GetPrivateProfileIntW(section, L"FG_EXTRAPOLATE", def.extrapolate, path.c_str()) ? 1 : 0;
 
-    wchar_t buf[64]{};
+    wchar_t buf[128]{};
     wchar_t fdef[32]{};
     swprintf_s(fdef, L"%.2f", def.flow);
     GetPrivateProfileStringW(section, L"FG_FLOW_SCALE", fdef, buf, 64, path.c_str());
@@ -311,6 +374,11 @@ static ProfileSettings readProfileSettings(const std::wstring& path, const wchar
     GetPrivateProfileStringW(section, L"FG_SHARPEN", fdef, buf, 64, path.c_str());
     float sh = (float)_wtof(buf);
     if (sh >= 0.0f && sh <= 1.0f) s.sharpen = sh;
+
+    const std::wstring gpuDef = def.gpu.empty() ? L"auto" : def.gpu;
+    GetPrivateProfileStringW(section, L"FG_GPU", gpuDef.c_str(), buf, 128, path.c_str());
+    std::wstring g = trimW(buf);
+    s.gpu = g.empty() ? L"auto" : g;
 
     if (s.extrapolate) s.smooth = 0;
     return s;
@@ -338,6 +406,7 @@ static void writeProfileSettings(const std::wstring& path, const wchar_t* sectio
     writeInt(L"FG_SCALE", s.scale);
     writeInt(L"FG_LOW_LATENCY", s.lowLatency);
     writeInt(L"FG_EXTRAPOLATE", s.extrapolate);
+    WritePrivateProfileStringW(section, L"FG_GPU", s.gpu.empty() ? L"auto" : s.gpu.c_str(), path.c_str());
 }
 
 static bool isIgnoredSystemExe(const std::wstring& exe) {
@@ -502,6 +571,8 @@ static ProfileSettings& currentSettingsRef() {
 }
 
 static void applySettingsToDll(const ProfileSettings& s) {
+    const std::wstring gpu = s.gpu.empty() ? L"auto" : s.gpu;
+    SetEnvironmentVariableW(L"FG_GPU", gpu.c_str());
     if (!g_dll.mod) return;
     if (g_dll.SetMultiplier)  g_dll.SetMultiplier(s.mult);
     if (g_dll.SetAdaptive)    g_dll.SetAdaptive(s.adaptive);
@@ -511,6 +582,7 @@ static void applySettingsToDll(const ProfileSettings& s) {
     if (g_dll.SetPerformance)   g_dll.SetPerformance(s.perf);
     if (g_dll.SetSmooth)        g_dll.SetSmooth(s.extrapolate ? 0 : s.smooth);
     if (g_dll.SetScale)         g_dll.SetScale(s.scale);
+    if (g_dll.SetGpu)           g_dll.SetGpu(gpu.c_str());
     if (g_dll.fgSetLowLatency)  g_dll.fgSetLowLatency(s.lowLatency);
     if (g_dll.fgSetExtrapolate) g_dll.fgSetExtrapolate(s.extrapolate);
     if (g_dll.fgSetSharpen)     g_dll.fgSetSharpen(s.sharpen);
@@ -800,10 +872,11 @@ static void syncConfigFromDll() {
     next.ui = std::clamp(ui, 0.0f, 1.0f);
     next.perf = perf ? 1 : 0;
     next.smooth = smooth ? 1 : 0;
-    next.scale = std::clamp(scale, 0, 3);
+    next.scale = std::clamp(scale, 0, 4);
     next.lowLatency = g_dll.fgGetLowLatency ? (g_dll.fgGetLowLatency() ? 1 : 0) : cur.lowLatency;
     next.extrapolate = g_dll.fgGetExtrapolate ? (g_dll.fgGetExtrapolate() ? 1 : 0) : cur.extrapolate;
     next.sharpen = g_dll.fgGetSharpen ? std::clamp(g_dll.fgGetSharpen(), 0.0f, 1.0f) : cur.sharpen;
+    next.gpu = cur.gpu;
     if (next.extrapolate) next.smooth = 0;
 
     const bool changed =
@@ -967,6 +1040,43 @@ static void rebuildProfileCombo() {
     g_updatingUi = false;
 }
 
+static void rebuildGpuComboForValue(const std::wstring& gpuVal) {
+    if (!g_cbGpu) return;
+    SendMessageW(g_cbGpu, CB_RESETCONTENT, 0, 0);
+    g_gpuComboValues.clear();
+    const std::wstring want = toLowerW(trimW(gpuVal));
+    int selIdx = -1;
+    for (size_t i = 0; i < g_gpuOptions.size(); ++i) {
+        SendMessageW(g_cbGpu, CB_ADDSTRING, 0, (LPARAM)g_gpuOptions[i].label.c_str());
+        g_gpuComboValues.push_back(g_gpuOptions[i].value);
+        if (selIdx < 0 && toLowerW(g_gpuOptions[i].value) == want) selIdx = static_cast<int>(i);
+    }
+    if (selIdx < 0) {
+        if (want.empty() || want == L"auto") {
+            selIdx = 0;
+        } else {
+            // Si el INI especifica un índice numérico que existe en g_gpuOptions (1..N), seleccionarlo.
+            bool allDigits = true;
+            for (wchar_t ch : want) if (ch < L'0' || ch > L'9') { allDigits = false; break; }
+            if (allDigits) {
+                wchar_t* end = nullptr;
+                unsigned long idx = wcstoul(want.c_str(), &end, 10);
+                if (end != want.c_str() && *end == L'\0' && idx + 1 < g_gpuOptions.size()) {
+                    selIdx = static_cast<int>(idx + 1);
+                }
+            }
+            if (selIdx < 0) {
+                std::wstring clean = trimW(gpuVal);
+                std::wstring lbl = L"Personalizada (" + clean + L")";
+                SendMessageW(g_cbGpu, CB_ADDSTRING, 0, (LPARAM)lbl.c_str());
+                g_gpuComboValues.push_back(clean);
+                selIdx = static_cast<int>(g_gpuComboValues.size() - 1);
+            }
+        }
+    }
+    SendMessageW(g_cbGpu, CB_SETCURSEL, selIdx, 0);
+}
+
 static void syncControlsFromConfig() {
     g_updatingUi = true;
     const bool isProfile = (g_selectedProfileIdx > 0 && static_cast<size_t>(g_selectedProfileIdx - 1) < g_profiles.size());
@@ -1005,7 +1115,8 @@ static void syncControlsFromConfig() {
         : L"Suavizar ritmo de salida (FG_Smooth)");
     SendMessageW(g_chkLowLat, BM_SETCHECK, s.lowLatency ? BST_CHECKED : BST_UNCHECKED, 0);
     SendMessageW(g_chkExtrap, BM_SETCHECK, extrapOn ? BST_CHECKED : BST_UNCHECKED, 0);
-    SendMessageW(g_cbScale, CB_SETCURSEL, std::clamp(s.scale, 0, 3), 0);
+    SendMessageW(g_cbScale, CB_SETCURSEL, std::clamp(s.scale, 0, 4), 0);
+    rebuildGpuComboForValue(s.gpu);
 
     if (isProfile) {
         const auto& prof = g_profiles[static_cast<size_t>(g_selectedProfileIdx - 1)];
@@ -1068,7 +1179,13 @@ static void readControlsToConfig() {
         EnableWindow(g_chkSmooth, TRUE);
         SetWindowTextW(g_chkSmooth, L"Suavizar ritmo de salida (FG_Smooth)");
     }
-    s.scale = std::clamp((int)SendMessageW(g_cbScale, CB_GETCURSEL, 0, 0), 0, 3);
+    s.scale = std::clamp((int)SendMessageW(g_cbScale, CB_GETCURSEL, 0, 0), 0, 4);
+    int gIdx = (int)SendMessageW(g_cbGpu, CB_GETCURSEL, 0, 0);
+    if (gIdx >= 0 && static_cast<size_t>(gIdx) < g_gpuComboValues.size()) {
+        s.gpu = g_gpuComboValues[static_cast<size_t>(gIdx)];
+    } else {
+        s.gpu = L"auto";
+    }
 
     if (isProfile) {
         g_profiles[static_cast<size_t>(g_selectedProfileIdx - 1)].autoActivate =
@@ -1477,11 +1594,16 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
         y += 30;
         addCtrl(L"STATIC", L"Escalado:", SS_LEFT, 0, 16, y + 3, 130, 18, 0);
-        g_cbScale = addCtrl(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP, 0, 156, y, 228, 130, IDC_SCALE_COMBO);
+        g_cbScale = addCtrl(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP, 0, 156, y, 228, 160, IDC_SCALE_COMBO);
         SendMessageW(g_cbScale, CB_ADDSTRING, 0, (LPARAM)L"No (tamaño nativo)");
         SendMessageW(g_cbScale, CB_ADDSTRING, 0, (LPARAM)L"Rápido (Lanczos3 + RCAS)");
         SendMessageW(g_cbScale, CB_ADDSTRING, 0, (LPARAM)L"Calidad (FGNet v2)");
         SendMessageW(g_cbScale, CB_ADDSTRING, 0, (LPARAM)L"Híbrido (FGNet v2 + temporal)");
+        SendMessageW(g_cbScale, CB_ADDSTRING, 0, (LPARAM)L"Entero (pixel art)");
+
+        y += 30;
+        addCtrl(L"STATIC", L"GPU (FG_GPU):", SS_LEFT, 0, 16, y + 3, 130, 18, 0);
+        g_cbGpu = addCtrl(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, 0, 156, y, 228, 160, IDC_GPU_COMBO);
 
         y += 32;
         g_chkPerf = addCtrl(L"BUTTON", L"Modo rendimiento (más rápido, algo menos preciso)", BS_AUTOCHECKBOX | WS_TABSTOP, 0, 16, y, 368, 20, IDC_PERF_CHK);
@@ -1503,6 +1625,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         y += 28;
         addCtrl(L"STATIC", L"Juego en ventana sin bordes. Menú dentro del juego: tecla Insert", SS_LEFT, 0, 16, y, 368, 18, 0);
 
+        enumerateDxgiAdapters();
         loadConfig();
         rebuildProfileCombo();
         syncControlsFromConfig();
@@ -1572,6 +1695,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case IDC_MULT_COMBO:
         case IDC_ADAPT_COMBO:
         case IDC_SCALE_COMBO:
+        case IDC_GPU_COMBO:
             if (code == CBN_SELCHANGE) readControlsToConfig();
             return 0;
         case IDC_TARGET_EDIT:
@@ -1672,7 +1796,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nShow) {
     if (hdc) ReleaseDC(nullptr, hdc);
 
     DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
-    RECT rc{ 0, 0, S(400), S(570) };
+    RECT rc{ 0, 0, S(400), S(602) };
     AdjustWindowRectEx(&rc, style, FALSE, 0);
 
     HWND hwnd = CreateWindowExW(0, wc.lpszClassName, L"freegeneration", style,

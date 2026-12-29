@@ -17,7 +17,10 @@
 #include <atomic>
 #include <cmath>
 #include <cstdio>
+#include <cwctype>
 #include <memory>
+#include <string>
+#include <vector>
 
 using Microsoft::WRL::ComPtr;
 
@@ -30,10 +33,21 @@ static HRESULT g_result;
 // Variables FG_* del proceso que carga la DLL. Las funciones SetX mandan sobre ellas.
 static const Settings g_env = [] {
     Settings s;
-    for (auto n : { "FG_MULTIPLIER", "FG_FLOW_SCALE", "FG_PERFORMANCE", "FG_UI_THRESHOLD", "FG_ADAPTIVE", "FG_TARGET_FPS", "FG_SMOOTH", "FG_SCALE" })
+    for (auto n : { "FG_MULTIPLIER", "FG_FLOW_SCALE", "FG_PERFORMANCE", "FG_UI_THRESHOLD", "FG_ADAPTIVE", "FG_TARGET_FPS", "FG_SMOOTH" })
         if (const char* v = getenv(n); v && !s.set(n, v)) fprintf(stderr, "freegeneration: %s=%s no vale; uso el de serie\n", n, v);
     return s;
 }();
+
+// FG_SCALE independiente para admitir 0..4 (4 = Entero / pixel art) sin depender del límite de ajustes.h.
+static int readEnvScale() {
+    if (const char* v = getenv("FG_SCALE")) {
+        char* end = nullptr;
+        long val = strtol(v, &end, 10);
+        if (end != v && *end == '\0' && val >= 0 && val <= 4) return (int)val;
+        fprintf(stderr, "freegeneration: FG_SCALE=%s no vale; uso 0\n", v);
+    }
+    return 0;
+}
 
 // FG_HDR opcional: 0 = forzar SDR, 1 = forzar HDR si el monitor/captura lo soportan, -1 = autodetección por monitor.
 static const int g_envHdr = [] {
@@ -73,7 +87,7 @@ static std::atomic<float> g_ui{ g_env.ui };
 static std::atomic<int>   g_adaptive{ g_env.adaptive };
 static std::atomic<int>   g_targetFps{ g_env.target };
 static std::atomic<int>   g_smooth{ g_envExtrap ? 0 : (g_env.smooth ? 1 : 0) };
-static std::atomic<int>   g_scaleMode{ std::clamp(g_env.scale, 0, 3) };
+static std::atomic<int>   g_scaleMode{ readEnvScale() };
 static std::atomic<int>   g_lowLatency{ readEnvBool("FG_LOW_LATENCY") };
 static std::atomic<int>   g_extrapolate{ g_envExtrap };
 static std::atomic<float> g_sharpen{ readEnvFloat("FG_SHARPEN", 0.0f, 0.0f, 1.0f) };
@@ -82,6 +96,26 @@ static std::atomic<int>   g_hdrActive{ 0 };
 static std::atomic<HWND>  g_overlayWnd{ nullptr };
 
 static std::atomic<int>   g_hudKeyOk{ 1 };
+
+// Preferencia de GPU para Dual-GPU offload (FG_GPU): "auto", "igpu"/"integrada", "secundaria"/"secondary"/"offload",
+// índice numérico ("0", "1", ...) o subcadena del DXGI_ADAPTER_DESC1::Description. SetGpu manda sobre FG_GPU.
+static SRWLOCK g_gpuLock = SRWLOCK_INIT;
+static wchar_t g_gpuPref[128] = L"";
+static bool    g_gpuSetByApi = false;
+
+static std::wstring readGpuPreference() {
+    std::wstring val;
+    AcquireSRWLockShared(&g_gpuLock);
+    const bool fromApi = g_gpuSetByApi;
+    if (fromApi) val = g_gpuPref;
+    ReleaseSRWLockShared(&g_gpuLock);
+    if (!fromApi) {
+        wchar_t envBuf[128]{};
+        DWORD n = GetEnvironmentVariableW(L"FG_GPU", envBuf, (DWORD)(sizeof(envBuf) / sizeof(envBuf[0])));
+        if (n > 0 && n < (DWORD)(sizeof(envBuf) / sizeof(envBuf[0]))) val.assign(envBuf, n);
+    }
+    return val;
+}
 
 // Texto que el HUD enseña en su título (qué perfil manda). Lo escribe la GUI y lo lee el hilo del motor.
 static SRWLOCK g_labelLock = SRWLOCK_INIT;
@@ -174,10 +208,158 @@ static ComPtr<IDXGIAdapter1> findAdapterForMonitor(HMONITOR mon, bool& outMonito
     return nullptr;
 }
 
-static bool monitorUsesHdr(HMONITOR mon) {
-    bool hdr = false;
-    findAdapterForMonitor(mon, hdr);
-    return hdr;
+static std::wstring toLowerW(std::wstring s) {
+    for (wchar_t& ch : s) ch = static_cast<wchar_t>(std::towlower(static_cast<wint_t>(ch)));
+    return s;
+}
+
+static std::wstring trimW(const std::wstring& s) {
+    size_t a = 0, b = s.size();
+    while (a < b && (s[a] == L' ' || s[a] == L'\t' || s[a] == L'\r' || s[a] == L'\n')) a++;
+    while (b > a && (s[b - 1] == L' ' || s[b - 1] == L'\t' || s[b - 1] == L'\r' || s[b - 1] == L'\n')) b--;
+    return s.substr(a, b - a);
+}
+
+static bool sameLuid(const LUID& a, const LUID& b) {
+    return a.LowPart == b.LowPart && a.HighPart == b.HighPart;
+}
+
+struct AdapterCandidate {
+    std::wstring descLower;
+    SIZE_T dedicatedVram = 0;
+    LUID luid{};
+    bool software = false;
+};
+
+static bool isLikelyIntegratedGpu(const AdapterCandidate& a) {
+    const std::wstring& d = a.descLower;
+    if (d.find(L"uhd") != std::wstring::npos ||
+        d.find(L"iris") != std::wstring::npos ||
+        d.find(L"hd graphics") != std::wstring::npos ||
+        d.find(L"vega") != std::wstring::npos ||
+        d.find(L"780m") != std::wstring::npos ||
+        d.find(L"680m") != std::wstring::npos ||
+        d.find(L"890m") != std::wstring::npos ||
+        d.find(L"radeon(tm) graphics") != std::wstring::npos ||
+        d.find(L"amd radeon graphics") != std::wstring::npos) {
+        return true;
+    }
+    const SIZE_T oneGiB = (SIZE_T)1024u * 1024u * 1024u;
+    if (a.dedicatedVram <= oneGiB &&
+        d.find(L"geforce") == std::wstring::npos &&
+        d.find(L"rtx") == std::wstring::npos &&
+        d.find(L"gtx") == std::wstring::npos &&
+        d.find(L"quadro") == std::wstring::npos &&
+        d.find(L"rx ") == std::wstring::npos &&
+        d.find(L"arc a") == std::wstring::npos &&
+        d.find(L"arc b") == std::wstring::npos) {
+        return true;
+    }
+    return false;
+}
+
+// Lógica pura de selección de adaptador hardware (índice dentro de `hw`, o -1 si "auto" / no encontrado).
+static int selectHardwareAdapterIndex(const std::vector<AdapterCandidate>& hw, const std::wstring& reqRaw,
+                                      bool hasMonitorLuid, const LUID& monitorLuid) {
+    std::wstring req = toLowerW(trimW(reqRaw));
+    if (req.empty() || req == L"auto" || hw.empty()) return -1;
+
+    bool allDigits = true;
+    for (wchar_t ch : req) {
+        if (ch < L'0' || ch > L'9') { allDigits = false; break; }
+    }
+    if (allDigits) {
+        wchar_t* end = nullptr;
+        unsigned long idx = wcstoul(req.c_str(), &end, 10);
+        if (end != req.c_str() && *end == L'\0' && idx < hw.size()) return (int)idx;
+        if (req.size() < 3) return -1; // índice fuera de rango (no confundir "2" con un dígito suelto del nombre)
+    }
+
+    if (req == L"igpu" || req == L"integrada") {
+        for (size_t i = 0; i < hw.size(); i++) {
+            if (isLikelyIntegratedGpu(hw[i])) return (int)i;
+        }
+        return -1;
+    }
+
+    if (req == L"secundaria" || req == L"secondary" || req == L"offload") {
+        int primaryIdx = -1;
+        if (hasMonitorLuid) {
+            for (size_t i = 0; i < hw.size(); i++) {
+                if (sameLuid(hw[i].luid, monitorLuid)) { primaryIdx = (int)i; break; }
+            }
+        }
+        if (primaryIdx < 0) {
+            SIZE_T maxVram = 0;
+            primaryIdx = 0;
+            for (size_t i = 0; i < hw.size(); i++) {
+                if (hw[i].dedicatedVram > maxVram) { maxVram = hw[i].dedicatedVram; primaryIdx = (int)i; }
+            }
+        }
+        // Preferir otra dGPU distinta de la del monitor; si no, una iGPU distinta.
+        for (size_t i = 0; i < hw.size(); i++) {
+            if ((int)i == primaryIdx) continue;
+            if (!isLikelyIntegratedGpu(hw[i])) return (int)i;
+        }
+        for (size_t i = 0; i < hw.size(); i++) {
+            if ((int)i == primaryIdx) continue;
+            return (int)i;
+        }
+        return -1;
+    }
+
+    for (size_t i = 0; i < hw.size(); i++) {
+        if (hw[i].descLower.find(req) != std::wstring::npos) return (int)i;
+    }
+    return -1;
+}
+
+static ComPtr<IDXGIAdapter1> findRequestedAdapter(const std::wstring& reqRaw, IDXGIAdapter1* monitorAdapter) {
+    std::wstring req = toLowerW(trimW(reqRaw));
+    if (req.empty() || req == L"auto") return nullptr;
+
+    ComPtr<IDXGIFactory1> fac;
+    if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&fac)))) return nullptr;
+
+    bool hasMonLuid = false;
+    LUID monLuid{};
+    if (monitorAdapter) {
+        DXGI_ADAPTER_DESC1 md{};
+        if (SUCCEEDED(monitorAdapter->GetDesc1(&md))) {
+            monLuid = md.AdapterLuid;
+            hasMonLuid = true;
+        }
+    }
+
+    std::vector<ComPtr<IDXGIAdapter1>> hwAdapters;
+    std::vector<AdapterCandidate> hwInfo;
+    for (UINT ai = 0; ; ai++) {
+        ComPtr<IDXGIAdapter1> ad;
+        if (fac->EnumAdapters1(ai, &ad) == DXGI_ERROR_NOT_FOUND) break;
+        DXGI_ADAPTER_DESC1 d{};
+        if (FAILED(ad->GetDesc1(&d))) continue;
+        if (d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) continue;
+        AdapterCandidate cand{};
+        cand.descLower = toLowerW(d.Description);
+        cand.dedicatedVram = d.DedicatedVideoMemory;
+        cand.luid = d.AdapterLuid;
+        cand.software = false;
+        hwAdapters.push_back(ad);
+        hwInfo.push_back(std::move(cand));
+    }
+
+    const int chosen = selectHardwareAdapterIndex(hwInfo, reqRaw, hasMonLuid, monLuid);
+    if (chosen < 0 || (size_t)chosen >= hwAdapters.size()) {
+        OutputDebugStringA("freegeneration: FG_GPU no coincide con ningun adaptador hardware; se usa el del monitor\n");
+        return nullptr;
+    }
+    return hwAdapters[(size_t)chosen];
+}
+
+static bool sameAdapter(IDXGIAdapter1* a, IDXGIAdapter1* b) {
+    if (!a || !b) return false;
+    DXGI_ADAPTER_DESC1 da{}, db{};
+    return SUCCEEDED(a->GetDesc1(&da)) && SUCCEEDED(b->GetDesc1(&db)) && sameLuid(da.AdapterLuid, db.AdapterLuid);
 }
 
 static double queryMonitorRefresh(HWND hwnd) {
@@ -300,6 +482,11 @@ struct Engine {
         LONG mw = mi.rcMonitor.right - mi.rcMonitor.left;
         LONG mh = mi.rcMonitor.bottom - mi.rcMonitor.top;
         if (mw < 64 || mh < 64) return srcSize;
+        if (scaleMode == 4) {
+            if (mw >= srcSize.cx && mh >= srcSize.cy && (mw > srcSize.cx || mh > srcSize.cy))
+                return { mw, mh };
+            return srcSize;
+        }
         double fit = std::min((double)mw / (double)srcSize.cx, (double)mh / (double)srcSize.cy);
         if (fit > 1.01) return { mw, mh };
         return srcSize;
@@ -377,7 +564,7 @@ struct Engine {
         capSize = newCapSize;
         updateCropFromWindow();
         rcasOnly.reset();
-        scaleModeUsed = std::clamp(g_scaleMode.load(), 0, 3);
+        scaleModeUsed = std::clamp(g_scaleMode.load(), 0, 4);
         SIZE desiredOut = computeTargetOutputSize(scaleModeUsed);
         FG_TRY(createOrResizeSwap(desiredOut));
         scaler.reset();
@@ -388,24 +575,29 @@ struct Engine {
         const double fit = wantScaleUp ? std::min((double)outSize.cx / (double)srcSize.cx, (double)outSize.cy / (double)srcSize.cy) : 1.0;
         if (wantScaleUp) {
             HRESULT hrScale = E_FAIL;
-            if ((scaleModeUsed == 2 || scaleModeUsed == 3) && fit > 1.2) {
-                HRSRC nr = FindResourceW(g_dll, MAKEINTRESOURCEW(2), RT_RCDATA);
-                HGLOBAL nres = nr ? LoadResource(g_dll, nr) : nullptr;
-                const char* nhlsl = nres ? (const char*)LockResource(nres) : nullptr;
-                DWORD nhlslSize = nr ? SizeofResource(g_dll, nr) : 0;
-                if (nhlsl && nhlslSize) {
-                    hrScale = fgnet.init(dev.Get(), (UINT)srcSize.cx, (UINT)srcSize.cy,
-                                         (UINT)outSize.cx, (UINT)outSize.cy, sFmt, hdrActive, nhlsl, nhlslSize,
-                                         scaleModeUsed == 2);
-                    if (SUCCEEDED(hrScale)) fgnet.setSharpness(std::clamp(g_sharpen.load(), 0.0f, 1.0f));
+            if (scaleModeUsed == 4) {
+                hrScale = scaler.initInteger(dev.Get(), (UINT)srcSize.cx, (UINT)srcSize.cy,
+                                             (UINT)outSize.cx, (UINT)outSize.cy, sFmt, hdrActive);
+            } else {
+                if ((scaleModeUsed == 2 || scaleModeUsed == 3) && fit > 1.2) {
+                    HRSRC nr = FindResourceW(g_dll, MAKEINTRESOURCEW(2), RT_RCDATA);
+                    HGLOBAL nres = nr ? LoadResource(g_dll, nr) : nullptr;
+                    const char* nhlsl = nres ? (const char*)LockResource(nres) : nullptr;
+                    DWORD nhlslSize = nr ? SizeofResource(g_dll, nr) : 0;
+                    if (nhlsl && nhlslSize) {
+                        hrScale = fgnet.init(dev.Get(), (UINT)srcSize.cx, (UINT)srcSize.cy,
+                                             (UINT)outSize.cx, (UINT)outSize.cy, sFmt, hdrActive, nhlsl, nhlslSize,
+                                             scaleModeUsed == 2);
+                        if (SUCCEEDED(hrScale)) fgnet.setSharpness(std::clamp(g_sharpen.load(), 0.0f, 1.0f));
+                    }
                 }
-            }
-            if (FAILED(hrScale)) {
-                fgnet.reset();
-                const float initSharp = g_sharpen.load() > 0.01f ? std::clamp(g_sharpen.load(), 0.0f, 1.0f) : 0.85f;
-                hrScale = scaler.init(dev.Get(), (UINT)srcSize.cx, (UINT)srcSize.cy,
-                                      (UINT)outSize.cx, (UINT)outSize.cy, sFmt, hdrActive, initSharp);
-                if (SUCCEEDED(hrScale)) scaleModeUsed = 1;
+                if (FAILED(hrScale)) {
+                    fgnet.reset();
+                    const float initSharp = g_sharpen.load() > 0.01f ? std::clamp(g_sharpen.load(), 0.0f, 1.0f) : 0.85f;
+                    hrScale = scaler.init(dev.Get(), (UINT)srcSize.cx, (UINT)srcSize.cy,
+                                          (UINT)outSize.cx, (UINT)outSize.cy, sFmt, hdrActive, initSharp);
+                    if (SUCCEEDED(hrScale)) scaleModeUsed = 1;
+                }
             }
             if (FAILED(hrScale)) {
                 scaler.reset();
@@ -530,6 +722,57 @@ struct Engine {
         return DefWindowProcW(h, msg, wp, lp);
     }
 
+    void resetGraphics() {
+        scaler.reset();
+        rcasOnly.reset();
+        fgnet.reset();
+        fgtemp.reset();
+        ip.reset();
+        cap.stop();
+        back.Reset();
+        backTex.Reset();
+        swap.Reset();
+        ctx.Reset();
+        dev.Reset();
+        hdrActive = false;
+        g_hdrActive = 0;
+    }
+
+    HRESULT initOnAdapter(IDXGIAdapter1* adapter, bool wantHdr) {
+        resetGraphics();
+        HRESULT hr = adapter
+            ? D3D11CreateDevice(adapter, D3D_DRIVER_TYPE_UNKNOWN, nullptr,
+                                D3D11_CREATE_DEVICE_BGRA_SUPPORT, nullptr, 0, D3D11_SDK_VERSION,
+                                &dev, nullptr, &ctx)
+            : D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr,
+                                D3D11_CREATE_DEVICE_BGRA_SUPPORT, nullptr, 0, D3D11_SDK_VERSION,
+                                &dev, nullptr, &ctx);
+        if (FAILED(hr)) return hr;
+
+        ComPtr<ID3D10Multithread> mt; // la captura usa el dispositivo desde un hilo de Windows
+        if (SUCCEEDED(dev.As(&mt))) mt->SetMultithreadProtected(TRUE);
+
+        SIZE s{};
+        hr = cap.start(dev.Get(), g_target, arrived, s, wantHdr);
+        if (FAILED(hr)) { resetGraphics(); return hr; }
+        hdrActive = (cap.dxgiFormat() == Capture::DXGI_HDR);
+        g_hdrActive = hdrActive ? 1 : 0;
+        statStart = now();
+        hr = buildSize(s);
+        if (SUCCEEDED(hr) && !hdrActive && cap.dxgiFormat() == Capture::DXGI_HDR) {
+            // El swapchain HDR hizo fallback a SDR: alinear captura e interpolador a SDR para no mezclar formatos.
+            cap.stop();
+            hr = cap.start(dev.Get(), g_target, arrived, s, false);
+            if (SUCCEEDED(hr)) {
+                hdrActive = false;
+                g_hdrActive = 0;
+                hr = buildSize(s);
+            }
+        }
+        if (FAILED(hr)) resetGraphics();
+        return hr;
+    }
+
     HRESULT init() {
         WNDCLASSW wc{}; wc.lpfnWndProc = overlayWndProc; wc.hInstance = g_dll; wc.lpszClassName = L"FreegenerationOverlay";
         RegisterClassW(&wc);
@@ -570,40 +813,26 @@ struct Engine {
         if (!timer) timer = CreateWaitableTimerW(nullptr, FALSE, nullptr);
         if (!arrived || !timer) return HRESULT_FROM_WIN32(GetLastError());
 
-        // Elegir la GPU asociada al monitor donde está el juego (portátiles con dos GPUs).
+        // Elegir la GPU pedida por FG_GPU (Dual-GPU offload) o la del monitor del juego; con fallback seguro.
         HMONITOR mon = MonitorFromWindow(g_target, MONITOR_DEFAULTTONEAREST);
         bool monHdr = false;
-        ComPtr<IDXGIAdapter1> adapter = findAdapterForMonitor(mon, monHdr);
-        HRESULT hrDev = E_FAIL;
-        if (adapter) {
-            hrDev = D3D11CreateDevice(adapter.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr,
-                                      D3D11_CREATE_DEVICE_BGRA_SUPPORT, nullptr, 0, D3D11_SDK_VERSION,
-                                      &dev, nullptr, &ctx);
-        }
-        if (FAILED(hrDev)) {
-            FG_TRY(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr,
-                                     D3D11_CREATE_DEVICE_BGRA_SUPPORT, nullptr, 0, D3D11_SDK_VERSION,
-                                     &dev, nullptr, &ctx));
-            monHdr = monitorUsesHdr(mon);
-        }
-
-        ComPtr<ID3D10Multithread> mt; // la captura usa el dispositivo desde un hilo de Windows
-        if (SUCCEEDED(dev.As(&mt))) mt->SetMultithreadProtected(TRUE);
-
+        ComPtr<IDXGIAdapter1> monitorAdapter = findAdapterForMonitor(mon, monHdr);
         const bool wantHdr = (g_envHdr == 1) || (g_envHdr == -1 && monHdr);
-        SIZE s{};
-        FG_TRY(cap.start(dev.Get(), g_target, arrived, s, wantHdr));
-        hdrActive = (cap.dxgiFormat() == Capture::DXGI_HDR);
-        g_hdrActive = hdrActive ? 1 : 0;
-        statStart = now();
-        HRESULT hr = buildSize(s);
-        if (SUCCEEDED(hr) && !hdrActive && cap.dxgiFormat() == Capture::DXGI_HDR) {
-            // El swapchain HDR hizo fallback a SDR: alinear captura e interpolador a SDR para no mezclar formatos.
-            cap.stop();
-            FG_TRY(cap.start(dev.Get(), g_target, arrived, s, false));
-            hdrActive = false;
-            g_hdrActive = 0;
-            hr = buildSize(s);
+        const std::wstring gpuPref = readGpuPreference();
+        ComPtr<IDXGIAdapter1> requestedAdapter = findRequestedAdapter(gpuPref, monitorAdapter.Get());
+
+        HRESULT hr = E_FAIL;
+        if (requestedAdapter && !sameAdapter(requestedAdapter.Get(), monitorAdapter.Get())) {
+            hr = initOnAdapter(requestedAdapter.Get(), wantHdr);
+            if (FAILED(hr)) {
+                OutputDebugStringA("freegeneration: FG_GPU fallo en D3D11/WGC; volviendo a la GPU del monitor del juego\n");
+            }
+        }
+        if (FAILED(hr) && monitorAdapter) {
+            hr = initOnAdapter(monitorAdapter.Get(), wantHdr);
+        }
+        if (FAILED(hr)) {
+            hr = initOnAdapter(nullptr, wantHdr);
         }
         return hr;
     }
@@ -709,7 +938,7 @@ struct Engine {
         }
 
         // Cambios en vivo desde la GUI / API externa
-        const int wantScale = std::clamp(g_scaleMode.load(), 0, 3);
+        const int wantScale = std::clamp(g_scaleMode.load(), 0, 4);
         if (wantScale != scaleModeUsed) {
             tex.Reset(); cap.release();
             return buildSize(capSize);
@@ -736,7 +965,7 @@ struct Engine {
             rcasOnly.reset();
         }
         if (rcasOnly.isReady()) rcasOnly.setSharpness(wantSharp);
-        if (scaler.isReady()) scaler.setSharpness(wantSharp > 0.01f ? wantSharp : 0.85f);
+        if (scaler.isReady() && !scaler.isInteger()) scaler.setSharpness(wantSharp > 0.01f ? wantSharp : 0.85f);
         if (fgnet.isReady()) fgnet.setSharpness(wantSharp);
 
         // Actualizar recorte del área cliente si el usuario movió/cambió el borde de la ventana
@@ -1030,8 +1259,37 @@ FG_API void SetTargetFps(int fps) { g_targetFps = std::min(std::max(fps, 0), 100
 // Suavizado de ritmo (FG_Smooth): 0 apagado, 1 encendido (ignorado si FG_EXTRAPOLATE=1).
 FG_API void SetSmooth(int s) { g_smooth = (s && !g_extrapolate.load()) ? 1 : 0; }
 
-// Escalado (FG_Scale): 0 no, 1 rápido (Lanczos3 + RCAS), 2 calidad (FGNet v2), 3 híbrido (FGNet v2 + FGTemp).
-FG_API void SetScale(int s) { g_scaleMode = std::clamp(s, 0, 3); }
+// Escalado (FG_Scale): 0 no, 1 rápido (Lanczos3 + RCAS), 2 calidad (FGNet v2), 3 híbrido (FGNet v2 + FGTemp), 4 entero (pixel art).
+FG_API void SetScale(int s) { g_scaleMode = std::clamp(s, 0, 4); }
+
+// GPU para Dual-GPU offload (FG_GPU): "auto", "igpu"/"integrada", "secundaria"/"secondary"/"offload", índice ("0", "1"...) o subcadena.
+// Aplica en el siguiente Init().
+FG_API void SetGpu(const wchar_t* gpu) {
+    std::wstring clean = gpu ? trimW(gpu) : L"";
+    if (clean.empty()) clean = L"auto";
+    AcquireSRWLockExclusive(&g_gpuLock);
+    lstrcpynW(g_gpuPref, clean.c_str(), (int)(sizeof(g_gpuPref) / sizeof(g_gpuPref[0])));
+    g_gpuSetByApi = true;
+    ReleaseSRWLockExclusive(&g_gpuLock);
+}
+
+// GPU por índice numérico (< 0 equivale a "auto"). Aplica en el siguiente Init().
+FG_API void SetGpuIndex(int idx) {
+    if (idx < 0) {
+        SetGpu(L"auto");
+        return;
+    }
+    wchar_t buf[32]{};
+    swprintf_s(buf, L"%d", idx);
+    SetGpu(buf);
+}
+
+FG_API void fgGetGpu(wchar_t* out, int n) {
+    if (!out || n <= 0) return;
+    std::wstring cur = readGpuPreference();
+    if (cur.empty()) cur = L"auto";
+    lstrcpynW(out, cur.c_str(), n);
+}
 
 // Pausa o reanuda la interpolación sin detener el Engine ni el atajo Insert.
 FG_API void SetPaused(int p) { g_paused = p ? 1 : 0; }
