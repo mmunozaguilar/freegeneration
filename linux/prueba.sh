@@ -19,7 +19,7 @@ l FG_UI_Threshold=0,8 ./freegeneration; es mezcla "$(ahora)" "FG_MULTIPLIER=3 FG
 l FG_multiplier=4 ./freegeneration; es mayúsculas "$(ahora)" "FG_MULTIPLIER=4 FG_PERFORMANCE=1 FG_UI_THRESHOLD=0.8"
 l ./freegeneration 2; es corto "$(ahora)" "FG_MULTIPLIER=2 FG_PERFORMANCE=1 FG_UI_THRESHOLD=0.8"
 l ./freegeneration > "$t/o"; es enseña "$(tail -n1 "$t/o")" "Ahora: FG_PERFORMANCE=1 FG_UI_THRESHOLD=0.8 FG_MULTIPLIER=2"
-for v in FG_Multiplier=7 FG_Multiplier=1.5 FG_Multiplier= FG_Performance=2 FG_Smooth=2 FG_Flow_Scale=0.1 FG_Flow_Scale=1.1 FG_UI_Threshold=x FG_Target_FPS=1001 FG_Target_FPS=-5 FG_Multiplicador=2 FG_Scale=5 FG_Scale=9 FG_Scale= FG_Aspect=3 FG_Aspect=x FG_Aspect= FG_Auto=2 FG_Crop_Top=257 FG_Crop_Top=-1 FG_Crop_Top=abc FG_Crop_Top= FG_GPU=; do
+for v in FG_Multiplier=7 FG_Multiplier=1.5 FG_Multiplier= FG_Performance=2 FG_Smooth=2 FG_Video=2 FG_Cursor_Scale=2 FG_Flow_Scale=0.1 FG_Flow_Scale=1.1 FG_UI_Threshold=x FG_Target_FPS=1001 FG_Target_FPS=-5 FG_Multiplicador=2 FG_Scale=6 FG_Scale=9 FG_Scale= FG_Aspect=3 FG_Aspect=x FG_Aspect= FG_Auto=2 FG_Crop_Top=257 FG_Crop_Top=-1 FG_Crop_Top=abc FG_Crop_Top= FG_GPU=; do
   l "$v" ./freegeneration; es "rechaza $v" "$r $(ahora)" "2 FG_MULTIPLIER=2 FG_PERFORMANCE=1 FG_UI_THRESHOLD=0.8"
 done
 l ./freegeneration true; es "juego nuevo, de serie" "$(ahora)" ""
@@ -28,7 +28,16 @@ l ./freegeneration FG_Log=1 > "$t/o"; es "ajuste como argumento" "$(ahora) $(tes
 es "ajuste como argumento no crea perfil" "$(ls "$t/.config/freegeneration/perfiles" 2>/dev/null | grep -c 'FG_LOG')" 0
 l env -u FOO ./freegeneration sh -c 'echo "${FREEGENERATION_CLAVE:-vacio}"' > "$t/o"; es "exporta FREEGENERATION_CLAVE" "$(cat "$t/o")" "sh"
 rm -f "$F"
-for v in no=0 rapido=1 Rápido=1 calidad=2 fgnet=2 maximo=3 máximo=3 hibrido=3 híbrido=3 entero=4 integer=4 2=2 3=3 4=4; do l "FG_Scale=${v%=*}" ./freegeneration; es "FG_Scale ${v%=*}" "$(ahora)" "FG_SCALE=${v#*=}"; done; l ./freegeneration true
+for v in no=0 rapido=1 Rápido=1 calidad=2 fgnet=2 maximo=3 máximo=3 hibrido=3 híbrido=3 entero=4 integer=4 anime=5 2d=5 2=2 3=3 4=4 5=5; do l "FG_Scale=${v%=*}" ./freegeneration; es "FG_Scale ${v%=*}" "$(ahora)" "FG_SCALE=${v#*=}"; done; l ./freegeneration true
+for v in 0=0 1=1 true=1 false=0; do l "FG_Video=${v%=*}" ./freegeneration; es "FG_Video ${v%=*}" "$(ahora)" "FG_VIDEO=${v#*=}"; done; l ./freegeneration true
+for v in 0=0 1=1 true=1 false=0; do l "FG_Cursor_Scale=${v%=*}" ./freegeneration; es "FG_Cursor_Scale ${v%=*}" "$(ahora)" "FG_CURSOR_SCALE=${v#*=}"; done; l ./freegeneration true
+l ./freegeneration --help > "$t/o"; es "ayuda incluye video/anime/cursor" "$r $(grep -c 'FG_Video=' "$t/o") $(grep -c 'FG_Cursor_Scale=' "$t/o") $(grep -c '|anime' "$t/o") $(grep -c 'video |' "$t/o")" "0 1 1 1 1"
+l ./freegeneration video --help > "$t/o"; es "video --help" "$r $(grep -c 'FG_VIDEO=1' "$t/o") $(grep -c 'mpv' "$t/o")" "0 1 3"
+l ./freegeneration video true; es "subcomando video" "$r $(ahora)" "0 FG_ADAPTIVE=2 FG_LOW_LATENCY=0 FG_SMOOTH=1 FG_VIDEO=1"
+l ./freegeneration --video true; es "alias --video" "$r $(ahora)" "0 FG_ADAPTIVE=2 FG_LOW_LATENCY=0 FG_SMOOTH=1 FG_VIDEO=1"
+l FG_Multiplier=3 ./freegeneration video true; es "video respeta FG_Multiplier" "$r $(ahora)" "0 FG_LOW_LATENCY=0 FG_MULTIPLIER=3 FG_SMOOTH=1 FG_VIDEO=1"
+l ./freegeneration video FG_Scale=anime true; es "video + FG_Scale=anime" "$r $(ahora)" "0 FG_ADAPTIVE=2 FG_LOW_LATENCY=0 FG_SCALE=5 FG_SMOOTH=1 FG_VIDEO=1"
+l ./freegeneration true
 for v in 0=0 mantener=0 keep=0 1=1 llenar=1 fill=1 2=2 estirar=2 stretch=2; do l "FG_Aspect=${v%=*}" ./freegeneration; es "FG_Aspect ${v%=*}" "$(ahora)" "FG_ASPECT=${v#*=}"; done; l ./freegeneration true
 for v in auto=auto no=0 0=0 48=48 256=256; do l "FG_Crop_Top=${v%=*}" ./freegeneration; es "FG_Crop_Top ${v%=*}" "$(ahora)" "FG_CROP_TOP=${v#*=}"; done; l ./freegeneration true
 l ./freegeneration > "$t/o"; es "enseña de serie" "$(tail -n1 "$t/o")" "Ahora: todo de serie"
@@ -518,7 +527,15 @@ int main() {
     assert(a.set("FG_MULTIPLIER", "6") && a.mult == 6 && a.set("FG_MULTIPLIER", "3") && a.mult == 3);
     assert(!a.set("FG_MULTIPLIER", "7") && !a.set("FG_MULTIPLIER", "2x") && !a.set("FG_MULTIPLIER", "nan") && !a.set("FG_NADA", "1") && !a.set("FG_FLOW_SCALE", "") && a.mult == 3);
     assert(a.set("FG_TARGET_FPS", "auto") && a.target == 0);
-    assert(a.set("FG_SCALE", "4") && a.scale == 4 && !a.set("FG_SCALE", "5") && a.scale == 4);
+    assert(a.set("FG_SCALE", "4") && a.scale == 4 && a.set("FG_SCALE", "5") && a.scale == 5);
+    assert(a.set("FG_SCALE", "0") && a.scale == 0 && a.set("FG_SCALE", "anime") && a.scale == 5);
+    assert(a.set("FG_SCALE", "0") && a.set("FG_SCALE", "2d") && a.scale == 5 && !a.set("FG_SCALE", "6") && a.scale == 5);
+    assert(!a.video && a.set("FG_VIDEO", "1") && a.video && a.set("FG_VIDEO", "0") && !a.video);
+    assert(a.set("FG_VIDEO", "true") && a.video && a.set("FG_VIDEO", "false") && !a.video);
+    assert(!a.set("FG_VIDEO", "2") && !a.set("FG_VIDEO", "x") && !a.video);
+    assert(a.cursorScale && a.set("FG_CURSOR_SCALE", "0") && !a.cursorScale && a.set("FG_CURSOR_SCALE", "1") && a.cursorScale);
+    assert(a.set("FG_CURSOR_SCALE", "false") && !a.cursorScale && a.set("FG_CURSOR_SCALE", "true") && a.cursorScale);
+    assert(!a.set("FG_CURSOR_SCALE", "2") && !a.set("FG_CURSOR_SCALE", "x") && a.cursorScale);
     assert(a.aspect == 0 && a.set("FG_ASPECT", "1") && a.aspect == 1 && a.set("FG_ASPECT", "2") && a.aspect == 2 && a.set("FG_ASPECT", "0") && a.aspect == 0);
     assert(a.set("FG_ASPECT", "llenar") && a.aspect == 1 && a.set("FG_ASPECT", "fill") && a.aspect == 1);
     assert(a.set("FG_ASPECT", "estirar") && a.aspect == 2 && a.set("FG_ASPECT", "stretch") && a.aspect == 2);

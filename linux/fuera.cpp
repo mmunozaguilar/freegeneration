@@ -202,6 +202,8 @@ static int layerW, layerH; // la ventana (o su área cliente) o, si se agranda, 
 static int scaleUsed;      // FG_Scale con el que se hizo la capa
 static int aspectUsed;     // FG_Aspect con el que se hizo la capa
 static int cropTopUsed;    // FG_CROP_TOP con el que se hizo la capa / ip
+static bool cursorScaleUsed; // si la captura activa incluye cursor embebido escalado (FG_Scale > 0 && FG_CURSOR_SCALE)
+static bool cursorChangeNoted; // evita repetir el aviso en modo portal si cambia FG_CURSOR_SCALE en caliente
 static bool scaled;
 
 static bool shouldScaleToScreen(int scaleMode, int aspectMode, double inW, double inH, double tgtW, double tgtH) {
@@ -663,7 +665,7 @@ static uint64_t modifier;
 static std::unique_ptr<Interpolator> ip;
 static std::unique_ptr<RcasPass> rcas;
 static int outputsFor(const Settings& cfg) {
-    return cfg.adaptive || cfg.smooth ? Interpolator::MAXM - 1 : cfg.mult - 1;
+    return cfg.adaptive || cfg.smooth || cfg.video ? Interpolator::MAXM - 1 : cfg.mult - 1;
 }
 static std::unique_ptr<Escala> up; static uint32_t screenW, screenH, upW, upH; // píxeles de la capa y de la imagen agrandada
 static AspectScaleLayout scaleLayout; // rectángulos calculados para FG_Scale + FG_Aspect
@@ -774,9 +776,9 @@ static void report(int64_t t) {
             if (fclose(f) == 0) rename(cache("ritmo.tmp").c_str(), cache("ritmo").c_str());
         }
     }
-    if (settings().log) LOG("%.1f -> %.1f fps en pantalla (%d descartados), intervalo %.2f +- %.2f ms, peor %.2f; captura -> pantalla %.1f ms, peor %.1f (llega %.1f, GPU %.1f, cola %.1f, KWin %.1f, entrega %.2f, corte %.2f)%s; huecos %d, omitidos %d, reemplazados %d, timeouts %d", st.in / s, st.shown / s, st.lost, mean,
+    if (const auto cfgLog = settings(); cfgLog.log) LOG("%.1f -> %.1f fps en pantalla (%d descartados), intervalo %.2f +- %.2f ms, peor %.2f; captura -> pantalla %.1f ms, peor %.1f (llega %.1f, GPU %.1f, cola %.1f, KWin %.1f, entrega %.2f, corte %.2f)%s; huecos %d, omitidos %d, reemplazados %d, timeouts %d", st.in / s, st.shown / s, st.lost, mean,
         std::sqrt(std::max(0.0, st.sum2 / n - mean * mean)), st.worst, st.lat / std::max(st.nlat, 1), st.latMax,
-        st.late / std::max(st.in, 1), st.gpu / std::max(st.in, 1), st.buf / std::max(st.in, 1), st.comp / std::max(st.nlat, 1), delivery.lane(), settings().extrapolate || (settings().lowLatency && !settings().smooth) ? 1 - lead : delivery.cut, st.flags & WP_PRESENTATION_FEEDBACK_KIND_ZERO_COPY ? ", directo" : "",
+        st.late / std::max(st.in, 1), st.gpu / std::max(st.in, 1), st.buf / std::max(st.in, 1), st.comp / std::max(st.nlat, 1), delivery.lane(), (!cfgLog.video && (cfgLog.extrapolate || (cfgLog.lowLatency && !cfgLog.smooth))) ? 1 - lead : delivery.cut, st.flags & WP_PRESENTATION_FEEDBACK_KIND_ZERO_COPY ? ", directo" : "",
         st.gaps, st.omitted, st.replaced, st.timeouts);
     int64_t p = st.prev; st = {}; st.t0 = t; st.prev = p;
 }
@@ -810,9 +812,9 @@ static void pollBenchTrigger(const Settings& cfg) {
     meta.mult = cfg.mult;
     meta.adaptive = cfg.adaptive;
     meta.targetFps = cfg.target;
-    meta.smooth = cfg.smooth;
-    meta.lowLatency = cfg.lowLatency;
-    meta.extrapolate = cfg.extrapolate;
+    meta.smooth = cfg.smooth || cfg.video;
+    meta.lowLatency = cfg.lowLatency && !cfg.video;
+    meta.extrapolate = cfg.extrapolate && !cfg.video;
     meta.perf = cfg.perf;
     meta.flow = cfg.flow;
     meta.fp16 = float16;
@@ -1033,7 +1035,7 @@ static void build() {
         if (!matched) { curColorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR; curHdr = 0; }
     }
     const Settings cfg = settings();
-    lowLatUsed = cfg.lowLatency;
+    lowLatUsed = cfg.lowLatency && !cfg.video;
     ip.reset(new Interpolator);
     VK(ip->init(f, dev, mp, curFmt, W, H, flowScale = cfg.flow, {}, curHdr, float16, outputsFor(cfg)));
     for (auto& s : slot) s = { newCmd(), newFence() };
@@ -1097,13 +1099,16 @@ static void build() {
                 upW = scaleLayout.upW; upH = scaleLayout.upH;
                 int upMode = scaleUsed;
                 const double scaleGain = std::max(upW / (double)W, upH / (double)H);
-                if (upMode >= 2 && (!float16 || scaleGain <= 1.2)) {
+                if ((upMode == 2 || upMode == 3) && (!float16 || scaleGain <= 1.2)) {
                     LOG("FG_Scale: va con «rapido», %s", float16 ? "agranda menos de 1,2 veces" : "la GPU no admite FP16");
                     upMode = 1;
                 }
                 up.reset(new Escala);
                 VK(up->init(f, dev, mp, curFmt, upMode, W, H, upW, upH, ip->lumaW(), ip->lumaH(), curHdr, float16));
-                const char* modeName = upMode == 3 ? "híbrido (FGNet+FGTemp)" : upMode == 2 ? "calidad (FGNet)" : "rápido (FSR 1)";
+                const char* modeName = upMode == 5 ? "anime (2D/cel)"
+                    : upMode == 3 ? "híbrido (FGNet+FGTemp)"
+                    : upMode == 2 ? "calidad (FGNet)"
+                    : "rápido (FSR 1)";
                 LOG("agranda %ux%u a %ux%u, %s%s%s", W, H, upW, upH, modeName, aspectName, curHdr == 1 ? ", HDR10" : curHdr == 2 ? ", scRGB" : "");
             } else LOG("FG_Scale: el juego ya llena la pantalla, no hay nada que agrandar. Póngalo en una ventana sin bordes y más pequeña");
         }
@@ -1138,8 +1143,10 @@ static void build() {
     uint32_t n = 0; vkGetSwapchainImagesKHR(dev, swap, &n, nullptr);
     screen.resize(n); vkGetSwapchainImagesKHR(dev, swap, &n, screen.data());
     for (uint32_t i = 0; i < n; i++) ready.push_back(newSem());
-    LOG("activo en «%s», %ux%u, x%d%s%s (%u imgs)", target ? target->title.c_str() : "portal", W, H, cfg.mult,
+    LOG("activo en «%s», %ux%u, x%d%s%s%s%s (%u imgs)", target ? target->title.c_str() : "portal", W, H, cfg.mult,
         curHdr == 1 ? ", HDR10" : curHdr == 2 ? ", scRGB" : "",
+        cfg.video ? ", video" : "",
+        cursorScaleUsed ? ", cursor escalado" : "",
         lowLatUsed ? (ci.presentMode == VK_PRESENT_MODE_IMMEDIATE_KHR ? ", baja latencia (IMMEDIATE)" : ", baja latencia") : "", n);
 }
 
@@ -1211,8 +1218,18 @@ static void onFrame(pw_buffer* b) {
         }
         build();
     } else {
+        const bool wantLowLat = cfg.lowLatency && !cfg.video;
+        const bool wantCursor = (cfg.scale > 0 && cfg.cursorScale);
+        // En KWin, cambiar el modo de cursor embebido requiere reiniciar la captura vía execl (seguro, sin bucle).
+        // En XDG Desktop Portal, cursor_mode se fija al crear la sesión SelectSources: no disparamos restart() para no
+        // entrar en bucle ni reabrir el diálogo del portal; solo avisamos una vez en el log.
+        if (portalMode && wantCursor != cursorScaleUsed && !cursorChangeNoted) {
+            cursorChangeNoted = true;
+            LOG("FG_CURSOR_SCALE: en XDG Desktop Portal cambiar el cursor embebido requiere reiniciar la sesión de captura");
+        }
         if (outputsFor(cfg) > ip->outputs() || cfg.flow != flowScale || cfg.scale != scaleUsed ||
-            cfg.aspect != aspectUsed || cfg.lowLatency != lowLatUsed || cfg.cropTop != cropTopUsed ||
+            cfg.aspect != aspectUsed || wantLowLat != lowLatUsed || cfg.cropTop != cropTopUsed ||
+            (!portalMode && wantCursor != cursorScaleUsed) ||
             nextCrop.w != W || nextCrop.h != H) {
             restarting = true; restart(); return;
         }
@@ -1221,7 +1238,8 @@ static void onFrame(pw_buffer* b) {
     auto h = (spa_meta_header*)spa_buffer_find_meta_data(b->buffer, SPA_META_Header, sizeof(spa_meta_header));
     const int64_t pts = h && h->pts > 0 ? h->pts : now();
     const double gap = double(pts - lastPts);
-    const bool steady = frame && gap > 0 && gap < 1e8; // tras un parón de más de 100 ms no se interpola
+    const double maxGap = cfg.video ? 2.5e8 : 1e8; // en vídeo/anime aguanta pausas cortas y cadencias de 12 fps (hasta 250 ms)
+    const bool steady = frame && gap > 0 && gap < maxGap; // tras un parón real no se interpola
     lastPts = pts;
     static FrameMean mean; static int chosen = 1;
     if (steady) mean.add(gap); else mean = {};
@@ -1255,17 +1273,19 @@ static void onFrame(pw_buffer* b) {
     f.CmdPipelineBarrier(c, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, nullptr, 0, nullptr, 1, &in);
 
     // Las capturas llegan a saltos (KWin las hace al ritmo de la pantalla): el reparto sigue la duración media y solo se atrasa si no hay otra.
+    // En modo vídeo/anime (FG_VIDEO=1) toleramos más variación (pulldown 3:2, cadencias 12->24 fps de navegador/mpv).
     if (M == 1) paceDt.reset();
-    const double dt = M == 1 ? 0 : paceDt.add(gap, 0.4, 1.75, 0.1);
+    const double dt = M == 1 ? 0
+        : (cfg.video ? paceDt.add(gap, 0.30, 2.25, 0.08) : paceDt.add(gap, 0.4, 1.75, 0.1));
     // Entre dos imágenes van refrescos enteros, y cada generado se calcula para el instante en que se verá: a 60 fps x2 en 180 Hz son 1 y 2 refrescos, y toca a 2/3 del camino.
     const double step = M == 1 ? 0 : period ? std::max(1.0, std::floor(dt / M / period + 0.05)) * period : dt / M;
     static const int64_t birth = pts; static Smoother flow; static FractionalPacer fracFlow; static FillClock fillClock; static double lat; Smoother::Out o[Smoother::MAX]; int n = 0;
-    const bool extrap = cfg.extrapolate && !fill && M > 1;
-    const bool fracLowLat = !extrap && fill && cfg.lowLatency && !cfg.smooth && M > 1 && dt > 0;
+    const bool extrap = !cfg.video && cfg.extrapolate && !fill && M > 1;
+    const bool fracLowLat = !cfg.video && !extrap && fill && cfg.lowLatency && !cfg.smooth && M > 1 && dt > 0;
     const bool fillLow = fracLowLat && period && goal < period * 1.02 && fillClock.fits(mean.value / period);
     int64_t fillAt[Smoother::MAX]; float fillT[Smoother::MAX];
-    const bool smooth = !extrap && !fracLowLat && (cfg.smooth || fill) && M > 1;
-    const bool lowLat = !extrap && !smooth && !fracLowLat && cfg.lowLatency && M > 1 && dt > 0;
+    const bool smooth = !extrap && !fracLowLat && (cfg.video || cfg.smooth || fill) && M > 1;
+    const bool lowLat = !cfg.video && !extrap && !smooth && !fracLowLat && cfg.lowLatency && M > 1 && dt > 0;
     const double llStep = !lowLat ? step : period ? std::max(1.0, std::round(step * 0.65 / period)) * period : step * 0.65; // separación entre cuadros en pantalla
     const double realGapMs = steady ? (gap / 1e6) : 0.0;
     // No arrastrar la fase al recuperar el foco o al cambiar de modo/pantalla.
@@ -1321,7 +1341,8 @@ static void onFrame(pw_buffer* b) {
         float t[Smoother::MAX]; int made = 0; for (int k = 0; k < n; k++) if (o[k].t < 1) t[made++] = o[k].t;
         ip->record(c, s, made, t, cfg.perf, 2 * cfg.ui);
     } else {
-        flow.live = false;
+        // En vídeo/anime evitar resetear flow.live por cuadros repetidos cortos o cadencia 12->24 fps mientras no haya pausa real (> 250 ms).
+        if (!cfg.video || frame <= 1 || gap > 2.5e8) flow.live = false;
         // En baja latencia llStep acerca los generados al real (0,65 del reparto, a refrescos enteros) y calcula cada t para su instante real en pantalla.
         ip->record(c, s, M, cfg.perf, 2 * cfg.ui, genStepRatio);
     }
@@ -1880,7 +1901,11 @@ static bool portalSetup(uint32_t& outNode, int& outFd) {
     portalAddDictStr(&dict, "handle_token", tok.c_str());
     portalAddDictU32(&dict, "types", wantTypes);
     portalAddDictBool(&dict, "multiple", FALSE);
-    portalAddDictU32(&dict, "cursor_mode", 1); // HIDDEN
+    const uint32_t availCursor = portalPropU32("AvailableCursorModes", 3);
+    const bool wantEmbeddedCursor = (settings().scale > 0 && settings().cursorScale) && ((availCursor & 2u) != 0);
+    cursorScaleUsed = wantEmbeddedCursor;
+    portalAddDictU32(&dict, "cursor_mode", wantEmbeddedCursor ? 2u : 1u); // 2 = EMBEDDED, 1 = HIDDEN
+    if (wantEmbeddedCursor) LOG("captura portal con cursor embebido escalado (FG_CURSOR_SCALE=1)");
     if (ver >= 4) portalAddDictU32(&dict, "persist_mode", 1); // mientras viva la app
     dbus_message_iter_close_container(&it, &dict);
     if (!portalCall(msg, tok, 15000, code, nullptr, nullptr)) return false;
@@ -2155,7 +2180,13 @@ int main(int argc, char** argv) { // sin argumentos: el atajo; «--gpus»: lista
             [](void*, zkde_screencast_stream_unstable_v1*) { exit(0); },
             [](void*, zkde_screencast_stream_unstable_v1*, uint32_t node) { capture(node); },
             [](void*, zkde_screencast_stream_unstable_v1*, const char* e) { die("KWin no deja capturar: %s", e); } };
-        zkde_screencast_stream_unstable_v1_add_listener(zkde_screencast_unstable_v1_stream_window(caster, target->uuid.c_str(), ZKDE_SCREENCAST_UNSTABLE_V1_POINTER_HIDDEN), &sl, nullptr);
+        const bool wantEmbeddedCursor = (settings().scale > 0 && settings().cursorScale);
+        cursorScaleUsed = wantEmbeddedCursor;
+        const uint32_t ptrMode = wantEmbeddedCursor
+            ? ZKDE_SCREENCAST_UNSTABLE_V1_POINTER_EMBEDDED
+            : ZKDE_SCREENCAST_UNSTABLE_V1_POINTER_HIDDEN;
+        if (wantEmbeddedCursor) LOG("captura KWin con cursor embebido escalado (FG_CURSOR_SCALE=1)");
+        zkde_screencast_stream_unstable_v1_add_listener(zkde_screencast_unstable_v1_stream_window(caster, target->uuid.c_str(), ptrMode), &sl, nullptr);
     } else {
         if (home) freesyncOff(*home);
         for (int s : { SIGINT, SIGTERM, SIGHUP })

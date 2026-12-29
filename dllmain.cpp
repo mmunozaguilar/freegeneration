@@ -20,9 +20,62 @@
 #include <cwctype>
 #include <memory>
 #include <string>
+#include <type_traits>
+#include <utility>
 #include <vector>
 
 using Microsoft::WRL::ComPtr;
+
+// Detectores C++17 SFINAE para activar automáticamente initAnime y el parámetro `aspect` de windows/scaler.h
+// en cuanto se fusione la rama de escalado 2D/anime, manteniendo compilación limpia con la firma previa.
+template <class T, class = void> struct has_initAnime : std::false_type {};
+template <class T>
+struct has_initAnime<T, std::void_t<decltype(std::declval<T&>().initAnime(
+    std::declval<ID3D11Device*>(), 0u, 0u, 0u, 0u, DXGI_FORMAT_UNKNOWN, false, 0.35f, 0))>> : std::true_type {};
+
+template <class T, class = void> struct has_initAspect : std::false_type {};
+template <class T>
+struct has_initAspect<T, std::void_t<decltype(std::declval<T&>().init(
+    std::declval<ID3D11Device*>(), 0u, 0u, 0u, 0u, DXGI_FORMAT_UNKNOWN, false, 0.85f, 0))>> : std::true_type {};
+
+template <class T, class = void> struct has_initIntegerAspect : std::false_type {};
+template <class T>
+struct has_initIntegerAspect<T, std::void_t<decltype(std::declval<T&>().initInteger(
+    std::declval<ID3D11Device*>(), 0u, 0u, 0u, 0u, DXGI_FORMAT_UNKNOWN, false, 0))>> : std::true_type {};
+
+template <class S>
+static HRESULT callScalerInit(S& s, ID3D11Device* dev, UINT sw, UINT sh, UINT dw, UINT dh,
+                              DXGI_FORMAT fmt, bool hdr, float sharp, int aspect) {
+    if constexpr (has_initAspect<S>::value) {
+        return s.init(dev, sw, sh, dw, dh, fmt, hdr, sharp, aspect);
+    } else {
+        (void)aspect;
+        return s.init(dev, sw, sh, dw, dh, fmt, hdr, sharp);
+    }
+}
+
+template <class S>
+static HRESULT callScalerInitInteger(S& s, ID3D11Device* dev, UINT sw, UINT sh, UINT dw, UINT dh,
+                                     DXGI_FORMAT fmt, bool hdr, int aspect) {
+    if constexpr (has_initIntegerAspect<S>::value) {
+        return s.initInteger(dev, sw, sh, dw, dh, fmt, hdr, aspect);
+    } else {
+        (void)aspect;
+        return s.initInteger(dev, sw, sh, dw, dh, fmt, hdr);
+    }
+}
+
+template <class S>
+static HRESULT callScalerInitAnime(S& s, ID3D11Device* dev, UINT sw, UINT sh, UINT dw, UINT dh,
+                                   DXGI_FORMAT fmt, bool hdr, float sharp, int aspect) {
+    if constexpr (has_initAnime<S>::value) {
+        return s.initAnime(dev, sw, sh, dw, dh, fmt, hdr, sharp, aspect);
+    } else {
+        (void)s; (void)dev; (void)sw; (void)sh; (void)dw; (void)dh;
+        (void)fmt; (void)hdr; (void)sharp; (void)aspect;
+        return E_NOTIMPL;
+    }
+}
 
 static HINSTANCE g_dll;
 static SRWLOCK g_lock = SRWLOCK_INIT;
@@ -38,13 +91,33 @@ static const Settings g_env = [] {
     return s;
 }();
 
-// FG_SCALE independiente para admitir 0..4 (4 = Entero / pixel art) sin depender del límite de ajustes.h.
+// FG_SCALE: 0..5 (4 = Entero / pixel art, 5 = Anime / 2D) y aliases textuales ("anime", "2d", etc.).
 static int readEnvScale() {
     if (const char* v = getenv("FG_SCALE")) {
+        if (_stricmp(v, "no") == 0) return 0;
+        if (_stricmp(v, "rapido") == 0) return 1;
+        if (_stricmp(v, "calidad") == 0 || _stricmp(v, "fgnet") == 0) return 2;
+        if (_stricmp(v, "maximo") == 0 || _stricmp(v, "hibrido") == 0) return 3;
+        if (_stricmp(v, "entero") == 0 || _stricmp(v, "integer") == 0) return 4;
+        if (_stricmp(v, "anime") == 0 || _stricmp(v, "2d") == 0) return 5;
         char* end = nullptr;
         long val = strtol(v, &end, 10);
-        if (end != v && *end == '\0' && val >= 0 && val <= 4) return (int)val;
+        if (end != v && *end == '\0' && val >= 0 && val <= 5) return (int)val;
         fprintf(stderr, "freegeneration: FG_SCALE=%s no vale; uso 0\n", v);
+    }
+    return 0;
+}
+
+// FG_ASPECT: 0 mantener (barras), 1 llenar (recorta sobrante), 2 estirar.
+static int readEnvAspect() {
+    if (const char* v = getenv("FG_ASPECT")) {
+        if (_stricmp(v, "mantener") == 0 || _stricmp(v, "keep") == 0) return 0;
+        if (_stricmp(v, "llenar") == 0 || _stricmp(v, "fill") == 0) return 1;
+        if (_stricmp(v, "estirar") == 0 || _stricmp(v, "stretch") == 0) return 2;
+        char* end = nullptr;
+        long val = strtol(v, &end, 10);
+        if (end != v && *end == '\0' && val >= 0 && val <= 2) return (int)val;
+        fprintf(stderr, "freegeneration: FG_ASPECT=%s no vale; uso 0\n", v);
     }
     return 0;
 }
@@ -61,8 +134,8 @@ static const int g_envHdr = [] {
 
 static int readEnvBool(const char* name) {
     if (const char* v = getenv(name)) {
-        if (strcmp(v, "1") == 0) return 1;
-        if (strcmp(v, "0") == 0) return 0;
+        if (strcmp(v, "1") == 0 || _stricmp(v, "true") == 0) return 1;
+        if (strcmp(v, "0") == 0 || _stricmp(v, "false") == 0) return 0;
         fprintf(stderr, "freegeneration: %s=%s no vale; uso 0\n", name, v);
     }
     return 0;
@@ -88,6 +161,8 @@ static std::atomic<int>   g_adaptive{ g_env.adaptive };
 static std::atomic<int>   g_targetFps{ g_env.target };
 static std::atomic<int>   g_smooth{ g_envExtrap ? 0 : (g_env.smooth ? 1 : 0) };
 static std::atomic<int>   g_scaleMode{ readEnvScale() };
+static std::atomic<int>   g_aspectMode{ readEnvAspect() };
+static std::atomic<int>   g_videoMode{ readEnvBool("FG_VIDEO") };
 static std::atomic<int>   g_lowLatency{ readEnvBool("FG_LOW_LATENCY") };
 static std::atomic<int>   g_extrapolate{ g_envExtrap };
 static std::atomic<float> g_sharpen{ readEnvFloat("FG_SHARPEN", 0.0f, 0.0f, 1.0f) };
@@ -400,7 +475,9 @@ struct Engine {
     bool hasCrop = false;
 
     float flowScale = 0;
+    int scaleModeReq = 0;
     int scaleModeUsed = 0;
+    int aspectModeUsed = 0;
     bool hdrActive = false;
     UINT flags = 0;
     bool visible = false;
@@ -475,19 +552,21 @@ struct Engine {
         }
     }
 
-    SIZE computeTargetOutputSize(int scaleMode) const {
+    SIZE computeTargetOutputSize(int scaleMode, int aspectMode) const {
         if (!scaleMode) return srcSize;
         MONITORINFO mi{}; mi.cbSize = sizeof(mi);
         if (!GetMonitorInfoW(MonitorFromWindow(g_target, MONITOR_DEFAULTTONEAREST), &mi)) return srcSize;
         LONG mw = mi.rcMonitor.right - mi.rcMonitor.left;
         LONG mh = mi.rcMonitor.bottom - mi.rcMonitor.top;
         if (mw < 64 || mh < 64) return srcSize;
-        if (scaleMode == 4) {
+        if (scaleMode == 4 && aspectMode == 0) {
             if (mw >= srcSize.cx && mh >= srcSize.cy && (mw > srcSize.cx || mh > srcSize.cy))
                 return { mw, mh };
             return srcSize;
         }
-        double fit = std::min((double)mw / (double)srcSize.cx, (double)mh / (double)srcSize.cy);
+        double fit = (aspectMode == 0)
+            ? std::min((double)mw / (double)srcSize.cx, (double)mh / (double)srcSize.cy)
+            : std::max((double)mw / (double)srcSize.cx, (double)mh / (double)srcSize.cy);
         if (fit > 1.01) return { mw, mh };
         return srcSize;
     }
@@ -564,8 +643,10 @@ struct Engine {
         capSize = newCapSize;
         updateCropFromWindow();
         rcasOnly.reset();
-        scaleModeUsed = std::clamp(g_scaleMode.load(), 0, 4);
-        SIZE desiredOut = computeTargetOutputSize(scaleModeUsed);
+        scaleModeReq = std::clamp(g_scaleMode.load(), 0, 5);
+        scaleModeUsed = scaleModeReq;
+        aspectModeUsed = std::clamp(g_aspectMode.load(), 0, 2);
+        SIZE desiredOut = computeTargetOutputSize(scaleModeUsed, aspectModeUsed);
         FG_TRY(createOrResizeSwap(desiredOut));
         scaler.reset();
         fgnet.reset();
@@ -576,8 +657,19 @@ struct Engine {
         if (wantScaleUp) {
             HRESULT hrScale = E_FAIL;
             if (scaleModeUsed == 4) {
-                hrScale = scaler.initInteger(dev.Get(), (UINT)srcSize.cx, (UINT)srcSize.cy,
-                                             (UINT)outSize.cx, (UINT)outSize.cy, sFmt, hdrActive);
+                hrScale = callScalerInitInteger(scaler, dev.Get(), (UINT)srcSize.cx, (UINT)srcSize.cy,
+                                                (UINT)outSize.cx, (UINT)outSize.cy, sFmt, hdrActive, aspectModeUsed);
+            } else if (scaleModeUsed == 5) {
+                const float animeSharp = g_sharpen.load() > 0.01f ? std::clamp(g_sharpen.load(), 0.0f, 1.0f) : 0.35f;
+                hrScale = callScalerInitAnime(scaler, dev.Get(), (UINT)srcSize.cx, (UINT)srcSize.cy,
+                                              (UINT)outSize.cx, (UINT)outSize.cy, sFmt, hdrActive, animeSharp, aspectModeUsed);
+                if (FAILED(hrScale)) {
+                    scaler.reset();
+                    const float initSharp = g_sharpen.load() > 0.01f ? std::clamp(g_sharpen.load(), 0.0f, 1.0f) : 0.85f;
+                    hrScale = callScalerInit(scaler, dev.Get(), (UINT)srcSize.cx, (UINT)srcSize.cy,
+                                             (UINT)outSize.cx, (UINT)outSize.cy, sFmt, hdrActive, initSharp, aspectModeUsed);
+                    if (SUCCEEDED(hrScale)) scaleModeUsed = 1;
+                }
             } else {
                 if ((scaleModeUsed == 2 || scaleModeUsed == 3) && fit > 1.2) {
                     HRSRC nr = FindResourceW(g_dll, MAKEINTRESOURCEW(2), RT_RCDATA);
@@ -594,8 +686,8 @@ struct Engine {
                 if (FAILED(hrScale)) {
                     fgnet.reset();
                     const float initSharp = g_sharpen.load() > 0.01f ? std::clamp(g_sharpen.load(), 0.0f, 1.0f) : 0.85f;
-                    hrScale = scaler.init(dev.Get(), (UINT)srcSize.cx, (UINT)srcSize.cy,
-                                          (UINT)outSize.cx, (UINT)outSize.cy, sFmt, hdrActive, initSharp);
+                    hrScale = callScalerInit(scaler, dev.Get(), (UINT)srcSize.cx, (UINT)srcSize.cy,
+                                             (UINT)outSize.cx, (UINT)outSize.cy, sFmt, hdrActive, initSharp, aspectModeUsed);
                     if (SUCCEEDED(hrScale)) scaleModeUsed = 1;
                 }
             }
@@ -632,8 +724,8 @@ struct Engine {
                 } else {
                     fgnet.reset();
                     const float initSharp = g_sharpen.load() > 0.01f ? std::clamp(g_sharpen.load(), 0.0f, 1.0f) : 0.85f;
-                    if (SUCCEEDED(scaler.init(dev.Get(), (UINT)srcSize.cx, (UINT)srcSize.cy,
-                                              (UINT)outSize.cx, (UINT)outSize.cy, sFmt, hdrActive, initSharp))) {
+                    if (SUCCEEDED(callScalerInit(scaler, dev.Get(), (UINT)srcSize.cx, (UINT)srcSize.cy,
+                                                 (UINT)outSize.cx, (UINT)outSize.cy, sFmt, hdrActive, initSharp, aspectModeUsed))) {
                         scaleModeUsed = 1;
                     } else {
                         scaler.reset();
@@ -684,9 +776,9 @@ struct Engine {
         meta.mult = g_mult.load();
         meta.adaptive = g_adaptive.load();
         meta.targetFps = g_targetFps.load();
-        meta.smooth = g_smooth.load() != 0;
-        meta.lowLatency = g_lowLatency.load() != 0;
-        meta.extrapolate = g_extrapolate.load() != 0;
+        meta.smooth = (g_smooth.load() != 0) || (g_videoMode.load() != 0);
+        meta.lowLatency = (g_lowLatency.load() != 0) && (g_videoMode.load() == 0);
+        meta.extrapolate = (g_extrapolate.load() != 0) && (g_videoMode.load() == 0);
         meta.perf = g_perf.load() != 0;
         meta.flow = g_flowScale.load();
         meta.hdr = hdrActive;
@@ -938,8 +1030,9 @@ struct Engine {
         }
 
         // Cambios en vivo desde la GUI / API externa
-        const int wantScale = std::clamp(g_scaleMode.load(), 0, 4);
-        if (wantScale != scaleModeUsed) {
+        const int wantScale = std::clamp(g_scaleMode.load(), 0, 5);
+        const int wantAspect = std::clamp(g_aspectMode.load(), 0, 2);
+        if (wantScale != scaleModeReq || wantAspect != aspectModeUsed) {
             tex.Reset(); cap.release();
             return buildSize(capSize);
         }
@@ -965,7 +1058,8 @@ struct Engine {
             rcasOnly.reset();
         }
         if (rcasOnly.isReady()) rcasOnly.setSharpness(wantSharp);
-        if (scaler.isReady() && !scaler.isInteger()) scaler.setSharpness(wantSharp > 0.01f ? wantSharp : 0.85f);
+        if (scaler.isReady() && !scaler.isInteger())
+            scaler.setSharpness(wantSharp > 0.01f ? wantSharp : (scaleModeUsed == 5 ? 0.35f : 0.85f));
         if (fgnet.isReady()) fgnet.setSharpness(wantSharp);
 
         // Actualizar recorte del área cliente si el usuario movió/cambió el borde de la ventana
@@ -985,9 +1079,11 @@ struct Engine {
         const INT64 t1 = now();
 
         if (!birthTime) birthTime = t1; // mismo reloj QPC que now() en present()
+        const bool videoMode = g_videoMode.load() != 0;
         const double d100 = double(capTime - lastCapTime);
         lastCapTime = capTime;
-        const bool steady = ++frames > 1 && d100 > 0 && d100 < 1e6; // parones > 100 ms: no se interpola
+        const double maxGap100 = videoMode ? 2.5e6 : 1e6; // vídeo/anime: tolerar hasta 250 ms (cadencia 12 fps / pausas cortas)
+        const bool steady = ++frames > 1 && d100 > 0 && d100 < maxGap100;
         const double gapMs = d100 / 1e4;
         lastRealGapMs = steady ? gapMs : 0.0;
         if (!steady) {
@@ -995,7 +1091,7 @@ struct Engine {
             dt100 = 0;
             meanMs = {};
         } else {
-            dt100 = paceDt.add(d100);
+            dt100 = videoMode ? paceDt.add(d100, 0.30, 2.25, 0.08) : paceDt.add(d100);
             meanMs.add(gapMs);
         }
 
@@ -1024,10 +1120,11 @@ struct Engine {
 
         updateStats(true, false);
 
-        const bool wantExtrapolate = (g_extrapolate.load() != 0) && steady && chosen > 1;
-        const bool wantFracLowLat = !wantExtrapolate && fill && (g_lowLatency.load() != 0) && (g_smooth.load() == 0) && chosen > 1 && dt100 > 0;
-        const bool wantSmooth = !wantExtrapolate && !wantFracLowLat && (g_extrapolate.load() == 0) && (g_smooth.load() != 0 || fill) && chosen > 1;
-        const bool wantLowLatency = !wantExtrapolate && !wantSmooth && !wantFracLowLat && (g_lowLatency.load() != 0) && steady && chosen > 1;
+        // En modo vídeo/anime (FG_VIDEO=1) priorizamos ritmo suave (Smoother) y evitamos baja latencia / extrapolación.
+        const bool wantExtrapolate = !videoMode && (g_extrapolate.load() != 0) && steady && chosen > 1;
+        const bool wantFracLowLat = !videoMode && !wantExtrapolate && fill && (g_lowLatency.load() != 0) && (g_smooth.load() == 0) && chosen > 1 && dt100 > 0;
+        const bool wantSmooth = !wantExtrapolate && !wantFracLowLat && (videoMode || ((g_extrapolate.load() == 0) && (g_smooth.load() != 0 || fill))) && chosen > 1;
+        const bool wantLowLatency = !videoMode && !wantExtrapolate && !wantSmooth && !wantFracLowLat && (g_lowLatency.load() != 0) && steady && chosen > 1;
         if (wantFracLowLat) {
             usingSmoothPlan = true;
             usingExtrapolate = false;
@@ -1053,9 +1150,11 @@ struct Engine {
             usingExtrapolate = wantExtrapolate;
             usingLowLatency = wantLowLatency;
             fracPacer.reset();
-            smoother.live = false;
-            smoother.next = 0;
-            smoother.shift = 0;
+            if (!videoMode || frames <= 1 || d100 >= 2.5e6) {
+                smoother.live = false;
+                smoother.next = 0;
+                smoother.shift = 0;
+            }
             base = t1;
             step = 0;
             steps = steady ? chosen : 1;
@@ -1259,8 +1358,14 @@ FG_API void SetTargetFps(int fps) { g_targetFps = std::min(std::max(fps, 0), 100
 // Suavizado de ritmo (FG_Smooth): 0 apagado, 1 encendido (ignorado si FG_EXTRAPOLATE=1).
 FG_API void SetSmooth(int s) { g_smooth = (s && !g_extrapolate.load()) ? 1 : 0; }
 
-// Escalado (FG_Scale): 0 no, 1 rápido (Lanczos3 + RCAS), 2 calidad (FGNet v2), 3 híbrido (FGNet v2 + FGTemp), 4 entero (pixel art).
-FG_API void SetScale(int s) { g_scaleMode = std::clamp(s, 0, 4); }
+// Escalado (FG_Scale): 0 no, 1 rápido (Lanczos3 + RCAS), 2 calidad (FGNet v2), 3 híbrido (FGNet v2 + FGTemp), 4 entero (pixel art), 5 anime (2D/cel).
+FG_API void SetScale(int s) { g_scaleMode = std::clamp(s, 0, 5); }
+
+// Relación de aspecto al escalar (FG_Aspect): 0 mantener (barras), 1 llenar (recorta sobrante), 2 estirar.
+FG_API void SetAspect(int a) { g_aspectMode = std::clamp(a, 0, 2); }
+
+// Modo Vídeo/Anime 24 fps (FG_Video): 0 apagado, 1 encendido (prioriza ritmo suave y tolerancia a pulldown 3:2).
+FG_API void SetVideo(int v) { g_videoMode = v ? 1 : 0; }
 
 // GPU para Dual-GPU offload (FG_GPU): "auto", "igpu"/"integrada", "secundaria"/"secondary"/"offload", índice ("0", "1"...) o subcadena.
 // Aplica en el siguiente Init().
