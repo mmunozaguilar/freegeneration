@@ -19,7 +19,7 @@ l FG_UI_Threshold=0,8 ./freegeneration; es mezcla "$(ahora)" "FG_MULTIPLIER=3 FG
 l FG_multiplier=4 ./freegeneration; es mayúsculas "$(ahora)" "FG_MULTIPLIER=4 FG_PERFORMANCE=1 FG_UI_THRESHOLD=0.8"
 l ./freegeneration 2; es corto "$(ahora)" "FG_MULTIPLIER=2 FG_PERFORMANCE=1 FG_UI_THRESHOLD=0.8"
 l ./freegeneration > "$t/o"; es enseña "$(tail -n1 "$t/o")" "Ahora: FG_PERFORMANCE=1 FG_UI_THRESHOLD=0.8 FG_MULTIPLIER=2"
-for v in FG_Multiplier=7 FG_Multiplier=1.5 FG_Multiplier= FG_Performance=2 FG_Smooth=2 FG_Flow_Scale=0.1 FG_Flow_Scale=1.1 FG_UI_Threshold=x FG_Target_FPS=1001 FG_Target_FPS=-5 FG_Multiplicador=2 FG_Scale=5 FG_Scale=9 FG_Scale= FG_Crop_Top=257 FG_Crop_Top=-1 FG_Crop_Top=abc FG_Crop_Top= FG_GPU=; do
+for v in FG_Multiplier=7 FG_Multiplier=1.5 FG_Multiplier= FG_Performance=2 FG_Smooth=2 FG_Flow_Scale=0.1 FG_Flow_Scale=1.1 FG_UI_Threshold=x FG_Target_FPS=1001 FG_Target_FPS=-5 FG_Multiplicador=2 FG_Scale=5 FG_Scale=9 FG_Scale= FG_Aspect=3 FG_Aspect=x FG_Aspect= FG_Auto=2 FG_Crop_Top=257 FG_Crop_Top=-1 FG_Crop_Top=abc FG_Crop_Top= FG_GPU=; do
   l "$v" ./freegeneration; es "rechaza $v" "$r $(ahora)" "2 FG_MULTIPLIER=2 FG_PERFORMANCE=1 FG_UI_THRESHOLD=0.8"
 done
 l ./freegeneration true; es "juego nuevo, de serie" "$(ahora)" ""
@@ -29,6 +29,7 @@ es "ajuste como argumento no crea perfil" "$(ls "$t/.config/freegeneration/perfi
 l env -u FOO ./freegeneration sh -c 'echo "${FREEGENERATION_CLAVE:-vacio}"' > "$t/o"; es "exporta FREEGENERATION_CLAVE" "$(cat "$t/o")" "sh"
 rm -f "$F"
 for v in no=0 rapido=1 Rápido=1 calidad=2 fgnet=2 maximo=3 máximo=3 hibrido=3 híbrido=3 entero=4 integer=4 2=2 3=3 4=4; do l "FG_Scale=${v%=*}" ./freegeneration; es "FG_Scale ${v%=*}" "$(ahora)" "FG_SCALE=${v#*=}"; done; l ./freegeneration true
+for v in 0=0 mantener=0 keep=0 1=1 llenar=1 fill=1 2=2 estirar=2 stretch=2; do l "FG_Aspect=${v%=*}" ./freegeneration; es "FG_Aspect ${v%=*}" "$(ahora)" "FG_ASPECT=${v#*=}"; done; l ./freegeneration true
 for v in auto=auto no=0 0=0 48=48 256=256; do l "FG_Crop_Top=${v%=*}" ./freegeneration; es "FG_Crop_Top ${v%=*}" "$(ahora)" "FG_CROP_TOP=${v#*=}"; done; l ./freegeneration true
 l ./freegeneration > "$t/o"; es "enseña de serie" "$(tail -n1 "$t/o")" "Ahora: todo de serie"
 rm -f "$t/avisos"; l FG_Multiplier=9 FG_Perf=true FG_Flow_Scale=.5 ./freegeneration echo 'dos  espacios' > "$t/o"
@@ -141,6 +142,34 @@ l ./freegeneration bench raro > "$t/o"; es "bench argumento inválido" "$r" 2
 printf 'resumen de prueba\n' > "$t/b.txt"; printf '%s\n%s\n' "$t/b.txt" "$t/b.csv" > "$t/.cache/freegeneration/bench-last"
 l ./freegeneration bench --last > "$t/o"; es "bench --last imprime resumen" "$r $(cat "$t/o")" "0 resumen de prueba"
 rm -f "$t/.cache/freegeneration/bench-toggle" "$t/.cache/freegeneration/bench-last"
+# Subcomando vigia (--help, validación, detección por perfil, exclusiones FG_INSIDE=1/FG_AUTO=0, --status y --stop)
+l ./freegeneration vigia --help > "$t/o"; es "vigia --help" "$r $(grep -c -- '--stop' "$t/o")" "0 2"
+l ./freegeneration vigia --raro > "$t/o"; es "vigia opción inválida" "$r" 2
+l ./freegeneration vigia --interval 0 > "$t/o"; es "vigia intervalo 0 rechazado" "$r" 2
+l ./freegeneration vigia --status > "$t/o"; es "vigia --status inactivo" "$r" 1
+l ./freegeneration vigia --stop > "$t/o"; es "vigia --stop sin proceso" "$r" 0
+printf 'FG_INSIDE=1\nFG_MULTIPLIER=3\n' > "$R/556"
+printf 'FG_AUTO=0\nFG_MULTIPLIER=3\n' > "$R/557"
+printf 'FG_MULTIPLIER=3\nFG_ASPECT=llenar\n' > "$R/555"
+rm -f "$t/auto"
+env -i SteamGameId=556 sleep 20 & p556=$!
+env -i SteamGameId=557 sleep 20 & p557=$!
+l ./freegeneration vigia --once; sleep 0.2
+es "vigia ignora FG_INSIDE=1 y FG_AUTO=0" "$r $(cat "$t/auto" 2>/dev/null)" "0 "
+kill "$p556" "$p557" 2>/dev/null; wait "$p556" "$p557" 2>/dev/null
+env -i SteamGameId=555 sleep 20 & p555=$!
+l ./freegeneration vigia --once; sleep 0.3
+es "vigia detecta SteamGameId y lanza fuera" "$r $(cut -d' ' -f1-2 "$t/auto" 2>/dev/null)" "0 --juego $p555"
+es "vigia aplica ajustes del perfil" "$(ahora)" "FG_ASPECT=1 FG_MULTIPLIER=3"
+es "vigia registra juego activo" "$(cat "$t/.cache/freegeneration/juego" 2>/dev/null)" "$p555 555"
+kill "$p555" 2>/dev/null; wait "$p555" 2>/dev/null
+rm -f "$R/555" "$R/556" "$R/557" "$t/auto"
+env -i HOME="$t" PATH="$t/bin:$PATH" ./freegeneration vigia --interval 0.2 >/dev/null 2>&1 &
+vbg=$!; sleep 0.4
+l ./freegeneration vigia --status > "$t/o"; es "vigia --status activo" "$r" 0
+l ./freegeneration vigia --stop > "$t/o"; es "vigia --stop detiene" "$r" 0
+wait "$vbg" 2>/dev/null
+es "vigia limpia vigia.pid" "$(test -e "$t/.cache/freegeneration/vigia.pid" && echo si || echo no)" no
 python3 -m py_compile ventana.py || { mal=1; echo "MAL py_compile ventana.py"; }
 
 if python3 -c 'import PyQt6.QtQuick' 2>/dev/null; then # la ventana, sin mostrarla, contra un Steam de mentira
@@ -480,6 +509,11 @@ int main() {
     assert(!a.set("FG_MULTIPLIER", "7") && !a.set("FG_MULTIPLIER", "2x") && !a.set("FG_MULTIPLIER", "nan") && !a.set("FG_NADA", "1") && !a.set("FG_FLOW_SCALE", "") && a.mult == 3);
     assert(a.set("FG_TARGET_FPS", "auto") && a.target == 0);
     assert(a.set("FG_SCALE", "4") && a.scale == 4 && !a.set("FG_SCALE", "5") && a.scale == 4);
+    assert(a.aspect == 0 && a.set("FG_ASPECT", "1") && a.aspect == 1 && a.set("FG_ASPECT", "2") && a.aspect == 2 && a.set("FG_ASPECT", "0") && a.aspect == 0);
+    assert(a.set("FG_ASPECT", "llenar") && a.aspect == 1 && a.set("FG_ASPECT", "fill") && a.aspect == 1);
+    assert(a.set("FG_ASPECT", "estirar") && a.aspect == 2 && a.set("FG_ASPECT", "stretch") && a.aspect == 2);
+    assert(a.set("FG_ASPECT", "mantener") && a.aspect == 0 && a.set("FG_ASPECT", "keep") && a.aspect == 0);
+    assert(!a.set("FG_ASPECT", "3") && !a.set("FG_ASPECT", "-1") && !a.set("FG_ASPECT", "x") && !a.set("FG_ASPECT", "") && a.aspect == 0);
     assert(a.cropTop == -1 && a.set("FG_CROP_TOP", "48") && a.cropTop == 48 && a.set("FG_CROP_TOP", "0") && a.cropTop == 0);
     assert(a.set("FG_CROP_TOP", "auto") && a.cropTop == -1 && !a.set("FG_CROP_TOP", "257") && !a.set("FG_CROP_TOP", "-1") && !a.set("FG_CROP_TOP", "x") && a.cropTop == -1);
     // Recorte de área cliente (SPA_META_VideoCrop, client_geometry de KWin, FG_CROP_TOP)
@@ -528,6 +562,26 @@ int main() {
         assert(s5.k == 1 && s5.upW == 1600 && s5.upH == 900 && s5.offX == 480 && s5.offY == 270);
         const auto s6 = computeIntegerScale(1920, 1080, 2560, 1440);
         assert(s6.k == 1 && s6.upW == 1920 && s6.upH == 1080 && s6.offX == 320 && s6.offY == 180);
+    }
+    // Relación de aspecto al escalar (FG_ASPECT: 0 mantener, 1 llenar, 2 estirar)
+    {
+        // 4:3 (1280x960) en pantalla 16:9 (2560x1440) con escalador normal
+        const auto m0 = computeAspectScale(1280, 960, 2560, 1440, 0, false);
+        assert(m0.upW == 1920 && m0.upH == 1440 && m0.srcX == 0 && m0.srcY == 0 && m0.dstX == 320 && m0.dstY == 0 && m0.copyW == 1920 && m0.copyH == 1440 && m0.needsClear);
+        const auto m1 = computeAspectScale(1280, 960, 2560, 1440, 1, false);
+        assert(m1.upW == 2560 && m1.upH == 1920 && m1.srcX == 0 && m1.srcY == 240 && m1.dstX == 0 && m1.dstY == 0 && m1.copyW == 2560 && m1.copyH == 1440 && !m1.needsClear);
+        const auto m2 = computeAspectScale(1280, 960, 2560, 1440, 2, false);
+        assert(m2.upW == 2560 && m2.upH == 1440 && m2.srcX == 0 && m2.srcY == 0 && m2.dstX == 0 && m2.dstY == 0 && m2.copyW == 2560 && m2.copyH == 1440 && !m2.needsClear);
+        // 21:9 (1920x800) en pantalla 16:9 (2560x1440) con llenar: recorta lateralmente sin barras
+        const auto w1 = computeAspectScale(1920, 800, 2560, 1440, 1, false);
+        assert(w1.upW == 3456 && w1.upH == 1440 && w1.srcX == 448 && w1.srcY == 0 && w1.copyW == 2560 && w1.copyH == 1440 && !w1.needsClear);
+        // Integer scaling (scaleUsed == 4) respetando FG_ASPECT
+        const auto i0 = computeAspectScale(320, 240, 2560, 1440, 0, true);
+        assert(i0.k == 6 && i0.upW == 1920 && i0.upH == 1440 && i0.srcX == 0 && i0.srcY == 0 && i0.srcW == 320 && i0.srcH == 240 && i0.dstX == 320 && i0.dstY == 0 && i0.copyW == 1920 && i0.copyH == 1440 && i0.needsClear);
+        const auto i1 = computeAspectScale(320, 240, 2560, 1440, 1, true);
+        assert(i1.upW == 2560 && i1.upH == 1920 && i1.srcX == 0 && i1.srcY == 30 && i1.srcW == 320 && i1.srcH == 180 && i1.dstX == 0 && i1.dstY == 0 && i1.copyW == 2560 && i1.copyH == 1440 && !i1.needsClear);
+        const auto i2 = computeAspectScale(320, 240, 2560, 1440, 2, true);
+        assert(i2.upW == 2560 && i2.upH == 1440 && i2.srcX == 0 && i2.srcY == 0 && i2.srcW == 320 && i2.srcH == 240 && i2.dstX == 0 && i2.dstY == 0 && i2.copyW == 2560 && i2.copyH == 1440 && !i2.needsClear);
     }
     assert(adaptiveMultiplier(1.9, 2) == 2 && adaptiveMultiplier(1.9, 1) == 1 && adaptiveMultiplier(1.8, 2) == 1); // el margen que evita el baile
     FrameMean f; f.add(33); int m = 1, n = 1; while (m < 2) { m = adaptiveMultiplier(f.add(50) / 25, m); n++; } assert(n < 20); // un primer cuadro raro se olvida pronto

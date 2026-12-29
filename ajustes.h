@@ -20,6 +20,7 @@ struct Settings {
     bool perf = false;      // más barato, algo peor
     float ui = 0.5f;        // protección del HUD: 0 nada, 1 máxima
     int scale = 0;                         // 0 no, 1 rápido (FSR 1 / Lanczos3), 2 calidad (FGNet), 3 máximo (Híbrido: FGNet + FGTemp), 4 entero (pixel art / nearest)
+    int aspect = 0;                        // solo Linux por fuera con FG_Scale: 0 mantener (barras), 1 llenar (recorta sobrante), 2 estirar
     int cropTop = -1;       // solo Linux por fuera: -1 auto (metadatos compositor), 0 no recortar barra, 1..256 píxeles desde arriba
     int adaptive = 0;       // 1: elige el multiplicador entero que más se acerca al objetivo. 2 (solo Linux): el juego va suelto y solo se generan los cuadros que faltan
     int target = 0;         // objetivo de adaptive, en fps; 0 = los Hz de la pantalla
@@ -40,6 +41,11 @@ struct Settings {
         if (end == value || *end) {
             if (!strcmp(name, "FG_TARGET_FPS") && !strcmp(value, "auto")) { target = 0; return true; }
             if (!strcmp(name, "FG_CROP_TOP") && !strcmp(value, "auto")) { cropTop = -1; return true; }
+            if (!strcmp(name, "FG_ASPECT")) {
+                if (!strcmp(value, "mantener") || !strcmp(value, "keep")) { aspect = 0; return true; }
+                if (!strcmp(value, "llenar") || !strcmp(value, "fill")) { aspect = 1; return true; }
+                if (!strcmp(value, "estirar") || !strcmp(value, "stretch")) { aspect = 2; return true; }
+            }
             return false;
         }
         auto is = [&](const char* n, float lo, float hi, bool whole) { return !strcmp(name, n) && v >= lo && v <= hi && (!whole || v == (int)v); };
@@ -56,6 +62,7 @@ struct Settings {
         else if (is("FG_LOW_LATENCY", 0, 1, true)) lowLatency = v;
         else if (is("FG_EXTRAPOLATE", 0, 1, true)) extrapolate = v;
         else if (is("FG_SCALE", 0, 4, true)) scale = (int)v;
+        else if (is("FG_ASPECT", 0, 2, true)) aspect = (int)v;
         else if (is("FG_CROP_TOP", 0, 256, true)) cropTop = (int)v;
         else if (is("FG_SHOW_FPS", 0, 1, true)) showFps = v;
         else if (is("FG_SHARPEN", 0, 1, false)) sharpen = v;
@@ -134,6 +141,88 @@ inline IntegerScaleLayout computeIntegerScale(uint32_t inW, uint32_t inH, uint32
     out.upH = out.k >= 2 ? inH * uint32_t(out.k) : std::min(inH, screenH);
     out.offX = screenW >= out.upW ? int32_t(screenW - out.upW) / 2 : 0;
     out.offY = screenH >= out.upH ? int32_t(screenH - out.upH) / 2 : 0;
+    return out;
+}
+
+// Geometría de escalado según relación de aspecto (FG_ASPECT: 0 mantener, 1 llenar, 2 estirar) y si es escalado entero (nearest).
+// Para !isInteger: srcX/srcY/copyW/copyH son coordenadas en la imagen escalada (upW x upH) al copiar a screenW x screenH.
+// Para isInteger:  srcX/srcY/srcW/srcH son coordenadas en la imagen de entrada (inW x inH) para vkCmdBlitImage(VK_FILTER_NEAREST).
+struct AspectScaleLayout {
+    int k = 1;
+    uint32_t upW = 0, upH = 0;
+    int32_t srcX = 0, srcY = 0;
+    uint32_t srcW = 0, srcH = 0;
+    int32_t dstX = 0, dstY = 0;
+    uint32_t copyW = 0, copyH = 0;
+    bool needsClear = false;
+};
+
+inline AspectScaleLayout computeAspectScale(uint32_t inW, uint32_t inH, uint32_t screenW, uint32_t screenH, int aspect, bool isInteger = false) {
+    AspectScaleLayout out{};
+    if (!inW || !inH || !screenW || !screenH) return out;
+    const int mode = std::clamp(aspect, 0, 2);
+    if (isInteger) {
+        if (mode == 0) {
+            const auto lay = computeIntegerScale(inW, inH, screenW, screenH);
+            out.k = lay.k;
+            out.upW = lay.upW; out.upH = lay.upH;
+            out.srcX = 0; out.srcY = 0;
+            out.srcW = inW; out.srcH = inH;
+            out.dstX = lay.offX; out.dstY = lay.offY;
+            out.copyW = lay.upW; out.copyH = lay.upH;
+            out.needsClear = (lay.upW < screenW || lay.upH < screenH);
+        } else if (mode == 1) {
+            const double fit = std::max(double(screenW) / double(inW), double(screenH) / double(inH));
+            out.k = std::max(1, int(std::floor(fit + 1e-6)));
+            out.upW = std::max<uint32_t>(screenW, uint32_t(std::lround(inW * fit)));
+            out.upH = std::max<uint32_t>(screenH, uint32_t(std::lround(inH * fit)));
+            out.srcW = std::clamp<uint32_t>(uint32_t(std::lround(double(screenW) / fit)), 1u, inW);
+            out.srcH = std::clamp<uint32_t>(uint32_t(std::lround(double(screenH) / fit)), 1u, inH);
+            out.srcX = int32_t(inW - out.srcW) / 2;
+            out.srcY = int32_t(inH - out.srcH) / 2;
+            out.dstX = 0; out.dstY = 0;
+            out.copyW = screenW; out.copyH = screenH;
+            out.needsClear = false;
+        } else {
+            out.k = std::max(1, std::min(int(screenW / inW), int(screenH / inH)));
+            out.upW = screenW; out.upH = screenH;
+            out.srcX = 0; out.srcY = 0;
+            out.srcW = inW; out.srcH = inH;
+            out.dstX = 0; out.dstY = 0;
+            out.copyW = screenW; out.copyH = screenH;
+            out.needsClear = false;
+        }
+        return out;
+    }
+
+    if (mode == 0) {
+        const double fit = std::min(double(screenW) / double(inW), double(screenH) / double(inH));
+        out.upW = std::clamp<uint32_t>(uint32_t(std::lround(inW * fit)), 1u, screenW);
+        out.upH = std::clamp<uint32_t>(uint32_t(std::lround(inH * fit)), 1u, screenH);
+        out.srcX = 0; out.srcY = 0;
+        out.srcW = out.upW; out.srcH = out.upH;
+        out.dstX = int32_t(screenW - out.upW) / 2;
+        out.dstY = int32_t(screenH - out.upH) / 2;
+        out.copyW = out.upW; out.copyH = out.upH;
+        out.needsClear = (out.upW < screenW || out.upH < screenH);
+    } else if (mode == 1) {
+        const double fit = std::max(double(screenW) / double(inW), double(screenH) / double(inH));
+        out.upW = std::max<uint32_t>(screenW, uint32_t(std::lround(inW * fit)));
+        out.upH = std::max<uint32_t>(screenH, uint32_t(std::lround(inH * fit)));
+        out.srcX = int32_t(out.upW - screenW) / 2;
+        out.srcY = int32_t(out.upH - screenH) / 2;
+        out.srcW = screenW; out.srcH = screenH;
+        out.dstX = 0; out.dstY = 0;
+        out.copyW = screenW; out.copyH = screenH;
+        out.needsClear = false;
+    } else {
+        out.upW = screenW; out.upH = screenH;
+        out.srcX = 0; out.srcY = 0;
+        out.srcW = screenW; out.srcH = screenH;
+        out.dstX = 0; out.dstY = 0;
+        out.copyW = screenW; out.copyH = screenH;
+        out.needsClear = false;
+    }
     return out;
 }
 

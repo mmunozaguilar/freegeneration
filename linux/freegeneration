@@ -6,6 +6,7 @@
 # FREEGENERATION_VENTANA=app_id freegeneration programa…   espera a la ventana con ese app_id: para lanzadores con ventana propia.
 # freegeneration hud [--in-game]         abre o cierra el menú HUD flotante (con --in-game o sin entorno gráfico, alterna ~/.cache/freegeneration/hud-toggle).
 # freegeneration bench [--last]          inicia/detiene la grabación CSV en el juego abierto (o muestra el último resumen con --last).
+# freegeneration vigia [--stop]          vigila procesos de juegos con perfil guardado y arranca «fuera» sin tocar Steam.
 # freegeneration freesync                 activa o desactiva apagar FreeSync mientras interpola (lo devuelve al apagar). Viene desactivado.
 # Al abrir un programa se enciende solo cuando su ventana lleva unos 2 s delante; Ctrl+Alt+S apaga y enciende. Si el programa usa MangoHud (MANGOHUD=1): le añade los fps en pantalla y, si nadie puso fps_limit,
 # limita el juego a Hz de la pantalla principal (o FG_Target_FPS) / FG_Multiplier (con FG_Adaptive=1, siempre / 2; con 2, sin límite por fuera). Todo por variables: no edita MangoHud.conf.
@@ -17,6 +18,7 @@ FG_Smooth=0|1           ritmo parejo y tirones más cortos, con algo más de ret
 FG_Low_Latency=0|1      baja latencia: suelta antes el cuadro real / tearing por fuera; ideal con VRR (0)
 FG_Extrapolate=0|1      extrapolación experimental (t > 1): latencia mínima, más artefactos en bordes (0)
 FG_Scale=no|rapido|calidad|maximo|entero  agranda el juego, en una ventana más pequeña que la pantalla, hasta llenarla. Solo por fuera (no)
+FG_Aspect=mantener|llenar|estirar  relación de aspecto al agrandar con FG_Scale: mantener (barras), llenar (recorta) o estirar. Solo por fuera (mantener)
 FG_Crop_Top=auto|0|N    recorta N px arriba (barra de título); auto usa metadatos del compositor. Solo por fuera (auto)
 FG_Flow_Scale=0.25…1    resolución a la que busca el movimiento (0.5)
 FG_UI_Threshold=0…1     protección del HUD: 0 ninguna, 1 máxima (0.5)
@@ -30,6 +32,7 @@ FG_FreeSync=0|1         0: apagar FreeSync mientras interpola; 1: no tocarlo (se
 FG_Inside=0|1|solo      1: dentro del juego, con menos retraso; en juegos en línea puede costarle la cuenta. 0: por fuera. solo: como 1, pero nunca por fuera (juegos con lanzador propio). Solo al abrir el juego (0)
 FG_GPU=auto|igpu|secundaria|N|nombre  GPU para calcular por fuera (Dual-GPU offload). Solo al abrir el juego (auto)
 FG_Show_FPS=0|1         1: los fps que salen por la pantalla, generados incluidos, arriba a la derecha (con MangoHud 1, sin él 0)
+FG_Auto=0|1             0: excluye este perfil de «freegeneration vigia» (1)
 FG_Log=0|1              escribe medidas cada segundo en el registro del sistema (0)'
 fallo() { # en la terminal se para; con un juego detrás avisa y lo abre igual
   echo "freegeneration: $1" >&2
@@ -43,9 +46,10 @@ ajuste() {
   case $k in
     FG_MULTIPLIER) case $v in [1-6]) ;; *) fallo "$1=$2 no vale: 1, 2, 3, 4, 5 o 6"; return ;; esac ;;
     FG_ADAPTIVE) case $v in 0|1|2) ;; true) v=1 ;; false) v=0 ;; *) fallo "$1=$2 no vale: 0, 1 o 2"; return ;; esac ;;
-    FG_PERFORMANCE|FG_SMOOTH|FG_LOW_LATENCY|FG_EXTRAPOLATE|FG_FREESYNC|FG_MANGOHUD|FG_SHOW_FPS|FG_LOG) case $v in 0|1) ;; true) v=1 ;; false) v=0 ;; *) fallo "$1=$2 no vale: 0 o 1"; return ;; esac ;;
+    FG_PERFORMANCE|FG_SMOOTH|FG_LOW_LATENCY|FG_EXTRAPOLATE|FG_FREESYNC|FG_MANGOHUD|FG_SHOW_FPS|FG_AUTO|FG_LOG) case $v in 0|1) ;; true) v=1 ;; false) v=0 ;; *) fallo "$1=$2 no vale: 0 o 1"; return ;; esac ;;
     FG_INSIDE) case $v in 0|1|solo) ;; true) v=1 ;; false) v=0 ;; *) fallo "$1=$2 no vale: 0, 1 o solo"; return ;; esac ;;
     FG_SCALE) case $v in 0|no) v=0 ;; 1|rapido|rápido) v=1 ;; 2|calidad|fgnet) v=2 ;; 3|maximo|máximo|hibrido|híbrido) v=3 ;; 4|entero|integer) v=4 ;; *) fallo "$1=$2 no vale: no, rapido, calidad, maximo o entero"; return ;; esac ;;
+    FG_ASPECT) case $v in 0|mantener|keep) v=0 ;; 1|llenar|fill) v=1 ;; 2|estirar|stretch) v=2 ;; *) fallo "$1=$2 no vale: mantener, llenar o estirar"; return ;; esac ;;
     FG_CROP_TOP) case $v in auto) ;; no) v=0 ;; *[!0-9]*|'') fallo "$1=$2 no vale: auto o píxeles (0 a 256)"; return ;; *) entre 0 "$v" 256 || { fallo "$1=$2 no vale: de 0 a 256"; return; } ;; esac ;;
     FG_FLOW_SCALE) entre 0.25 "$v" 1 || { fallo "$1=$2 no vale: de 0.25 a 1"; return; } ;;
     FG_UI_THRESHOLD) entre 0 "$v" 1 || { fallo "$1=$2 no vale: de 0 a 1"; return; } ;;
@@ -115,7 +119,328 @@ case "$1" in
     esac ;;
   gpus)
     exec "$HOME/.local/lib/freegeneration/fuera" --gpus ;;
-  -h|--help) echo "$uso"; echo; echo "Comandos: ventana | hud [--in-game] | bench [--last] | gpus | freesync | anticheat | N [programa...]"; exit ;;
+  vigia)
+    shift
+    vigia_pidf="$d/vigia.pid"
+    vigia_modo=run
+    vigia_intervalo="${FG_VIGIA_INTERVAL:-2}"
+    vigia_once=0
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        -h|--help|help|ayuda)
+          cat <<'EOF'
+uso: freegeneration vigia [--stop | --status | --once | --interval SEG | --help]
+
+Vigila de forma ligera (cada 2 s) procesos con SteamGameId o nombre/.exe que coincida
+con un perfil guardado en ~/.config/freegeneration/perfiles/ (sin FG_INSIDE=1 ni FG_AUTO=0)
+y arranca «fuera --juego <pid>» automáticamente sin tocar Steam.
+
+Opciones:
+  --stop          detiene el vigilante activo
+  --status        muestra si el vigilante está en marcha
+  --once          ejecuta un único barrido y termina
+  --interval SEG  intervalo de sondeo en segundos (por defecto: 2)
+  -h, --help      muestra esta ayuda
+EOF
+          exit 0 ;;
+        --stop|stop|parar) vigia_modo=stop; shift ;;
+        --status|status|estado) vigia_modo=status; shift ;;
+        --once) vigia_once=1; shift ;;
+        --interval)
+          [ $# -ge 2 ] || { echo "freegeneration vigia: --interval requiere un número de segundos" >&2; exit 2; }
+          vigia_intervalo=$2; shift 2 ;;
+        *)
+          echo "uso: freegeneration vigia [--stop | --status | --once | --interval SEG | --help]" >&2
+          exit 2 ;;
+      esac
+    done
+    case "$vigia_modo" in
+      stop)
+        if [ -r "$vigia_pidf" ]; then
+          vpid=$(cat "$vigia_pidf" 2>/dev/null)
+          case "$vpid" in
+            ''|*[!0-9]*) rm -f "$vigia_pidf"; echo "freegeneration vigia: no estaba activo."; exit 0 ;;
+          esac
+          if kill -0 "$vpid" 2>/dev/null; then
+            kill -TERM "$vpid" 2>/dev/null
+            i=0; while [ "$i" -lt 20 ] && kill -0 "$vpid" 2>/dev/null; do sleep 0.1; i=$((i + 1)); done
+            rm -f "$vigia_pidf"
+            echo "freegeneration vigia: detenido (PID $vpid)."
+          else
+            rm -f "$vigia_pidf"
+            echo "freegeneration vigia: no estaba activo."
+          fi
+        else
+          echo "freegeneration vigia: no estaba activo."
+        fi
+        exit 0 ;;
+      status)
+        if [ -r "$vigia_pidf" ]; then
+          vpid=$(cat "$vigia_pidf" 2>/dev/null)
+          case "$vpid" in
+            *[!0-9]*|'') ;;
+            *) if kill -0 "$vpid" 2>/dev/null; then echo "freegeneration vigia: activo (PID $vpid)"; exit 0; fi ;;
+          esac
+        fi
+        echo "freegeneration vigia: inactivo"
+        exit 1 ;;
+    esac
+    entre 0.1 "$vigia_intervalo" 3600 || { echo "freegeneration vigia: intervalo no válido ($vigia_intervalo)" >&2; exit 2; }
+    if [ "$vigia_once" = 0 ] && [ -r "$vigia_pidf" ]; then
+      vpid=$(cat "$vigia_pidf" 2>/dev/null)
+      case "$vpid" in
+        *[!0-9]*|'') rm -f "$vigia_pidf" ;;
+        *) if kill -0 "$vpid" 2>/dev/null; then echo "freegeneration vigia: ya está activo (PID $vpid)"; exit 0; fi; rm -f "$vigia_pidf" ;;
+      esac
+    fi
+    command -v python3 >/dev/null 2>&1 || { echo "freegeneration vigia: se necesita python3" >&2; exit 1; }
+    exec python3 -c '
+import os, signal, subprocess, sys, threading
+from pathlib import Path
+
+self_bin = os.path.abspath(sys.argv[1])
+cache_dir = Path(sys.argv[2])
+profiles_dir = Path(sys.argv[3])
+fuera_bin = os.path.abspath(sys.argv[4])
+interval = float(sys.argv[5])
+once = sys.argv[6] == "1"
+pid_file = cache_dir / "vigia.pid"
+my_pid = os.getpid()
+my_uid = os.getuid()
+stop_ev = threading.Event()
+
+def on_sig(*_):
+    stop_ev.set()
+
+for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+    signal.signal(sig, on_sig)
+
+WRAPPERS = {
+    "reaper", "steam-launch-wrapper", "pressure-vessel", "bwrap", "srt-bwrap",
+    "proton", "python3", "python", "sh", "bash", "dash", "env",
+    "gamemoderun", "mangohud", "gamescope", "freegeneration",
+}
+
+def is_alive(pid):
+    try:
+        st = Path(f"/proc/{pid}/status").read_text(errors="ignore")
+    except OSError:
+        return False
+    for line in st.splitlines():
+        if line.startswith("State:"):
+            return "\tZ" not in line and " Z " not in line and "\tX" not in line
+    return True
+
+def load_profiles():
+    steam_map, name_map = {}, {}
+    if not profiles_dir.is_dir():
+        return steam_map, name_map
+    for entry in sorted(profiles_dir.iterdir(), key=lambda p: p.name):
+        if not entry.is_file():
+            continue
+        skip = False
+        try:
+            text = entry.read_text(errors="ignore")
+        except OSError:
+            continue
+        for raw in text.splitlines():
+            line = raw.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            ku = k.strip().upper()
+            vl = v.strip().lower()
+            if ku == "FG_INSIDE" and vl in ("1", "true", "solo"):
+                skip = True
+                break
+            if ku == "FG_AUTO" and vl in ("0", "false"):
+                skip = True
+                break
+        if skip:
+            continue
+        key = entry.name
+        if key.isdigit() and key != "0":
+            steam_map[key] = key
+        name_map[key.lower()] = key
+    return steam_map, name_map
+
+def fuera_active():
+    try:
+        it = os.scandir("/proc")
+    except OSError:
+        return False
+    with it:
+        for entry in it:
+            if not entry.name.isdigit():
+                continue
+            pid = int(entry.name)
+            if pid == my_pid:
+                continue
+            try:
+                if os.stat(entry.path).st_uid != my_uid:
+                    continue
+                comm = Path(entry.path, "comm").read_text(errors="ignore").strip()
+                cmd = Path(entry.path, "cmdline").read_bytes().split(b"\0")
+            except OSError:
+                continue
+            args = [a.decode("utf-8", "ignore") for a in cmd if a]
+            if not args:
+                continue
+            if comm == "fuera" and ("--juego" in args or any("freegeneration" in a for a in args)):
+                return True
+            if any(a == fuera_bin or a.endswith("/freegeneration/fuera") for a in args):
+                return True
+    return False
+
+def find_game(steam_map, name_map):
+    if not steam_map and not name_map:
+        return None
+    best = None
+    try:
+        it = os.scandir("/proc")
+    except OSError:
+        return None
+    with it:
+        for entry in it:
+            if not entry.name.isdigit():
+                continue
+            pid = int(entry.name)
+            if pid == my_pid:
+                continue
+            try:
+                if os.stat(entry.path).st_uid != my_uid:
+                    continue
+                env_raw = Path(entry.path, "environ").read_bytes()
+                cmd_raw = Path(entry.path, "cmdline").read_bytes()
+                comm = Path(entry.path, "comm").read_text(errors="ignore").strip()
+            except OSError:
+                continue
+            if not cmd_raw:
+                continue
+            env_parts = env_raw.split(b"\0")
+            steam_id = ""
+            managed = False
+            for part in env_parts:
+                if part.startswith(b"FREEGENERATION_JUEGO="):
+                    managed = True
+                    break
+                if part.startswith(b"SteamGameId="):
+                    steam_id = part[12:].decode("utf-8", "ignore").strip()
+            if managed:
+                continue
+            args = [a.decode("utf-8", "ignore") for a in cmd_raw.split(b"\0") if a]
+            if not args:
+                continue
+            if any(a == self_bin or a.endswith("/freegeneration") or a.endswith("/freegeneration/fuera") for a in args[:2]):
+                continue
+            cand = None
+            has_exe = False
+            for a in args:
+                base = a.replace("\\", "/").rsplit("/", 1)[-1]
+                bl = base.lower()
+                if bl.endswith(".exe"):
+                    has_exe = True
+                    if bl in name_map:
+                        cand = (4, pid, name_map[bl])
+                        break
+            if cand is None and steam_id and steam_id in steam_map:
+                prio = 3 if has_exe else (2 if comm.lower() not in WRAPPERS else 1)
+                cand = (prio, pid, steam_map[steam_id])
+            if cand is None and name_map:
+                a0 = args[0].replace("\\", "/").rsplit("/", 1)[-1].lower()
+                cl = comm.lower()
+                if a0 in name_map and a0 not in WRAPPERS:
+                    cand = (3, pid, name_map[a0])
+                elif cl in name_map and cl not in WRAPPERS:
+                    cand = (3, pid, name_map[cl])
+            if cand is not None and (best is None or cand[:2] > best[:2]):
+                best = cand
+    return (best[1], best[2]) if best else None
+
+def apply_profile(pid, clave):
+    for f in ("ajustes", "fps", "ritmo", "parado", "dentro", "motivo", "fallo", "bench-toggle"):
+        try:
+            (cache_dir / f).unlink()
+        except FileNotFoundError:
+            pass
+    kv = []
+    prof = profiles_dir / clave
+    if prof.is_file():
+        for raw in prof.read_text(errors="ignore").splitlines():
+            line = raw.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            ku = k.strip().upper()
+            if not ku.startswith("FG_") or ku in ("FG_INSIDE", "FG_MANGOHUD", "FG_AUTO"):
+                continue
+            kv.append((ku, v.strip()))
+    base_env = {k: os.environ[k] for k in ("HOME", "PATH", "XDG_CONFIG_HOME", "XDG_CACHE_HOME") if k in os.environ}
+    if kv:
+        env = dict(base_env)
+        for k, v in kv:
+            env[k] = v
+        res = subprocess.run([self_bin], env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if res.returncode != 0:
+            for k, v in kv:
+                e1 = dict(base_env)
+                e1[k] = v
+                subprocess.run([self_bin], env=e1, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    else:
+        (cache_dir / "ajustes").write_text("")
+    (cache_dir / "juego").write_text(f"{pid} {clave}\n")
+
+def launch_fuera(pid):
+    if not os.access(fuera_bin, os.X_OK):
+        return None
+    env = {k: os.environ[k] for k in (
+        "HOME", "PATH", "XDG_RUNTIME_DIR", "WAYLAND_DISPLAY",
+        "DBUS_SESSION_BUS_ADDRESS", "XDG_CURRENT_DESKTOP", "XDG_CACHE_HOME",
+    ) if k in os.environ}
+    return subprocess.Popen(
+        [fuera_bin, "--juego", str(pid)],
+        env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+
+if not once:
+    tmp = cache_dir / f"vigia.pid.{my_pid}"
+    tmp.write_text(f"{my_pid}\n")
+    os.replace(tmp, pid_file)
+
+watched_pid = None
+fuera_proc = None
+try:
+    while not stop_ev.is_set():
+        if fuera_proc is not None and fuera_proc.poll() is not None:
+            fuera_proc = None
+        if watched_pid is not None:
+            if is_alive(watched_pid):
+                if once:
+                    break
+                stop_ev.wait(interval)
+                continue
+            watched_pid = None
+        if not fuera_active():
+            smap, nmap = load_profiles()
+            hit = find_game(smap, nmap)
+            if hit is not None:
+                gpid, clave = hit
+                apply_profile(gpid, clave)
+                fuera_proc = launch_fuera(gpid)
+                watched_pid = gpid
+        if once:
+            break
+        stop_ev.wait(interval)
+finally:
+    if not once:
+        try:
+            if pid_file.is_file() and pid_file.read_text().strip() == str(my_pid):
+                pid_file.unlink()
+        except OSError:
+            pass
+' "$0" "$d" "$perfiles" "$HOME/.local/lib/freegeneration/fuera" "$vigia_intervalo" "$vigia_once" ;;
+  -h|--help) echo "$uso"; echo; echo "Comandos: ventana | hud [--in-game] | bench [--last] | vigia [--stop] | gpus | freesync | anticheat | N [programa...]"; exit ;;
   *[!0-9]*|'') ;;
   *) n=$1; shift ;;
 esac
