@@ -2,7 +2,9 @@
 #pragma once
 #include <vulkan/vulkan.h>
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <initializer_list>
 #include <vector>
 #include "Luma.h"
@@ -23,12 +25,13 @@
 #define FG_DEVICE_FNS(X) \
     X(DestroyDevice) X(GetDeviceQueue) X(QueueSubmit) X(QueueWaitIdle) X(DeviceWaitIdle) \
     X(CreateImage) X(DestroyImage) X(GetImageMemoryRequirements) X(AllocateMemory) X(FreeMemory) X(BindImageMemory) \
+    X(CreateBuffer) X(DestroyBuffer) X(GetBufferMemoryRequirements) X(BindBufferMemory) X(MapMemory) X(UnmapMemory) \
     X(CreateImageView) X(DestroyImageView) X(CreateSampler) X(DestroySampler) \
     X(CreateShaderModule) X(DestroyShaderModule) X(CreateComputePipelines) X(DestroyPipeline) \
     X(CreatePipelineLayout) X(DestroyPipelineLayout) X(CreateDescriptorSetLayout) X(DestroyDescriptorSetLayout) \
     X(CreateDescriptorPool) X(DestroyDescriptorPool) X(AllocateDescriptorSets) X(UpdateDescriptorSets) \
     X(CreateCommandPool) X(DestroyCommandPool) X(AllocateCommandBuffers) X(BeginCommandBuffer) X(EndCommandBuffer) \
-    X(CmdPipelineBarrier) X(CmdCopyImage) X(CmdClearColorImage) X(CmdBindPipeline) X(CmdBindDescriptorSets) X(CmdPushConstants) X(CmdDispatch) \
+    X(CmdPipelineBarrier) X(CmdCopyImage) X(CmdCopyImageToBuffer) X(CmdClearColorImage) X(CmdBindPipeline) X(CmdBindDescriptorSets) X(CmdPushConstants) X(CmdDispatch) \
     X(CreateFence) X(DestroyFence) X(WaitForFences) X(GetFenceStatus) X(ResetFences) X(CreateSemaphore) X(DestroySemaphore)
 
 struct DevFns {
@@ -91,7 +94,18 @@ private:
     VkDescriptorPool pool = VK_NULL_HANDLE;
     VkDeviceSize allocated = 0;
     VkDeviceMemory mem = VK_NULL_HANDLE;
+    static constexpr VkDeviceSize CUT_STRIDE = 16;
+    VkBuffer cutBuf = VK_NULL_HANDLE;
+    VkDeviceMemory cutMem = VK_NULL_HANDLE;
+    uint8_t* cutPtr = nullptr;
     int capacity = MAXM - 1, history = 0, lastHud = 0;
+
+    static float halfToFloat(uint16_t h) {
+        const uint32_t s = uint32_t(h & 0x8000u) << 16, e = (h >> 10) & 0x1Fu, m = h & 0x03FFu;
+        if (e == 0) return m ? std::ldexp(float(m), -24) * (s ? -1.0f : 1.0f) : (s ? -0.0f : 0.0f);
+        const uint32_t bits = s | ((e == 31 ? 0xFFu : e + 112u) << 23) | (m << 13);
+        float out; std::memcpy(&out, &bits, 4); return out;
+    }
     Tex color[SLOTS], out[SLOTS][MAXM - 1], hud[SLOTS], layers, conf;
     std::vector<Level> lv;
     std::vector<Tex*> all;
@@ -217,8 +231,11 @@ public:
         lv.resize(dim.size()); // antes de make(): `all` guarda punteros
         for (size_t i = 0; i < lv.size(); i++) {
             for (auto& x : lv[i].luma) FG_VK(make(x, dim[i].width, dim[i].height, VK_FORMAT_R16_SFLOAT, rw));
-            for (int d = 0; d < 2; d++)
-                for (Tex* x : { &lv[i].flow[d], &lv[i].tmp[d] }) FG_VK(make(*x, (dim[i].width + 3) / 4, (dim[i].height + 3) / 4, VK_FORMAT_R16G16_SFLOAT, rw | VK_IMAGE_USAGE_TRANSFER_DST_BIT));
+            for (int d = 0; d < 2; d++) {
+                const VkImageUsageFlags flowUse = rw | VK_IMAGE_USAGE_TRANSFER_DST_BIT | (i == 0 && d == 0 ? VK_IMAGE_USAGE_TRANSFER_SRC_BIT : 0);
+                FG_VK(make(lv[i].flow[d], (dim[i].width + 3) / 4, (dim[i].height + 3) / 4, VK_FORMAT_R16G16_SFLOAT, flowUse));
+                FG_VK(make(lv[i].tmp[d], (dim[i].width + 3) / 4, (dim[i].height + 3) / 4, VK_FORMAT_R16G16_SFLOAT, rw | VK_IMAGE_USAGE_TRANSFER_DST_BIT));
+            }
         }
 
         // Una sola reserva de memoria para todo
@@ -237,6 +254,17 @@ public:
             VkImageViewCreateInfo vi{ VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, nullptr, 0, all[i]->i, VK_IMAGE_VIEW_TYPE_2D, all[i]->f, {}, { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 } };
             FG_VK(f->CreateImageView(dev, &vi, nullptr, &all[i]->v));
         }
+
+        // Buffer HOST_VISIBLE|HOST_COHERENT de SLOTS * 16 B para leer el texel (0,0) de Cut sin stalls tras el fence.
+        VkBufferCreateInfo cbi{ VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, nullptr, 0, SLOTS * CUT_STRIDE, VK_BUFFER_USAGE_TRANSFER_DST_BIT };
+        FG_VK(f->CreateBuffer(dev, &cbi, nullptr, &cutBuf));
+        VkMemoryRequirements cbr{}; f->GetBufferMemoryRequirements(dev, cutBuf, &cbr);
+        VkMemoryAllocateInfo cmi{ VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, cbr.size,
+                                  memoryType(mp, cbr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) };
+        FG_VK(f->AllocateMemory(dev, &cmi, nullptr, &cutMem));
+        FG_VK(f->BindBufferMemory(dev, cutBuf, cutMem, 0));
+        FG_VK(f->MapMemory(dev, cutMem, 0, VK_WHOLE_SIZE, 0, (void**)&cutPtr));
+        if (cutPtr) std::memset(cutPtr, 0, SLOTS * CUT_STRIDE);
 
         const uint32_t gen2Count = capacity > 1 ? (uint32_t)(capacity - 1) : 0;
         const uint32_t sets = SLOTS * ((uint32_t)lv.size() * 5 + 12 + capacity + gen2Count);
@@ -280,6 +308,7 @@ public:
         const VkClearColorValue z{}; const VkImageSubresourceRange r{ VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
         for (int s = 0; s < SLOTS; s++) f->CmdClearColorImage(c, hud[s].i, VK_IMAGE_LAYOUT_GENERAL, &z, 1, &r);
         for (auto& l : lv) for (int d = 0; d < 2; d++) f->CmdClearColorImage(c, l.flow[d].i, VK_IMAGE_LAYOUT_GENERAL, &z, 1, &r);
+        if (cutPtr) std::memset(cutPtr, 0, SLOTS * CUT_STRIDE);
     }
 
     // Fase 1: prepara luminancia y, si needFlow, calcula flujo óptico, corte, HUD y capas.
@@ -295,6 +324,16 @@ public:
         if (needFlow) lastHud = s;
         history = needFlow ? std::min(history + 1, 2) : 1;
         computeBarrier(*f, c, true, true); // el cuadro real se copia a pantalla sin más barrera
+        if (needFlow && cutBuf && !lv.empty()) {
+            VkBufferImageCopy reg{};
+            reg.bufferOffset = VkDeviceSize(s % SLOTS) * CUT_STRIDE;
+            reg.imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+            reg.imageOffset = { 0, 0, 0 };
+            reg.imageExtent = { 1, 1, 1 };
+            f->CmdCopyImageToBuffer(c, lv[0].flow[0].i, VK_IMAGE_LAYOUT_GENERAL, cutBuf, 1, &reg);
+            VkMemoryBarrier hb{ VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT };
+            f->CmdPipelineBarrier(c, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &hb, 0, nullptr, 0, nullptr);
+        }
     }
 
     // Fase 2: genera count cuadros a partir del índice first (0..MAXM-2) en los instantes t[0..count-1].
@@ -341,8 +380,25 @@ public:
     uint32_t lumaW() const { return lv.empty() ? 0 : lv[0].luma[0].w; }
     uint32_t lumaH() const { return lv.empty() ? 0 : lv[0].luma[0].h; }
 
+    // Señal de Cut del slot s (solo leer tras esperar el fence del slot: cero stalls):
+    // 0 = normal, 1 = corte de escena, 2 = escena estática, 3 = cuadro duplicado exacto.
+    int cutSignal(int s) const {
+        if (!cutPtr || s < 0 || s >= SLOTS) return 0;
+        uint16_t raw[2]{};
+        std::memcpy(raw, cutPtr + size_t(s) * CUT_STRIDE, sizeof raw);
+        const float x = halfToFloat(raw[0]);
+        const float y = halfToFloat(raw[1]);
+        if (!(x >= 59400.0f)) return 0;
+        if (y < 0.5f) return 1;
+        if (y < 1.5f) return 2;
+        return 3;
+    }
+
     ~Interpolator() {
         if (!dev) return;
+        if (cutPtr && cutMem) f->UnmapMemory(dev, cutMem);
+        if (cutBuf) f->DestroyBuffer(dev, cutBuf, nullptr);
+        if (cutMem) f->FreeMemory(dev, cutMem, nullptr);
         for (Tex* x : all) { f->DestroyImageView(dev, x->v, nullptr); f->DestroyImage(dev, x->i, nullptr); }
         f->FreeMemory(dev, mem, nullptr);
         f->DestroyDescriptorPool(dev, pool, nullptr);

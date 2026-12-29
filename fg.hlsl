@@ -322,9 +322,11 @@ groupshared uint gLuma, gMoved, gMovedBefore, gStill, gZoneDiff[16];
     InterlockedAdd(gMoved, m.x); InterlockedAdd(gMovedBefore, m.y);
     GroupMemoryBarrierWithGroupSync();
     // Corte: >10/255 de brillo, >35 % del reparto y >2x que el cuadro de antes.
-    // Auto-pausa en menús/escenas estáticas con cursor: >=96 % quieto, cambio localizado en <=4 zonas, brillo e histograma bajos.
+    // Duplicado exacto (cadencia 12->24 / pulldown 3:2): >=2300/2304 quietos, brillo e histograma mínimos -> float2(CUT, 2).
+    // Auto-pausa en menús/escenas estáticas con cursor: >=96 % quieto, cambio localizado en <=4 zonas, brillo e histograma bajos -> float2(CUT, 1).
     if (x == 0) {
         if (gLuma > 10 * 16 * 2304 && gMoved > 0.35 * 2 * 2304 && gMoved > 2 * gMovedBefore) OutF[uint2(0, 0)] = float2(CUT, 0);
+        else if (gStill >= 2300 && gLuma < 16 * 2304 && gMoved < 0.01 * 2 * 2304) OutF[uint2(0, 0)] = float2(CUT, 2);
         else {
             uint az = 0;
             [unroll] for (i = 0; i < 16; i++) az += gZoneDiff[i] >= 2 ? 1u : 0u;
