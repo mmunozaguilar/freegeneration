@@ -759,13 +759,20 @@ float far(float3 a, float3 b) { float3 d = abs(a - b); return max(d.r, max(d.g, 
             cA = sharp(T0, a); cZ = sharp(T1, z);
             if (c.x * c.y > 0.99 && far(cA, cZ) < 0.012) { acc = float4(lerp(cA, cZ, t), 1); break; }
         }
-        float e = 0, eStruct = 0;
+        float e = 0, eStruct = 0, blendT = t;
         if (c.x * c.y > 0) {
             float3 dm = 0, d2 = 0, mA = 0, a2 = 0;
             [unroll] for (j = 0; j < 5; j++) {
                 float3 A = enc(T0.SampleLevel(S, (a + D[j]) / size, 0).rgb);
                 float3 d = A - enc(T1.SampleLevel(S, (z + D[j]) / size, 0).rgb);
-                e += dot(abs(d), 1.0 / 15);
+                float diff = dot(abs(d), 1.0 / 15);
+                // Conf tiene prioridad. D[4] es el centro y e aún solo suma las cuatro
+                // esquinas. Un destello aislado acorta su estela sin desplazar el punto medio.
+                if (j == 4 && !useConf && hud == 0 && i < 10 && c.x * c.y > 0.99) {
+                    float spark = smoothstep(0.12, 0.36, 5 * diff) * (1 - smoothstep(0.01, 0.04, 1.25 * e));
+                    blendT = lerp(t, smoothstep(0.0, 1.0, t), spark);
+                }
+                e += diff;
                 dm += d * 0.2; d2 += d * d * 0.2;
                 mA += A * 0.2; a2 += A * A * 0.2;
             }
@@ -825,7 +832,14 @@ float far(float3 a, float3 b) { float3 d = abs(a - b); return max(d.r, max(d.g, 
                 else wBase.x = lerp(wBase.x, 0.005, ephSide);
             }
         }
-        float2 w = float2(1 - t, t) * wBase * (seen + 1e-3); // tapado en un cuadro: el color sale del otro
+        // Si un flujo contradice por completo al otro, eRank no se calculó.
+        // Sin señal de Conf, reducir solo el aporte del lado oculto.
+        if (!useConf && i < 10 && hud == 0 && min(seen.x, seen.y) > 0.99 && inB.x * inB.y > 0 &&
+            min(df.x, df.y) < 1.5 && max(df.x, df.y) > 2 * tol) {
+            if (df.x > df.y) wBase.x = 0.005;
+            else wBase.y = 0.005;
+        }
+        float2 w = float2(1 - blendT, blendT) * wBase * (seen + 1e-3);
 #ifdef VULKAN
         // Detalles finos que solo se ven en un cuadro: favorecer el lado
         // confirmado por el flujo, sin endurecer las superficies en movimiento.
