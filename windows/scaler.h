@@ -33,21 +33,46 @@ RWTexture2D<float4> Dst : register(u0);
 RWTexture2D<unorm float4> Dst : register(u0);
 #endif
 
+float3 sanitizeFinite(float3 c, float maxAbs) {
+    uint3 u = asuint(c);
+    uint3 absU = u & 0x7fffffffu;
+    bool3 isNan = absU > (uint3)0x7f800000u;
+    float3 infClamped = asfloat((u & 0x80000000u) | asuint(maxAbs));
+    return isfinite(c) ? clamp(c, (float3)-maxAbs, (float3)maxAbs) : (isNan ? (float3)0.0 : infClamped);
+}
+
 float3 clampColor(float3 c) {
-    return isHdr ? c : saturate(c);
+    if (isHdr) return sanitizeFinite(c, 125.0);
+    return saturate(isfinite(c) ? c : (float3)0.0);
+}
+
+float3 encScRgb(float3 c) {
+    uint3 u = asuint(c);
+    uint3 absU = u & 0x7fffffffu;
+    bool3 isNan = absU > (uint3)0x7f800000u;
+    float3 a = isfinite(c) ? min(abs(c), (float3)125.0) : (isNan ? (float3)0.0 : (float3)125.0);
+    float3 y = sqrt(a * (80.0 / 203.0));
+    y = (y > (float3)1.0) ? ((float3)1.0 + log2(max(y, (float3)1.0))) : y;
+    uint3 signBit = isNan ? (uint3)0u : (u & 0x80000000u);
+    return asfloat(asuint(y) | signBit);
+}
+
+float3 decScRgb(float3 c) {
+    uint3 u = asuint(c);
+    uint3 absU = u & 0x7fffffffu;
+    bool3 isNan = absU > (uint3)0x7f800000u;
+    float3 y = isfinite(c) ? min(abs(c), (float3)6.0) : (isNan ? (float3)0.0 : (float3)6.0);
+    float3 lin = (y > (float3)1.0) ? exp2(max(y - (float3)1.0, (float3)0.0)) : y;
+    float3 mag = lin * lin * (203.0 / 80.0);
+    return isNan ? (float3)0.0 : ((c < (float3)0.0) ? -mag : mag);
 }
 
 float3 encAnime(float3 c) {
-    if (isHdr) {
-        float3 s = sqrt(min(abs(c), 125.0) * (80.0 / 203.0));
-        return asfloat(asuint(s) | (asuint(c) & 0x80000000u));
-    }
-    return c;
+    return isHdr ? encScRgb(c) : c;
 }
 
 float3 decAnime(float3 c) {
-    if (isHdr) return c * abs(c) * (203.0 / 80.0);
-    return saturate(c);
+    return isHdr ? decScRgb(c) : saturate(c);
 }
 
 float lumaAnime(float3 c) {
@@ -111,7 +136,9 @@ float lanczos3(float x) {
         float3 row = 0;
         [unroll] for (int x = 0; x < 6; x++) {
             int sx = clamp(base.x + x - 2, 0, maxIdx.x);
-            row += Src.Load(int3(sx, sy, 0)).rgb * wx[x];
+            float3 s = Src.Load(int3(sx, sy, 0)).rgb;
+            if (isHdr) s = sanitizeFinite(s, 125.0);
+            row += s * wx[x];
         }
         sum += row * (wy[y] * invWx);
     }
@@ -122,6 +149,12 @@ float lanczos3(float x) {
     float3 b = Src.Load(int3(c1.x, c0.y, 0)).rgb;
     float3 c = Src.Load(int3(c0.x, c1.y, 0)).rgb;
     float3 d = Src.Load(int3(c1.x, c1.y, 0)).rgb;
+    if (isHdr) {
+        a = sanitizeFinite(a, 125.0);
+        b = sanitizeFinite(b, 125.0);
+        c = sanitizeFinite(c, 125.0);
+        d = sanitizeFinite(d, 125.0);
+    }
     float3 lo = min(min(a, b), min(c, d));
     float3 hi = max(max(a, b), max(c, d));
     float3 margin = (hi - lo) * 0.15;
@@ -234,7 +267,8 @@ float lanczos3(float x) {
 
             float yAvg = 0.5 * (yPos + yNeg);
             float valley = smoothstep(0.02, 0.16, yAvg - yCol) * strength;
-            refined -= valley * 0.06 * span;
+            float valleyScale = isHdr ? (1.0 - smoothstep(1.0, 2.0, max(yCol, yDark))) : 1.0;
+            refined -= valley * 0.06 * min(span, 1.0) * valleyScale;
 
             col = clamp(refined, min3, max3);
         } else {
@@ -260,6 +294,13 @@ float lanczos3(float x) {
     float3 e = Src.Load(int3(p, 0)).rgb;
     float3 f = Src.Load(int3(clamp(p + int2(1, 0), loP, hiP), 0)).rgb;
     float3 h = Src.Load(int3(clamp(p + int2(0, 1), loP, hiP), 0)).rgb;
+    if (isHdr) {
+        b = sanitizeFinite(b, 125.0);
+        d = sanitizeFinite(d, 125.0);
+        e = sanitizeFinite(e, 125.0);
+        f = sanitizeFinite(f, 125.0);
+        h = sanitizeFinite(h, 125.0);
+    }
 
     float3 mn = min(min(b, d), min(f, h));
     float3 mx = max(max(b, d), max(f, h));
@@ -270,8 +311,19 @@ float lanczos3(float x) {
     float3 hiDen = max(mx2, 1e-5);
     float3 rHi = (1.0 - mx2) / (4.0 * hiDen);
     float3 rLo = mn2 / (4.0 * hiDen);
-    float3 lim = isHdr ? max(rLo, 0.0) : max(min(rHi, rLo), 0.0);
+    float3 lim;
+    if (isHdr) {
+        float3 rHiHdr = (125.0 - mx2) / (4.0 * hiDen);
+        lim = max(min(rHiHdr, rLo), 0.0);
+    } else {
+        lim = max(min(rHi, rLo), 0.0);
+    }
     float amp = min(min(lim.r, lim.g), lim.b);
+    if (isHdr) {
+        // Atenúa el peso negativo alrededor de especulares >203..1000+ nits para evitar halos oscuros.
+        float peak = max(mx2.r, max(mx2.g, mx2.b));
+        amp /= (1.0 + max(peak - 2.5375, 0.0) * 0.25);
+    }
     float k = -min(amp, 0.125) * saturate(sharp);
     float3 r = (e + (b + d + f + h) * k) / (1.0 + 4.0 * k);
     Dst[id.xy] = float4(clampColor(r), 1);
