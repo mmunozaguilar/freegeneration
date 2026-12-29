@@ -41,7 +41,7 @@ TIPS = {
     "FG_ADAPTIVE:2": "El juego va a todo lo que pueda y solo se generan los cuadros que falten para llegar al objetivo. Más cuadros reales, pero el juego usa más la GPU.",
     "FG_TARGET_FPS": "Los fps que se quieren ver en pantalla con Adaptativo o Rellenar. En automático, los Hz de la pantalla.",
     "FG_FPS_LIMIT": "Tope de fps del juego, sin contar los generados. Dejarle aire a la GPU da un ritmo más parejo. Por dentro se aplica al momento; por fuera usa MangoHud (al volver a abrir) y a Hz fijos puede dar tirones periódicos: mejor el tope del propio juego, VRR o Dentro del juego.",
-    "FG_PERFORMANCE": "Generar cuesta cerca de una cuarta parte menos de GPU. No baja lo que gasta el juego. A cambio pierde un poco de calidad, sobre todo en rejas y barandas.",
+    "FG_PERFORMANCE": "Generar cuesta cerca de una quinta parte menos de GPU. No baja lo que gasta el juego. A cambio pierde un poco de calidad, sobre todo en rejas y barandas.",
     "FG_SMOOTH": "Guarda medio cuadro más para repartirlos a un paso parejo: los tirones se notan menos y el mando responde un poco más tarde. Extrapolación la anula.",
     "FG_LOW_LATENCY": "Enseña antes el cuadro real, así el mando responde antes. A cambio la imagen puede salir cortada en horizontal, salvo en pantallas con VRR o FreeSync. Por dentro hace menos con Suavizar o Extrapolación.",
     "FG_EXTRAPOLATE": "Adivina el cuadro siguiente en vez de esperarlo: es lo que menos retraso añade, pero deja más fallos en los bordes y al girar rápido. Anula Suavizar.",

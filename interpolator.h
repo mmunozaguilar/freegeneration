@@ -110,7 +110,7 @@ public:
             for (size_t i = lv.size(); i--;) {
                 bool top = i + 1 == lv.size();
                 search(lv[i], dir, top ? nullptr : lv[i + 1].flow[dir].s.Get(), 2, top);
-                if (!i && !perf) search(lv[0], dir, lv[0].flow[dir].s.Get(), 1, false); // segunda vuelta: los vecinos corrigen los bordes
+                if (i == 1 || (!i && !perf)) search(lv[i], dir, lv[i].flow[dir].s.Get(), 1, false); // segunda vuelta: los vecinos corrigen los bordes
             }
         run(CUT, lv[0].flow[0].u.Get(), { 1, 1 }, { lv[cut].luma[1 - cur].s.Get(), lv[cut].luma[cur].s.Get(), old.s.Get() });
         run(HUD, hud.u.Get(), full(0, hudOpt), { color[1 - cur].s.Get(), color[cur].s.Get(), lv[0].flow[0].s.Get(), lv[0].flow[1].s.Get() });

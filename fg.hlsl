@@ -365,7 +365,11 @@ float far(float3 a, float3 b) { float3 d = abs(a - b); return max(d.r, max(d.g, 
     static const float2 R[8] = { {-2,0}, {2,0}, {0,-2}, {0,2}, {-12,-12}, {12,-12}, {-12,12}, {12,12} };
     // Con todo el entorno casi parado no hay nada que proteger. Comprobar flujo antes evita leer T0/T1 en fondos quietos.
     float fast2 = 0; float2 v = 0; // el movimiento más rápido del entorno: el del fondo si esto es HUD
-    [unroll] for (uint j = 0; j < 4; j++) { float2 f = flowLin(F0, p + R[j] * 16); float d2 = dot(f, f); if (d2 > fast2) { fast2 = d2; v = f; } }
+    uint j;
+    [unroll] for (j = 0; j < 4; j++) { float2 f = flowLin(F0, p + R[j] * 16); float d2 = dot(f, f); if (d2 > fast2) { fast2 = d2; v = f; } }
+    if (fast2 <= 4) [unroll] for (j = 0; j < 8; j++) { // y a 72 y 96 px: con un solo anillo, un hueco sin flujo dejaba letras sin proteger
+        float2 f = flowLin(F0, p + R[j] * (j < 4 ? 48 : 6)); float d2 = dot(f, f); if (d2 > fast2) { fast2 = d2; v = f; }
+    }
     if (fast2 <= 4) { OutL[id.xy] = 0; return; }
     float fast = sqrt(fast2);
     float3 a = encHud(T0[id.xy].rgb), z = encHud(T1[id.xy].rgb);
@@ -605,6 +609,11 @@ float far(float3 a, float3 b) { float3 d = abs(a - b); return max(d.r, max(d.g, 
         float2 c = saturate(2 - df / tol) * inB;
         float2 seen = i < 10 ? 1 - float2(M.SampleLevel(S, a / size, 0), M.SampleLevel(S, z / size, 0)) : 1;
         c *= seen; // el HUD tapa el fondo y no viaja con él
+        float3 cA = 0, cZ = 0;
+        if (i == 0) { // zona fácil: los dos flujos y el color coinciden, no hace falta mirar alrededor
+            cA = sharp(T0, a); cZ = sharp(T1, z);
+            if (c.x * c.y > 0.99 && far(cA, cZ) < 0.012) { acc = float4(lerp(cA, cZ, t), 1); break; }
+        }
         float e = 0, eStruct = 0;
         if (c.x * c.y > 0) {
             float3 dm = 0, d2 = 0, mA = 0, a2 = 0;
@@ -647,7 +656,7 @@ float far(float3 a, float3 b) { float3 d = abs(a - b); return max(d.r, max(d.g, 
         }
 #endif
         if (i < 2) good = eRank < 0.012 && c.x * c.y > 0.99;
-        acc += sum[j] = float4((w.x * sharp(T0, a) + w.y * sharp(T1, z)) / (w.x + w.y), 1) * k;
+        acc += sum[j] = float4((w.x * (i ? sharp(T0, a) : cA) + w.y * (i ? sharp(T1, z) : cZ)) / (w.x + w.y), 1) * k;
     }
     OutC[id.xy] = float4(dec(hud > 0 ? lerp(acc.rgb / acc.a, fijo, hud) : acc.rgb / acc.a), 1);
 }

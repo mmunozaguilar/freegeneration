@@ -232,7 +232,7 @@ public:
             FG_VK(f->CreateImageView(dev, &vi, nullptr, &all[i]->v));
         }
 
-        const uint32_t sets = SLOTS * ((uint32_t)lv.size() * 5 + 7 + capacity);
+        const uint32_t sets = SLOTS * ((uint32_t)lv.size() * 5 + 11 + capacity);
         VkDescriptorPoolSize ps[] = { { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, sets * 6 }, { VK_DESCRIPTOR_TYPE_SAMPLER, sets }, { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, sets } };
         VkDescriptorPoolCreateInfo di{ VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0, sets, 3, ps };
         FG_VK(f->CreateDescriptorPool(dev, &di, nullptr, &pool));
@@ -242,7 +242,10 @@ public:
                 flow[s].emplace_back();
                 FG_VK(pass(flow[s].back(), i ? DOWN : LUMA, { (float)o.w, (float)o.h }, true, o, { i ? &lv[i - 1].luma[s] : &color[s] }));
             }
-            for (size_t i = lv.size(); i--;) FG_VK(search(s, lv[i], i + 1 == lv.size() ? nullptr : &lv[i + 1], 2));
+            for (size_t i = lv.size(); i--;) {
+                FG_VK(search(s, lv[i], i + 1 == lv.size() ? nullptr : &lv[i + 1], 2));
+                if (i == 1) FG_VK(search(s, lv[1], &lv[1], 1)); // repasar aquí cuesta la cuarta parte y el nivel 0 parte de un movimiento mejor
+            }
             FG_VK(search(s, lv[0], &lv[0], 1)); // segunda vuelta: los vecinos corrigen los bordes
             size_t g = 0; while (g + 1 < lv.size() && lv[g + 1].luma[0].h >= 32) g++; // el nivel más parecido a la rejilla de 64x36
             flow[s].emplace_back();
@@ -268,9 +271,9 @@ public:
 
     // Fase 1: prepara luminancia y, si needFlow, calcula flujo óptico, corte, HUD y capas.
     void recordFlow(VkCommandBuffer c, int s, bool needFlow, bool perf, float hud) {
-        const size_t l = lv.size();
+        const size_t l = lv.size(), fine = 5 * l + (l > 1 ? 4 : 0); // las 4 son la segunda vuelta del nivel 1
         for (size_t i = 0; i < (needFlow ? flow[s].size() : l); i++) {
-            if (perf && i >= 5 * l && i < 5 * l + 4) continue; // sin segunda vuelta
+            if (perf && i >= fine && i < fine + 4) continue; // sin segunda vuelta en el nivel 0
             Pass p = flow[s][i];
             p.c.opt = p.shader == HUD ? hud : perf;
             if (p.shader == HUD) p.c.t = history >= 2 ? 1.f : 0.f;
