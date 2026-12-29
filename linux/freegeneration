@@ -125,6 +125,13 @@ case "$1" in
     vigia_modo=run
     vigia_intervalo="${FG_VIGIA_INTERVAL:-2}"
     vigia_once=0
+    # Deja en vpid el vigilante apuntado, solo si sigue siendo él: tras un reinicio ese número puede ser de otro programa.
+    vigia_vivo() {
+      vpid=$(cat "$vigia_pidf" 2>/dev/null)
+      case "$vpid" in ''|*[!0-9]*) return 1 ;; esac
+      vcmd=$(tr '\0' '\n' 2>/dev/null < "/proc/$vpid/cmdline") || return 1
+      printf '%s\n' "$vcmd" | grep -qxF 'pid_file = cache_dir / "vigia.pid"' && printf '%s\n' "$vcmd" | grep -qxF -- "$d"
+    }
     while [ $# -gt 0 ]; do
       case "$1" in
         -h|--help|help|ayuda)
@@ -156,43 +163,22 @@ EOF
     done
     case "$vigia_modo" in
       stop)
-        if [ -r "$vigia_pidf" ]; then
-          vpid=$(cat "$vigia_pidf" 2>/dev/null)
-          case "$vpid" in
-            ''|*[!0-9]*) rm -f "$vigia_pidf"; echo "freegeneration vigia: no estaba activo."; exit 0 ;;
-          esac
-          if kill -0 "$vpid" 2>/dev/null; then
-            kill -TERM "$vpid" 2>/dev/null
-            i=0; while [ "$i" -lt 20 ] && kill -0 "$vpid" 2>/dev/null; do sleep 0.1; i=$((i + 1)); done
-            rm -f "$vigia_pidf"
-            echo "freegeneration vigia: detenido (PID $vpid)."
-          else
-            rm -f "$vigia_pidf"
-            echo "freegeneration vigia: no estaba activo."
-          fi
+        if vigia_vivo; then
+          kill -TERM "$vpid" 2>/dev/null
+          i=0; while [ "$i" -lt 20 ] && vigia_vivo; do sleep 0.1; i=$((i + 1)); done
+          echo "freegeneration vigia: detenido (PID $vpid)."
         else
           echo "freegeneration vigia: no estaba activo."
         fi
+        rm -f "$vigia_pidf"
         exit 0 ;;
       status)
-        if [ -r "$vigia_pidf" ]; then
-          vpid=$(cat "$vigia_pidf" 2>/dev/null)
-          case "$vpid" in
-            *[!0-9]*|'') ;;
-            *) if kill -0 "$vpid" 2>/dev/null; then echo "freegeneration vigia: activo (PID $vpid)"; exit 0; fi ;;
-          esac
-        fi
+        if vigia_vivo; then echo "freegeneration vigia: activo (PID $vpid)"; exit 0; fi
         echo "freegeneration vigia: inactivo"
         exit 1 ;;
     esac
     entre 0.1 "$vigia_intervalo" 3600 || { echo "freegeneration vigia: intervalo no válido ($vigia_intervalo)" >&2; exit 2; }
-    if [ "$vigia_once" = 0 ] && [ -r "$vigia_pidf" ]; then
-      vpid=$(cat "$vigia_pidf" 2>/dev/null)
-      case "$vpid" in
-        *[!0-9]*|'') rm -f "$vigia_pidf" ;;
-        *) if kill -0 "$vpid" 2>/dev/null; then echo "freegeneration vigia: ya está activo (PID $vpid)"; exit 0; fi; rm -f "$vigia_pidf" ;;
-      esac
-    fi
+    if [ "$vigia_once" = 0 ] && vigia_vivo; then echo "freegeneration vigia: ya está activo (PID $vpid)"; exit 0; fi
     command -v python3 >/dev/null 2>&1 || { echo "freegeneration vigia: se necesita python3" >&2; exit 1; }
     exec python3 -c '
 import os, signal, subprocess, sys, threading

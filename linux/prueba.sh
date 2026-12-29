@@ -170,6 +170,16 @@ l ./freegeneration vigia --status > "$t/o"; es "vigia --status activo" "$r" 0
 l ./freegeneration vigia --stop > "$t/o"; es "vigia --stop detiene" "$r" 0
 wait "$vbg" 2>/dev/null
 es "vigia limpia vigia.pid" "$(test -e "$t/.cache/freegeneration/vigia.pid" && echo si || echo no)" no
+sleep 60 & ajeno=$!; echo "$ajeno" > "$t/.cache/freegeneration/vigia.pid" # número viejo que ahora es de otro programa
+l ./freegeneration vigia --status > "$t/o"; es "vigia --status con PID ajeno" "$r" 1
+env -i HOME="$t" PATH="$t/bin:$PATH" ./freegeneration vigia --interval 0.2 >/dev/null 2>&1 &
+vbg=$!; sleep 0.4
+es "vigia arranca con PID ajeno" "$(cat "$t/.cache/freegeneration/vigia.pid")" "$vbg"
+l ./freegeneration vigia > "$t/o"; es "vigia no arranca dos veces" "$(cat "$t/o")" "freegeneration vigia: ya está activo (PID $vbg)"
+l ./freegeneration vigia --stop > "$t/o"; wait "$vbg" 2>/dev/null
+echo "$ajeno" > "$t/.cache/freegeneration/vigia.pid"
+l ./freegeneration vigia --stop > "$t/o"; sleep 0.1; es "vigia --stop respeta el PID ajeno" "$r $(cat "$t/o") $(kill -0 "$ajeno" 2>/dev/null && echo vivo)" "0 freegeneration vigia: no estaba activo. vivo"
+kill "$ajeno" 2>/dev/null; wait "$ajeno" 2>/dev/null
 python3 -m py_compile ventana.py || { mal=1; echo "MAL py_compile ventana.py"; }
 
 if python3 -c 'import PyQt6.QtQuick' 2>/dev/null; then # la ventana, sin mostrarla, contra un Steam de mentira
