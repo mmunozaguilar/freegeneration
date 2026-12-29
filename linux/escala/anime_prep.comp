@@ -21,14 +21,42 @@ layout(set = 0, binding = 2) uniform sampler2D src;
 const float PQ = 1.72;
 
 vec3 encL(vec3 c) {
-    if (HDR == 1u) return c * PQ;
-    if (HDR == 2u) return uintBitsToFloat(floatBitsToUint(sqrt(min(abs(c), vec3(125.0)) * (80.0 / 203.0))) | (floatBitsToUint(c) & 0x80000000u));
+    if (HDR == 1u) {
+        uvec3 u = floatBitsToUint(c);
+        uvec3 a = u & 0x7fffffffu;
+        vec3 s = mix(uintBitsToFloat(min(a, uvec3(0x40800000u)) | (u & 0x80000000u)), vec3(0.0), greaterThan(a, uvec3(0x7f800000u)));
+        return s * PQ;
+    }
+    if (HDR == 2u) {
+        uvec3 u = floatBitsToUint(c);
+        uvec3 absU = u & 0x7fffffffu;
+        bvec3 isNan = greaterThan(absU, uvec3(0x7f800000u));
+        // 0x42fa0000u == 125.0f (10000 nits): NaN -> 0, ±Inf -> ±125
+        vec3 a = mix(uintBitsToFloat(min(absU, uvec3(0x42fa0000u))), vec3(0.0), isNan);
+        vec3 y = sqrt(a * (80.0 / 203.0));
+        y = mix(y, vec3(1.0) + log2(max(y, vec3(1.0))), greaterThan(y, vec3(1.0)));
+        uvec3 signBit = mix(u & 0x80000000u, uvec3(0u), isNan);
+        return uintBitsToFloat(floatBitsToUint(y) | signBit);
+    }
     return c;
 }
 
 vec3 decL(vec3 c) {
-    if (HDR == 1u) return c / PQ;
-    if (HDR == 2u) return c * abs(c) * (203.0 / 80.0);
+    if (HDR == 1u) {
+        uvec3 u = floatBitsToUint(c);
+        uvec3 a = u & 0x7fffffffu;
+        vec3 s = mix(uintBitsToFloat(min(a, uvec3(0x41000000u)) | (u & 0x80000000u)), vec3(0.0), greaterThan(a, uvec3(0x7f800000u)));
+        return s / PQ;
+    }
+    if (HDR == 2u) {
+        uvec3 u = floatBitsToUint(c);
+        uvec3 absU = u & 0x7fffffffu;
+        bvec3 isNan = greaterThan(absU, uvec3(0x7f800000u));
+        vec3 y = mix(uintBitsToFloat(min(absU, uvec3(0x40c00000u))), vec3(0.0), isNan); // tope 6.0 (~200k nits)
+        vec3 lin = mix(y, exp2(max(y - vec3(1.0), vec3(0.0))), greaterThan(y, vec3(1.0)));
+        vec3 mag = lin * lin * (203.0 / 80.0);
+        return mix(mix(mag, -mag, lessThan(c, vec3(0.0))), vec3(0.0), isNan);
+    }
     return c;
 }
 

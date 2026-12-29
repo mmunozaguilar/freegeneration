@@ -44,16 +44,48 @@ static const uint HDR = 0;
 static const float PQ = 1.72; // con esto el blanco de referencia, 203 nits, queda cerca de 1 como en SDR
 // Los umbrales de este archivo están ajustados a SDR: todo se compara y se mezcla en una escala parecida.
 float3 enc(float3 c) {
-    if (HDR == 1) return c * PQ;
-    if (HDR == 2) return asfloat(asuint(sqrt(min(abs(c), 125) * (80.0 / 203))) | (asuint(c) & 0x80000000u)); // 125 = 10000 nits: ataja infinitos
+    if (HDR == 1) {
+        uint3 u = asuint(c), a = u & 0x7fffffffu;
+        float3 s = (a > (uint3)0x7f800000u) ? (float3)0.0 : asfloat(min(a, (uint3)0x40800000u) | (u & 0x80000000u));
+        return s * PQ;
+    }
+    if (HDR == 2) {
+        uint3 u = asuint(c), absU = u & 0x7fffffffu;
+        bool3 isNan = absU > (uint3)0x7f800000u;
+        // 0x42fa0000u == 125.0f (10000 nits): NaN -> 0, ±Inf -> ±125
+        float3 a = isNan ? (float3)0.0 : asfloat(min(absU, (uint3)0x42fa0000u));
+        float3 y = sqrt(a * (80.0 / 203.0));
+        y = (y > (float3)1.0) ? ((float3)1.0 + log2(max(y, (float3)1.0))) : y;
+        uint3 signBit = isNan ? (uint3)0u : (u & 0x80000000u);
+        return asfloat(asuint(y) | signBit);
+    }
     return c;
 }
 // En scRGB, los colores vivos de BT.2020 traen componentes negativos en BT.709; pasar a BT.2020 evita falsos contrastes al detectar HUD.
 float3 encHud(float3 c) {
-    if (HDR == 2) c = float3(dot(c, float3(0.627404, 0.329283, 0.043313)), dot(c, float3(0.069097, 0.919540, 0.011362)), dot(c, float3(0.016391, 0.088013, 0.895595)));
+    if (HDR == 2) {
+        uint3 u = asuint(c), absU = u & 0x7fffffffu;
+        c = (absU > (uint3)0x7f800000u) ? (float3)0.0 : asfloat(min(absU, (uint3)0x42fa0000u) | (u & 0x80000000u));
+        c = float3(dot(c, float3(0.627404, 0.329283, 0.043313)), dot(c, float3(0.069097, 0.919540, 0.011362)), dot(c, float3(0.016391, 0.088013, 0.895595)));
+    }
     return enc(c);
 }
-float3 dec(float3 c) { return HDR == 1 ? c / PQ : HDR == 2 ? c * abs(c) * (203.0 / 80) : c; }
+float3 dec(float3 c) {
+    if (HDR == 1) {
+        uint3 u = asuint(c), a = u & 0x7fffffffu;
+        float3 s = (a > (uint3)0x7f800000u) ? (float3)0.0 : asfloat(min(a, (uint3)0x41000000u) | (u & 0x80000000u));
+        return s / PQ;
+    }
+    if (HDR == 2) {
+        uint3 u = asuint(c), absU = u & 0x7fffffffu;
+        bool3 isNan = absU > (uint3)0x7f800000u;
+        float3 y = isNan ? (float3)0.0 : asfloat(min(absU, (uint3)0x40c00000u)); // tope 6.0 (~200k nits)
+        float3 lin = (y > (float3)1.0) ? exp2(max(y - (float3)1.0, (float3)0.0)) : y;
+        float3 mag = lin * lin * (203.0 / 80.0);
+        return isNan ? (float3)0.0 : ((c < (float3)0.0) ? -mag : mag);
+    }
+    return c;
+}
 
 #if defined(VULKAN) && defined(FG_FP16)
 #define H1 half
@@ -65,7 +97,11 @@ float3 dec(float3 c) { return HDR == 1 ? c / PQ : HDR == 2 ? c * abs(c) * (203.0
 
 static const float CELL = 4; // píxeles de luma por celda de flujo
 
-float luma(float3 c) { return dot(c, float3(0.299, 0.587, 0.114)); }
+float luma(float3 c) {
+    if (HDR == 1) return dot(c, float3(0.2627, 0.6780, 0.0593));
+    if (HDR == 2) return dot(c, float3(0.2126, 0.7152, 0.0722));
+    return dot(c, float3(0.299, 0.587, 0.114));
+}
 
 [numthreads(8, 8, 1)] void Luma(uint3 id : SV_DispatchThreadID) {
     if (any(id.xy >= uint2(size))) return;
