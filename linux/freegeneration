@@ -169,6 +169,7 @@ fi
 printf '%s\n' "$a" | grep . > "$d/ajustes.nuevo"; mv "$d/ajustes.nuevo" "$d/ajustes" || exit 1
 [ "$juego" ] || exit 0
 export DISABLE_LSFGVK=1 # si no, interpolarían los dos
+export WAYLANDDRV_FOCUS_LOSS="${WAYLANDDRV_FOCUS_LOSS-0}" # Proton con Wayland: si no, el juego a pantalla completa se minimiza al abrir el menú
 rm -f "$d/fps" "$d/ritmo" "$d/parado" "$d/dentro" "$d/motivo" "$d/fallo" "$d/bench-toggle" # restos de un juego que se cerró a lo bruto
 hercios() {
   h=

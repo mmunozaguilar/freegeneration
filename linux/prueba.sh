@@ -11,6 +11,9 @@ es() { [ "$2" = "$3" ] || { mal=1; echo "MAL $1: «$2», se esperaba «$3»"; };
 ahora() { sort "$F" | paste -sd ' '; }
 P='printenv MANGOHUD_CONFIG'
 
+W='printenv WAYLANDDRV_FOCUS_LOSS'
+l ./freegeneration $W > "$t/o"; es "Wayland: el menú no minimiza el juego" "$(cat "$t/o")" 0
+l WAYLANDDRV_FOCUS_LOSS=1 ./freegeneration $W > "$t/o"; es "Wayland: respeta el valor propio" "$(cat "$t/o")" 1; rm -rf "$t/.cache" "$t/.config"
 l FG_Multiplier=3 FG_Performance=1 ./freegeneration echo hola > "$t/o"; es abre "$(cat "$t/o")" hola; es guarda "$(ahora)" "FG_MULTIPLIER=3 FG_PERFORMANCE=1"
 l FG_UI_Threshold=0,8 ./freegeneration; es mezcla "$(ahora)" "FG_MULTIPLIER=3 FG_PERFORMANCE=1 FG_UI_THRESHOLD=0.8"
 l FG_multiplier=4 ./freegeneration; es mayúsculas "$(ahora)" "FG_MULTIPLIER=4 FG_PERFORMANCE=1 FG_UI_THRESHOLD=0.8"

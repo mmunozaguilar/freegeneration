@@ -456,15 +456,32 @@ Window {
                         }
                     }
                 }
-                Row {
-                    width: parent.width; spacing: 5
+                // Pestañas: rayadas por debajo, para que no parezcan botones como los de abajo
+                Item {
+                    width: parent.width; height: 38
+                    Rectangle { anchors.bottom: parent.bottom; width: parent.width; height: 1; color: win.line }
                     Repeater {
-                        model: ["Rendimiento", "Calidad", "Diagnóstico"]
-                        Chip {
+                        model: ["Fluidez", "Imagen", "FPS y más"]
+                        AbstractButton {
+                            id: tab
                             required property string modelData
                             required property int index
-                            of: "pestaña"; width: (parent.width - 10) / 3
-                            text: modelData; active: win.page === index; onClicked: win.page = index
+                            readonly property bool active: win.page === index
+                            width: parent.width / 3; height: parent.height; x: index * width
+                            text: modelData; focusPolicy: Qt.TabFocus; onClicked: win.page = index
+                            Accessible.role: Accessible.PageTab
+                            Accessible.description: tips["pestaña"]
+                            Tip { of: "pestaña" }
+                            background: Rectangle {
+                                color: tab.hovered && !tab.active ? win.raised : "transparent"
+                                border.width: tab.visualFocus ? 2 : 0; border.color: win.ink
+                                Rectangle { anchors.bottom: parent.bottom; width: parent.width; height: 3; color: win.accent; visible: tab.active }
+                            }
+                            contentItem: Text {
+                                text: tab.text; color: tab.active || tab.hovered ? win.ink : win.soft
+                                font.pixelSize: 14; font.weight: tab.active ? Font.Bold : Font.Medium
+                                horizontalAlignment: Text.AlignHCenter; verticalAlignment: Text.AlignVCenter
+                            }
                         }
                     }
                 }
