@@ -4,10 +4,13 @@
 //   3 = Máximo:  FGHíbrido (FGNet v2 en cuadros reales + FGTemp temporal-espacial con flujo óptico/HUD de Interpolator;
 //                cuadros interpolados usan FGNet v2 sin contaminar el historial temporal)
 //   4 = Entero:  resuelto en fuera.cpp vía vkCmdBlitImage(VK_FILTER_NEAREST) con 0 pases de shader extra (pixel art)
+//   5 = Anime:   Escalador 2D/cel-shading (bilateral guiado por bordes + Sobel + Catmull-Rom 5-tap + refinamiento de trazos + RCAS opcional)
 #pragma once
 #include "interpolator_vk.h"
 #include "Easu.h"
 #include "Rcas.h"
+#include "anime_prep.h"
+#include "anime_up.h"
 #include "fgnet_p1_fp32.h"
 #include "fgnet_p1_fp16.h"
 #include "fgnet_p2_fp32.h"
@@ -630,19 +633,248 @@ public:
     }
 };
 
+class EscalaAnime {
+    static constexpr uint32_t MAX_SOURCES = Interpolator::SLOTS * Interpolator::MAXM + 4;
+    struct Tex { VkImage img = VK_NULL_HANDLE; VkDeviceMemory mem = VK_NULL_HANDLE; VkImageView view = VK_NULL_HANDLE; };
+    struct PushConsts { uint32_t inW, inH, outW, outH; float sharp, pad0; };
+    struct RcasPC { float outW, outH, sharp, pad0; };
+    struct SrcSets { VkImageView srcView = VK_NULL_HANDLE; VkDescriptorSet prep = VK_NULL_HANDLE; };
+
+    const DevFns* f_ = nullptr; VkDevice dev_ = VK_NULL_HANDLE; VkFormat fmt_{};
+    uint32_t inW_ = 0, inH_ = 0, outW_ = 0, outH_ = 0, hdr_ = 0;
+    VkSampler smp_ = VK_NULL_HANDLE;
+    VkDescriptorSetLayout dslPrep_ = VK_NULL_HANDLE, dslUp_ = VK_NULL_HANDLE, dslRcas_ = VK_NULL_HANDLE;
+    VkPipelineLayout plPrep_ = VK_NULL_HANDLE, plUp_ = VK_NULL_HANDLE, plRcas_ = VK_NULL_HANDLE;
+    VkPipeline pipePrep_ = VK_NULL_HANDLE, pipeUp_ = VK_NULL_HANDLE, pipeRcas_ = VK_NULL_HANDLE;
+    VkDescriptorPool pool_ = VK_NULL_HANDLE;
+    Tex clean_{}, grad_{}, outBase_{}, outSharp_{};
+    VkDescriptorSet dsUp_ = VK_NULL_HANDLE, dsRcas_ = VK_NULL_HANDLE;
+    std::map<VkImage, SrcSets> srcSets_;
+
+    VkResult createView(VkImage img, VkFormat fm, VkImageView* out) {
+        VkImageViewCreateInfo vi{ VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, nullptr, 0, img, VK_IMAGE_VIEW_TYPE_2D, fm, {}, { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 } };
+        return f_->CreateImageView(dev_, &vi, nullptr, out);
+    }
+    VkResult createTex(Tex& t, const VkPhysicalDeviceMemoryProperties& mp, uint32_t w, uint32_t h, VkFormat fm, VkImageUsageFlags extra = 0) {
+        VkImageCreateInfo ci{ VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, nullptr, 0, VK_IMAGE_TYPE_2D, fm, { w, h, 1 }, 1, 1, VK_SAMPLE_COUNT_1_BIT,
+                              VK_IMAGE_TILING_OPTIMAL, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | extra };
+        FG_VK(f_->CreateImage(dev_, &ci, nullptr, &t.img));
+        VkMemoryRequirements mr; f_->GetImageMemoryRequirements(dev_, t.img, &mr);
+        VkMemoryAllocateInfo ai{ VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, mr.size, memoryType(mp, mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) };
+        FG_VK(f_->AllocateMemory(dev_, &ai, nullptr, &t.mem));
+        FG_VK(f_->BindImageMemory(dev_, t.img, t.mem, 0));
+        return createView(t.img, fm, &t.view);
+    }
+    void destroyTex(Tex& t) {
+        if (t.view) f_->DestroyImageView(dev_, t.view, nullptr);
+        if (t.img) f_->DestroyImage(dev_, t.img, nullptr);
+        if (t.mem) f_->FreeMemory(dev_, t.mem, nullptr);
+        t = {};
+    }
+    VkResult createPipeline(const uint32_t* code, size_t sizeBytes, VkPipelineLayout layout, VkPipeline* outPipe) {
+        VkShaderModuleCreateInfo mi{ VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0, sizeBytes, code };
+        VkShaderModule mod = VK_NULL_HANDLE; FG_VK(f_->CreateShaderModule(dev_, &mi, nullptr, &mod));
+        const VkSpecializationMapEntry se{ 0, 0, sizeof(hdr_) };
+        const VkSpecializationInfo spec{ 1, &se, sizeof(hdr_), &hdr_ };
+        VkComputePipelineCreateInfo pc{ VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO };
+        pc.stage = { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT, mod, "main", &spec };
+        pc.layout = layout;
+        VkResult r = f_->CreateComputePipelines(dev_, VK_NULL_HANDLE, 1, &pc, nullptr, outPipe);
+        f_->DestroyShaderModule(dev_, mod, nullptr);
+        return r;
+    }
+    VkResult getOrCreateSrcSets(VkImage src, SrcSets** outPtr) {
+        auto it = srcSets_.find(src);
+        if (it != srcSets_.end()) { *outPtr = &it->second; return VK_SUCCESS; }
+        SrcSets s{};
+        FG_VK(createView(src, fmt_, &s.srcView));
+        VkDescriptorSetAllocateInfo ai{ VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, pool_, 1, &dslPrep_ };
+        FG_VK(f_->AllocateDescriptorSets(dev_, &ai, &s.prep));
+        VkDescriptorImageInfo ii[3] = {
+            { VK_NULL_HANDLE, clean_.view, VK_IMAGE_LAYOUT_GENERAL },
+            { VK_NULL_HANDLE, grad_.view,  VK_IMAGE_LAYOUT_GENERAL },
+            { smp_,           s.srcView,   VK_IMAGE_LAYOUT_GENERAL }
+        };
+        VkWriteDescriptorSet w[3] = {
+            { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s.prep, 0, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &ii[0], nullptr, nullptr },
+            { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s.prep, 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &ii[1], nullptr, nullptr },
+            { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s.prep, 2, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &ii[2], nullptr, nullptr }
+        };
+        f_->UpdateDescriptorSets(dev_, 3, w, 0, nullptr);
+        *outPtr = &srcSets_.emplace(src, s).first->second;
+        return VK_SUCCESS;
+    }
+
+public:
+    ~EscalaAnime() { destroy(); }
+
+    VkResult init(const DevFns& fns, VkDevice dev, const VkPhysicalDeviceMemoryProperties& mp, VkFormat fmt,
+                  uint32_t inW, uint32_t inH, uint32_t outW, uint32_t outH, uint32_t hdr, bool hasFp16) {
+        destroy();
+        f_ = &fns; dev_ = dev; fmt_ = fmt; inW_ = inW; inH_ = inH; outW_ = outW; outH_ = outH; hdr_ = hdr;
+
+        VkSamplerCreateInfo si{ VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO };
+        si.magFilter = si.minFilter = VK_FILTER_LINEAR;
+        si.addressModeU = si.addressModeV = si.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        FG_VK(f_->CreateSampler(dev_, &si, nullptr, &smp_));
+
+        VkDescriptorSetLayoutBinding bPrep[3] = {
+            { 0, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr },
+            { 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr },
+            { 2, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr }
+        };
+        VkDescriptorSetLayoutCreateInfo lPrep{ VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 3, bPrep };
+        FG_VK(f_->CreateDescriptorSetLayout(dev_, &lPrep, nullptr, &dslPrep_));
+
+        VkDescriptorSetLayoutBinding bUp[3] = {
+            { 0, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr },
+            { 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr },
+            { 2, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr }
+        };
+        VkDescriptorSetLayoutCreateInfo lUp{ VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 3, bUp };
+        FG_VK(f_->CreateDescriptorSetLayout(dev_, &lUp, nullptr, &dslUp_));
+
+        VkDescriptorSetLayoutBinding bRcas[2] = {
+            { 0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr },
+            { 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr }
+        };
+        VkDescriptorSetLayoutCreateInfo lRcas{ VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 2, bRcas };
+        FG_VK(f_->CreateDescriptorSetLayout(dev_, &lRcas, nullptr, &dslRcas_));
+
+        auto makePL = [&](VkDescriptorSetLayout dsl, uint32_t bytes, VkPipelineLayout* outPL) {
+            VkPushConstantRange pr{ VK_SHADER_STAGE_COMPUTE_BIT, 0, bytes };
+            VkPipelineLayoutCreateInfo pi{ VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 1, &dsl, 1, &pr };
+            return f_->CreatePipelineLayout(dev_, &pi, nullptr, outPL);
+        };
+        FG_VK(makePL(dslPrep_, sizeof(PushConsts), &plPrep_));
+        FG_VK(makePL(dslUp_, sizeof(PushConsts), &plUp_));
+        FG_VK(makePL(dslRcas_, sizeof(RcasPC), &plRcas_));
+
+        const uint32_t maxSets = MAX_SOURCES + 2;
+        VkDescriptorPoolSize ps[2] = {
+            { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, maxSets * 2 + 2 },
+            { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, maxSets + 3 }
+        };
+        VkDescriptorPoolCreateInfo dpi{ VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0, maxSets, 2, ps };
+        FG_VK(f_->CreateDescriptorPool(dev_, &dpi, nullptr, &pool_));
+
+        FG_VK(createTex(clean_, mp, inW_, inH_, fmt_));
+        FG_VK(createTex(grad_, mp, inW_, inH_, VK_FORMAT_R16G16B16A16_SFLOAT));
+        FG_VK(createTex(outBase_, mp, outW_, outH_, fmt_, VK_IMAGE_USAGE_TRANSFER_SRC_BIT));
+        FG_VK(createTex(outSharp_, mp, outW_, outH_, fmt_, VK_IMAGE_USAGE_TRANSFER_SRC_BIT));
+
+        FG_VK(createPipeline(spv_anime_prep, sizeof spv_anime_prep, plPrep_, &pipePrep_));
+        FG_VK(createPipeline(spv_anime_up, sizeof spv_anime_up, plUp_, &pipeUp_));
+        if (!hasFp16 || createPipeline(spv_fgtemp_rcas_fp16, sizeof spv_fgtemp_rcas_fp16, plRcas_, &pipeRcas_) != VK_SUCCESS) {
+            FG_VK(createPipeline(spv_fgtemp_rcas_fp32, sizeof spv_fgtemp_rcas_fp32, plRcas_, &pipeRcas_));
+        }
+
+        VkDescriptorSetAllocateInfo aiUp{ VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, pool_, 1, &dslUp_ };
+        FG_VK(f_->AllocateDescriptorSets(dev_, &aiUp, &dsUp_));
+        VkDescriptorImageInfo iiUp[3] = {
+            { VK_NULL_HANDLE, outBase_.view, VK_IMAGE_LAYOUT_GENERAL },
+            { smp_,           clean_.view,   VK_IMAGE_LAYOUT_GENERAL },
+            { smp_,           grad_.view,    VK_IMAGE_LAYOUT_GENERAL }
+        };
+        VkWriteDescriptorSet wUp[3] = {
+            { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsUp_, 0, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &iiUp[0], nullptr, nullptr },
+            { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsUp_, 1, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &iiUp[1], nullptr, nullptr },
+            { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsUp_, 2, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &iiUp[2], nullptr, nullptr }
+        };
+        f_->UpdateDescriptorSets(dev_, 3, wUp, 0, nullptr);
+
+        VkDescriptorSetAllocateInfo aiRcas{ VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, pool_, 1, &dslRcas_ };
+        FG_VK(f_->AllocateDescriptorSets(dev_, &aiRcas, &dsRcas_));
+        VkDescriptorImageInfo iiRcas[2] = {
+            { smp_,           outBase_.view,  VK_IMAGE_LAYOUT_GENERAL },
+            { VK_NULL_HANDLE, outSharp_.view, VK_IMAGE_LAYOUT_GENERAL }
+        };
+        VkWriteDescriptorSet wRcas[2] = {
+            { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsRcas_, 0, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &iiRcas[0], nullptr, nullptr },
+            { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsRcas_, 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &iiRcas[1], nullptr, nullptr }
+        };
+        f_->UpdateDescriptorSets(dev_, 2, wRcas, 0, nullptr);
+        return VK_SUCCESS;
+    }
+
+    void prepare(VkCommandBuffer cmd) {
+        transition(*f_, cmd, clean_.img, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
+        transition(*f_, cmd, grad_.img, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
+        transition(*f_, cmd, outBase_.img, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
+        transition(*f_, cmd, outSharp_.img, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
+    }
+
+    VkResult record(VkCommandBuffer cmd, VkImage src, VkImage* outHighRes, float sharpen) {
+        SrcSets* ss = nullptr;
+        FG_VK(getOrCreateSrcSets(src, &ss));
+        const float s = std::clamp(sharpen, 0.0f, 1.0f);
+        const bool doSharp = s > 0.01f;
+        PushConsts pc{ inW_, inH_, outW_, outH_, s, 0.0f };
+
+        barrier(*f_, cmd);
+        f_->CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipePrep_);
+        f_->CmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, plPrep_, 0, 1, &ss->prep, 0, nullptr);
+        f_->CmdPushConstants(cmd, plPrep_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc, &pc);
+        f_->CmdDispatch(cmd, (inW_ + 7u) / 8u, (inH_ + 7u) / 8u, 1);
+        computeBarrier(*f_, cmd, false, false);
+
+        f_->CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeUp_);
+        f_->CmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, plUp_, 0, 1, &dsUp_, 0, nullptr);
+        f_->CmdPushConstants(cmd, plUp_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc, &pc);
+        f_->CmdDispatch(cmd, (outW_ + 7u) / 8u, (outH_ + 7u) / 8u, 1);
+        computeBarrier(*f_, cmd, false, !doSharp);
+
+        if (doSharp) {
+            RcasPC rpc{ float(outW_), float(outH_), s, 0.0f };
+            f_->CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeRcas_);
+            f_->CmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, plRcas_, 0, 1, &dsRcas_, 0, nullptr);
+            f_->CmdPushConstants(cmd, plRcas_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof rpc, &rpc);
+            f_->CmdDispatch(cmd, (outW_ + 7u) / 8u, (outH_ + 7u) / 8u, 1);
+            computeBarrier(*f_, cmd, false, true);
+            *outHighRes = outSharp_.img;
+        } else {
+            *outHighRes = outBase_.img;
+        }
+        return VK_SUCCESS;
+    }
+
+    void destroy() {
+        if (!dev_ || !f_) return;
+        for (auto& kv : srcSets_) if (kv.second.srcView) f_->DestroyImageView(dev_, kv.second.srcView, nullptr);
+        srcSets_.clear();
+        auto killP = [&](VkPipeline& p) { if (p) { f_->DestroyPipeline(dev_, p, nullptr); p = VK_NULL_HANDLE; } };
+        auto killPL = [&](VkPipelineLayout& p) { if (p) { f_->DestroyPipelineLayout(dev_, p, nullptr); p = VK_NULL_HANDLE; } };
+        auto killDSL = [&](VkDescriptorSetLayout& d) { if (d) { f_->DestroyDescriptorSetLayout(dev_, d, nullptr); d = VK_NULL_HANDLE; } };
+        killP(pipePrep_); killP(pipeUp_); killP(pipeRcas_);
+        killPL(plPrep_); killPL(plUp_); killPL(plRcas_);
+        killDSL(dslPrep_); killDSL(dslUp_); killDSL(dslRcas_);
+        destroyTex(clean_); destroyTex(grad_); destroyTex(outBase_); destroyTex(outSharp_);
+        if (pool_) { f_->DestroyDescriptorPool(dev_, pool_, nullptr); pool_ = VK_NULL_HANDLE; }
+        if (smp_) { f_->DestroySampler(dev_, smp_, nullptr); smp_ = VK_NULL_HANDLE; }
+        dsUp_ = dsRcas_ = VK_NULL_HANDLE;
+        dev_ = VK_NULL_HANDLE; f_ = nullptr;
+    }
+};
+
 class Escala {
-    int mode_ = 1; // 1 = FSR 1, 2 = FGNet v2, 3 = FGHíbrido (FGNet v2 + FGTemp)
+    int mode_ = 1; // 1 = FSR 1, 2 = FGNet v2, 3 = FGHíbrido (FGNet v2 + FGTemp), 5 = Anime (2D/cel-shading)
     EscalaFsr1 fsr1_;
     EscalaFGNet fgnet_;
     EscalaFGTemp fgtemp_;
+    EscalaAnime anime_;
 
 public:
     VkResult init(const DevFns& fns, VkDevice d, const VkPhysicalDeviceMemoryProperties& mp, VkFormat format,
                   int mode, uint32_t w, uint32_t h, uint32_t ow, uint32_t oh,
                   uint32_t lumaW, uint32_t lumaH, uint32_t hdr = 0, bool hasFp16 = true) {
-        mode_ = std::clamp(mode, 1, 3);
+        fsr1_.destroy();
+        fgnet_.destroy();
+        fgtemp_.destroy();
+        anime_.destroy();
+        mode_ = (mode == 1 || mode == 2 || mode == 3 || mode == 5) ? mode : 1;
         if (mode_ == 1) return fsr1_.init(fns, d, mp, format, w, h, ow, oh, hdr);
         if (mode_ == 2) return fgnet_.init(fns, d, mp, format, w, h, ow, oh, hdr, hasFp16, true);
+        if (mode_ == 5) return anime_.init(fns, d, mp, format, w, h, ow, oh, hdr, hasFp16);
         // Modo 3 (Híbrido): omite outSharp_ en FGNet y spatial_ en FGTemp (~30 MB menos en 1440p).
         // FGTemp::applyRcas sirve tanto para el cuadro real acumulado como para los cuadros interpolados.
         FG_VK(fgnet_.init(fns, d, mp, format, w, h, ow, oh, hdr, hasFp16, false));
@@ -651,6 +883,7 @@ public:
 
     void prepare(VkCommandBuffer c) {
         if (mode_ == 1) fsr1_.prepare(c);
+        else if (mode_ == 5) anime_.prepare(c);
         else { fgnet_.prepare(c); if (mode_ == 3) fgtemp_.prepare(c); }
     }
 
@@ -661,6 +894,7 @@ public:
     VkResult record(VkCommandBuffer c, VkImage src, bool isReal, VkImage flowFwd, VkImage flowBwd, VkImage hudMask, VkImage* result, float sharpen) {
         if (mode_ == 1) return fsr1_.record(c, src, result, sharpen);
         if (mode_ == 2) return fgnet_.record(c, src, result, sharpen);
+        if (mode_ == 5) return anime_.record(c, src, result, sharpen);
         VkImage cnnOut = VK_NULL_HANDLE;
         FG_VK(fgnet_.record(c, src, &cnnOut, 0.0f));
         if (isReal && flowFwd && flowBwd) {

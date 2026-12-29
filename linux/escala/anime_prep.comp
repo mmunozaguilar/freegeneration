@@ -1,0 +1,82 @@
+// MIT License - FreeGeneration 2D / Anime Upscaler (Pass 1: Edge-guided Prep & Sobel Gradient)
+// 100% original MIT implementation. Supports SDR (HDR=0), HDR10 PQ (HDR=1), and scRGB linear (HDR=2).
+#version 460
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(constant_id = 0) const uint HDR = 0u; // 0 = SDR, 1 = HDR10 (PQ), 2 = scRGB (lineal, 1 = 80 nits)
+
+layout(push_constant) uniform PC {
+    uint  inW;
+    uint  inH;
+    uint  outW;
+    uint  outH;
+    float sharpen;
+    float pad0;
+} pc;
+
+layout(set = 0, binding = 0) uniform writeonly image2D dstClean;
+layout(set = 0, binding = 1) uniform writeonly image2D dstGrad;
+layout(set = 0, binding = 2) uniform sampler2D src;
+
+const float PQ = 1.72;
+
+vec3 encL(vec3 c) {
+    if (HDR == 1u) return c * PQ;
+    if (HDR == 2u) return uintBitsToFloat(floatBitsToUint(sqrt(min(abs(c), vec3(125.0)) * (80.0 / 203.0))) | (floatBitsToUint(c) & 0x80000000u));
+    return c;
+}
+
+vec3 decL(vec3 c) {
+    if (HDR == 1u) return c / PQ;
+    if (HDR == 2u) return c * abs(c) * (203.0 / 80.0);
+    return c;
+}
+
+float lumaP(vec3 c) {
+    vec3 w = (HDR == 1u) ? vec3(0.2627, 0.6780, 0.0593) : vec3(0.2126, 0.7152, 0.0722);
+    return dot(c, w);
+}
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= int(pc.inW) || p.y >= int(pc.inH)) return;
+    ivec2 lim = ivec2(int(pc.inW) - 1, int(pc.inH) - 1);
+
+    vec3 c[9];
+    float y[9];
+    int idx = 0;
+    for (int dy = -1; dy <= 1; dy++) {
+        for (int dx = -1; dx <= 1; dx++) {
+            vec3 s = encL(texelFetch(src, clamp(p + ivec2(dx, dy), ivec2(0), lim), 0).rgb);
+            c[idx] = s;
+            y[idx] = lumaP(s);
+            idx++;
+        }
+    }
+
+    // Sobel 3x3 gradients scaled by 0.25 so a 0..1 step produces mag ~ 1.0.
+    float gx = ((y[2] + 2.0 * y[5] + y[8]) - (y[0] + 2.0 * y[3] + y[6])) * 0.25;
+    float gy = ((y[6] + 2.0 * y[7] + y[8]) - (y[0] + 2.0 * y[1] + y[2])) * 0.25;
+    float mag = length(vec2(gx, gy));
+
+    // Light edge-guided 3x3 bilateral filter: smooths flat cel-shading banding/compression
+    // while leaving ink lines and high-contrast edges untouched.
+    const float spatialW[9] = float[9](1.0, 2.0, 1.0, 2.0, 4.0, 2.0, 1.0, 2.0, 1.0);
+    const float invTwoSigma2 = 1.0 / (2.0 * 0.028 * 0.028);
+    vec3 center = c[4];
+    vec3 acc = vec3(0.0);
+    float wSum = 0.0;
+    for (int i = 0; i < 9; i++) {
+        vec3 d = c[i] - center;
+        float w = spatialW[i] * exp(-dot(d, d) * invTwoSigma2);
+        acc += c[i] * w;
+        wSum += w;
+    }
+    vec3 filt = acc / max(wSum, 1e-5);
+    float flatWeight = (1.0 - smoothstep(0.035, 0.14, mag)) * 0.50;
+    vec3 clean = decL(mix(center, filt, flatWeight));
+    if (HDR == 0u) clean = clamp(clean, 0.0, 1.0);
+
+    imageStore(dstClean, p, vec4(clean, 1.0));
+    imageStore(dstGrad, p, vec4(y[4], gx, gy, mag));
+}

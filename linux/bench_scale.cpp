@@ -49,7 +49,7 @@ static double meanOf(const std::vector<double>& v) {
 
 int main(int argc, char** argv) {
     if (argc < 8) {
-        fprintf(stderr, "usage: %s <inW> <inH> <outW> <outH> <frames> <in.rgba> <out.rgba> [--sharp 0.5] --mode 1|2|3 [--device substring]\n", argv[0]);
+        fprintf(stderr, "usage: %s <inW> <inH> <outW> <outH> <frames> <in.rgba> <out.rgba> [--sharp 0.5] --mode 1|2|3|5 [--device substring]\n", argv[0]);
         return 1;
     }
 
@@ -79,7 +79,7 @@ int main(int argc, char** argv) {
         else { fprintf(stderr, "unknown option: %s\n", a.c_str()); return 1; }
     }
 
-    if (inW < 64 || inH < 64 || outW < 64 || outH < 64 || frames <= 4 || mode < 1 || mode > 3) die("invalid dimensions or frames");
+    if (inW < 64 || inH < 64 || outW < 64 || outH < 64 || frames <= 4 || (mode != 1 && mode != 2 && mode != 3 && mode != 5)) die("invalid dimensions or frames");
     sharp = std::clamp(sharp, 0.0f, 1.0f);
 
     FILE* fin = std::fopen(inPath, "rb");
