@@ -75,7 +75,9 @@ enum CtrlId {
     IDC_EXTRAP_CHK     = 2020,
     IDC_SHARP_SLIDER   = 2021,
     IDC_SHARP_VAL      = 2022,
-    IDC_GPU_COMBO      = 2023
+    IDC_GPU_COMBO      = 2023,
+    IDC_ASPECT_COMBO   = 2024,
+    IDC_VIDEO_CHK      = 2025
 };
 
 // Firmas de freegeneration.dll cargada dinámicamente
@@ -103,6 +105,10 @@ struct DllApi {
     FnSetInt      SetTargetFps = nullptr;
     FnSetInt      SetSmooth = nullptr;
     FnSetInt      SetScale = nullptr;
+    FnSetInt      SetAspect = nullptr;
+    FnGetInt      fgGetAspect = nullptr;
+    FnSetInt      SetVideo = nullptr;
+    FnGetInt      fgGetVideo = nullptr;
     FnSetText     SetGpu = nullptr;
     FnSetInt      SetPaused = nullptr;
     FnSetInt      fgSetLowLatency = nullptr;
@@ -145,6 +151,10 @@ struct DllApi {
         bind("SetTargetFps", SetTargetFps);
         bind("SetSmooth", SetSmooth);
         bind("SetScale", SetScale);
+        bind("SetAspect", SetAspect);
+        bind("fgGetAspect", fgGetAspect);
+        bind("SetVideo", SetVideo);
+        bind("fgGetVideo", fgGetVideo);
         bind("SetGpu", SetGpu);
         bind("SetPaused", SetPaused);
         bind("fgSetLowLatency", fgSetLowLatency);
@@ -179,7 +189,9 @@ struct ProfileSettings {
     float ui = 0.50f;   // 0.0..1.0
     int perf = 0;       // 0/1
     int smooth = 0;     // 0/1
-    int scale = 0;      // 0=no, 1=rapido, 2=calidad (FGNet), 3=hibrido (FGNet+FGTemp), 4=entero (pixel art)
+    int scale = 0;      // 0=no, 1=rapido, 2=calidad (FGNet), 3=hibrido (FGNet+FGTemp), 4=entero (pixel art), 5=anime (2D/cel)
+    int aspect = 0;     // 0=mantener, 1=llenar, 2=estirar (FG_ASPECT)
+    int video = 0;      // 0/1 (FG_VIDEO)
     int lowLatency = 0; // 0/1 (FG_LOW_LATENCY)
     int extrapolate = 0;// 0/1 (FG_EXTRAPOLATE)
     float sharpen = 0.0f;// 0.0..1.0 (FG_SHARPEN)
@@ -256,7 +268,9 @@ static HWND g_chkPerf = nullptr;
 static HWND g_chkSmooth = nullptr;
 static HWND g_chkLowLat = nullptr;
 static HWND g_chkExtrap = nullptr;
+static HWND g_chkVideo = nullptr;
 static HWND g_cbScale = nullptr;
+static HWND g_cbAspect = nullptr;
 static HWND g_cbGpu = nullptr;
 static HWND g_chkAutoProf = nullptr;
 static HWND g_chkAutoGlob = nullptr;
@@ -354,7 +368,9 @@ static ProfileSettings readProfileSettings(const std::wstring& path, const wchar
     s.targetFps = std::clamp((int)GetPrivateProfileIntW(section, L"FG_TARGET_FPS", def.targetFps, path.c_str()), 0, 1000);
     s.perf = GetPrivateProfileIntW(section, L"FG_PERFORMANCE", def.perf, path.c_str()) ? 1 : 0;
     s.smooth = GetPrivateProfileIntW(section, L"FG_SMOOTH", def.smooth, path.c_str()) ? 1 : 0;
-    s.scale = std::clamp((int)GetPrivateProfileIntW(section, L"FG_SCALE", def.scale, path.c_str()), 0, 4);
+    s.scale = std::clamp((int)GetPrivateProfileIntW(section, L"FG_SCALE", def.scale, path.c_str()), 0, 5);
+    s.aspect = std::clamp((int)GetPrivateProfileIntW(section, L"FG_ASPECT", def.aspect, path.c_str()), 0, 2);
+    s.video = GetPrivateProfileIntW(section, L"FG_VIDEO", def.video, path.c_str()) ? 1 : 0;
     s.lowLatency = GetPrivateProfileIntW(section, L"FG_LOW_LATENCY", def.lowLatency, path.c_str()) ? 1 : 0;
     s.extrapolate = GetPrivateProfileIntW(section, L"FG_EXTRAPOLATE", def.extrapolate, path.c_str()) ? 1 : 0;
 
@@ -403,7 +419,9 @@ static void writeProfileSettings(const std::wstring& path, const wchar_t* sectio
     writeFloat(L"FG_SHARPEN", s.sharpen);
     writeInt(L"FG_PERFORMANCE", s.perf);
     writeInt(L"FG_SMOOTH", s.smooth);
-    writeInt(L"FG_SCALE", s.scale);
+    writeInt(L"FG_SCALE", std::clamp(s.scale, 0, 5));
+    writeInt(L"FG_ASPECT", std::clamp(s.aspect, 0, 2));
+    writeInt(L"FG_VIDEO", s.video ? 1 : 0);
     writeInt(L"FG_LOW_LATENCY", s.lowLatency);
     writeInt(L"FG_EXTRAPOLATE", s.extrapolate);
     WritePrivateProfileStringW(section, L"FG_GPU", s.gpu.empty() ? L"auto" : s.gpu.c_str(), path.c_str());
@@ -572,7 +590,14 @@ static ProfileSettings& currentSettingsRef() {
 
 static void applySettingsToDll(const ProfileSettings& s) {
     const std::wstring gpu = s.gpu.empty() ? L"auto" : s.gpu;
+    const int scale = std::clamp(s.scale, 0, 5);
+    const int aspect = std::clamp(s.aspect, 0, 2);
+    const int video = s.video ? 1 : 0;
+    wchar_t aspectBuf[16]{};
+    swprintf_s(aspectBuf, L"%d", aspect);
     SetEnvironmentVariableW(L"FG_GPU", gpu.c_str());
+    SetEnvironmentVariableW(L"FG_ASPECT", aspectBuf);
+    SetEnvironmentVariableW(L"FG_VIDEO", video ? L"1" : L"0");
     if (!g_dll.mod) return;
     if (g_dll.SetMultiplier)  g_dll.SetMultiplier(s.mult);
     if (g_dll.SetAdaptive)    g_dll.SetAdaptive(s.adaptive);
@@ -581,7 +606,9 @@ static void applySettingsToDll(const ProfileSettings& s) {
     if (g_dll.SetUiThreshold) g_dll.SetUiThreshold(s.ui);
     if (g_dll.SetPerformance)   g_dll.SetPerformance(s.perf);
     if (g_dll.SetSmooth)        g_dll.SetSmooth(s.extrapolate ? 0 : s.smooth);
-    if (g_dll.SetScale)         g_dll.SetScale(s.scale);
+    if (g_dll.SetScale)         g_dll.SetScale(scale);
+    if (g_dll.SetAspect)        g_dll.SetAspect(aspect);
+    if (g_dll.SetVideo)         g_dll.SetVideo(video);
     if (g_dll.SetGpu)           g_dll.SetGpu(gpu.c_str());
     if (g_dll.fgSetLowLatency)  g_dll.fgSetLowLatency(s.lowLatency);
     if (g_dll.fgSetExtrapolate) g_dll.fgSetExtrapolate(s.extrapolate);
@@ -872,7 +899,9 @@ static void syncConfigFromDll() {
     next.ui = std::clamp(ui, 0.0f, 1.0f);
     next.perf = perf ? 1 : 0;
     next.smooth = smooth ? 1 : 0;
-    next.scale = std::clamp(scale, 0, 4);
+    next.scale = std::clamp(scale, 0, 5);
+    next.aspect = g_dll.fgGetAspect ? std::clamp(g_dll.fgGetAspect(), 0, 2) : cur.aspect;
+    next.video = g_dll.fgGetVideo ? (g_dll.fgGetVideo() ? 1 : 0) : cur.video;
     next.lowLatency = g_dll.fgGetLowLatency ? (g_dll.fgGetLowLatency() ? 1 : 0) : cur.lowLatency;
     next.extrapolate = g_dll.fgGetExtrapolate ? (g_dll.fgGetExtrapolate() ? 1 : 0) : cur.extrapolate;
     next.sharpen = g_dll.fgGetSharpen ? std::clamp(g_dll.fgGetSharpen(), 0.0f, 1.0f) : cur.sharpen;
@@ -889,6 +918,8 @@ static void syncConfigFromDll() {
         cur.perf != next.perf ||
         (cur.extrapolate ? 0 : cur.smooth) != next.smooth ||
         cur.scale != next.scale ||
+        cur.aspect != next.aspect ||
+        cur.video != next.video ||
         cur.lowLatency != next.lowLatency ||
         cur.extrapolate != next.extrapolate;
 
@@ -1115,7 +1146,10 @@ static void syncControlsFromConfig() {
         : L"Suavizar ritmo de salida (FG_Smooth)");
     SendMessageW(g_chkLowLat, BM_SETCHECK, s.lowLatency ? BST_CHECKED : BST_UNCHECKED, 0);
     SendMessageW(g_chkExtrap, BM_SETCHECK, extrapOn ? BST_CHECKED : BST_UNCHECKED, 0);
-    SendMessageW(g_cbScale, CB_SETCURSEL, std::clamp(s.scale, 0, 4), 0);
+    SendMessageW(g_chkVideo, BM_SETCHECK, s.video ? BST_CHECKED : BST_UNCHECKED, 0);
+    SendMessageW(g_cbScale, CB_SETCURSEL, std::clamp(s.scale, 0, 5), 0);
+    SendMessageW(g_cbAspect, CB_SETCURSEL, std::clamp(s.aspect, 0, 2), 0);
+    EnableWindow(g_cbAspect, s.scale > 0 ? TRUE : FALSE);
     rebuildGpuComboForValue(s.gpu);
 
     if (isProfile) {
@@ -1167,6 +1201,7 @@ static void readControlsToConfig() {
     s.perf = (SendMessageW(g_chkPerf, BM_GETCHECK, 0, 0) == BST_CHECKED) ? 1 : 0;
     s.lowLatency = (SendMessageW(g_chkLowLat, BM_GETCHECK, 0, 0) == BST_CHECKED) ? 1 : 0;
     s.extrapolate = (SendMessageW(g_chkExtrap, BM_GETCHECK, 0, 0) == BST_CHECKED) ? 1 : 0;
+    s.video = (SendMessageW(g_chkVideo, BM_GETCHECK, 0, 0) == BST_CHECKED) ? 1 : 0;
     if (s.extrapolate) {
         s.smooth = 0;
         g_updatingUi = true;
@@ -1179,7 +1214,9 @@ static void readControlsToConfig() {
         EnableWindow(g_chkSmooth, TRUE);
         SetWindowTextW(g_chkSmooth, L"Suavizar ritmo de salida (FG_Smooth)");
     }
-    s.scale = std::clamp((int)SendMessageW(g_cbScale, CB_GETCURSEL, 0, 0), 0, 4);
+    s.scale = std::clamp((int)SendMessageW(g_cbScale, CB_GETCURSEL, 0, 0), 0, 5);
+    s.aspect = std::clamp((int)SendMessageW(g_cbAspect, CB_GETCURSEL, 0, 0), 0, 2);
+    EnableWindow(g_cbAspect, s.scale > 0 ? TRUE : FALSE);
     int gIdx = (int)SendMessageW(g_cbGpu, CB_GETCURSEL, 0, 0);
     if (gIdx >= 0 && static_cast<size_t>(gIdx) < g_gpuComboValues.size()) {
         s.gpu = g_gpuComboValues[static_cast<size_t>(gIdx)];
@@ -1594,12 +1631,20 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
         y += 30;
         addCtrl(L"STATIC", L"Escalado:", SS_LEFT, 0, 16, y + 3, 130, 18, 0);
-        g_cbScale = addCtrl(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP, 0, 156, y, 228, 160, IDC_SCALE_COMBO);
+        g_cbScale = addCtrl(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP, 0, 156, y, 228, 180, IDC_SCALE_COMBO);
         SendMessageW(g_cbScale, CB_ADDSTRING, 0, (LPARAM)L"No (tamaño nativo)");
         SendMessageW(g_cbScale, CB_ADDSTRING, 0, (LPARAM)L"Rápido (Lanczos3 + RCAS)");
         SendMessageW(g_cbScale, CB_ADDSTRING, 0, (LPARAM)L"Calidad (FGNet v2)");
         SendMessageW(g_cbScale, CB_ADDSTRING, 0, (LPARAM)L"Híbrido (FGNet v2 + temporal)");
         SendMessageW(g_cbScale, CB_ADDSTRING, 0, (LPARAM)L"Entero (pixel art)");
+        SendMessageW(g_cbScale, CB_ADDSTRING, 0, (LPARAM)L"Anime (2D / cel-shading)");
+
+        y += 30;
+        addCtrl(L"STATIC", L"Relación de aspecto:", SS_LEFT, 0, 16, y + 3, 130, 18, 0);
+        g_cbAspect = addCtrl(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP, 0, 156, y, 228, 120, IDC_ASPECT_COMBO);
+        SendMessageW(g_cbAspect, CB_ADDSTRING, 0, (LPARAM)L"Mantener (barras)");
+        SendMessageW(g_cbAspect, CB_ADDSTRING, 0, (LPARAM)L"Llenar (recortar)");
+        SendMessageW(g_cbAspect, CB_ADDSTRING, 0, (LPARAM)L"Estirar");
 
         y += 30;
         addCtrl(L"STATIC", L"GPU (FG_GPU):", SS_LEFT, 0, 16, y + 3, 130, 18, 0);
@@ -1613,6 +1658,8 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         g_chkLowLat = addCtrl(L"BUTTON", L"Baja latencia (VRR) (FG_LOW_LATENCY)", BS_AUTOCHECKBOX | WS_TABSTOP, 0, 16, y, 368, 20, IDC_LOWLAT_CHK);
         y += 24;
         g_chkExtrap = addCtrl(L"BUTTON", L"Extrapolar (exp.) — latencia mínima, más artefactos", BS_AUTOCHECKBOX | WS_TABSTOP, 0, 16, y, 368, 20, IDC_EXTRAP_CHK);
+        y += 24;
+        g_chkVideo = addCtrl(L"BUTTON", L"Modo vídeo 24 fps (FG_VIDEO)", BS_AUTOCHECKBOX | WS_TABSTOP, 0, 16, y, 368, 20, IDC_VIDEO_CHK);
         y += 24;
         g_chkAutoProf = addCtrl(L"BUTTON", L"Auto-activar este perfil al enfocar el juego", BS_AUTOCHECKBOX | WS_TABSTOP, 0, 16, y, 368, 20, IDC_AUTO_PROF_CHK);
 
@@ -1695,6 +1742,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case IDC_MULT_COMBO:
         case IDC_ADAPT_COMBO:
         case IDC_SCALE_COMBO:
+        case IDC_ASPECT_COMBO:
         case IDC_GPU_COMBO:
             if (code == CBN_SELCHANGE) readControlsToConfig();
             return 0;
@@ -1705,6 +1753,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case IDC_SMOOTH_CHK:
         case IDC_LOWLAT_CHK:
         case IDC_EXTRAP_CHK:
+        case IDC_VIDEO_CHK:
         case IDC_AUTO_PROF_CHK:
         case IDC_AUTO_GLOB_CHK:
         case IDC_HIDE_CHK:
@@ -1796,7 +1845,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nShow) {
     if (hdc) ReleaseDC(nullptr, hdc);
 
     DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
-    RECT rc{ 0, 0, S(400), S(602) };
+    RECT rc{ 0, 0, S(400), S(656) };
     AdjustWindowRectEx(&rc, style, FALSE, 0);
 
     HWND hwnd = CreateWindowExW(0, wc.lpszClassName, L"freegeneration", style,

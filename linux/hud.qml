@@ -598,6 +598,12 @@ Window {
                         text: "Extrapolación (experimental)"
                         note: "El menor retraso; más fallos en bordes y giros rápidos"
                     }
+                    HudSwitch {
+                        objectName: "videoSwitch"
+                        key: "FG_VIDEO"
+                        text: "Modo vídeo / anime 24 fps"
+                        note: "Ritmo constante para 24/25/30 fps"
+                    }
                 }
 
                 HudSwitch { key: "FG_FREESYNC"; inverted: true; enabled: !win.p.FG_INSIDE; opacity: enabled ? 1 : 0.5; text: "Apagar FreeSync al interpolar"; note: "Solo por fuera" }
@@ -641,7 +647,7 @@ Window {
                         columns: 3
                         spacing: 5
                         Repeater {
-                            model: ["No", "Rápido", "FGNet", "Híbrido", "Entero"]
+                            model: ["No", "Rápido", "FGNet", "Híbrido", "Entero", "Anime"]
                             Chip {
                                 required property int index
                                 required property string modelData
@@ -653,6 +659,44 @@ Window {
                             }
                         }
                     }
+                }
+
+                // Relación de aspecto
+                Column {
+                    id: aspectSection
+                    objectName: "aspectSection"
+                    width: parent.width
+                    spacing: 5
+                    enabled: !win.p.FG_INSIDE && (win.p.FG_SCALE ?? 0) > 0
+                    opacity: enabled ? 1 : 0.5
+                    Text { text: "Relación de aspecto"; color: win.soft; font.pixelSize: 11; font.weight: Font.DemiBold }
+                    Row {
+                        id: aspectRow
+                        objectName: "aspectRow"
+                        width: parent.width
+                        spacing: 5
+                        Repeater {
+                            model: ["Mantener", "Llenar", "Estirar"]
+                            Chip {
+                                required property int index
+                                required property string modelData
+                                width: Math.floor((aspectRow.width - 10) / 3)
+                                text: modelData
+                                of: "FG_ASPECT:" + index
+                                active: (win.p.FG_ASPECT ?? 0) === index
+                                onClicked: backend.set("FG_ASPECT", index)
+                            }
+                        }
+                    }
+                }
+
+                HudSwitch {
+                    objectName: "cursorScaleSwitch"
+                    key: "FG_CURSOR_SCALE"
+                    enabled: !win.p.FG_INSIDE && (win.p.FG_SCALE ?? 0) > 0
+                    opacity: enabled ? 1 : 0.5
+                    text: "Cursor escalado"
+                    note: "Escala el puntero con FG_Scale"
                 }
 
                 }
@@ -691,6 +735,53 @@ Window {
                     wrapMode: Text.Wrap
                     maximumLineCount: 2
                     elide: Text.ElideRight
+                }
+
+                // Indicador compacto de auto-vigía (siempre accesible)
+                AbstractButton {
+                    id: vigiaBtn
+                    objectName: "vigiaIndicator"
+                    width: parent.width
+                    height: 28
+                    focusPolicy: Qt.TabFocus
+                    onClicked: backend.toggleVigia()
+                    Tip { of: "vigia" }
+                    Accessible.name: "Auto-vigía: " + (backend.vigiaRunning ? "Activo" : "Inactivo")
+                    Accessible.description: tips["vigia"] ?? ""
+                    background: Rectangle {
+                        radius: 6
+                        color: vigiaBtn.hovered || vigiaBtn.down ? Qt.lighter(win.raised, 1.2) : Qt.rgba(win.raised.r, win.raised.g, win.raised.b, 0.75)
+                        border.width: vigiaBtn.visualFocus ? 2 : 1
+                        border.color: vigiaBtn.visualFocus ? win.ink : (backend.vigiaRunning ? win.accent : Qt.rgba(win.line.r, win.line.g, win.line.b, 0.5))
+                    }
+                    contentItem: Item {
+                        Row {
+                            anchors.left: parent.left
+                            anchors.leftMargin: 8
+                            anchors.verticalCenter: parent.verticalCenter
+                            spacing: 6
+                            Rectangle {
+                                width: 7; height: 7; radius: 3.5
+                                anchors.verticalCenter: parent.verticalCenter
+                                color: backend.vigiaRunning ? win.accent : win.soft
+                            }
+                            Text {
+                                text: "Auto-vigía"
+                                color: win.ink
+                                font.pixelSize: 12
+                                font.weight: Font.DemiBold
+                            }
+                        }
+                        Text {
+                            anchors.right: parent.right
+                            anchors.rightMargin: 8
+                            anchors.verticalCenter: parent.verticalCenter
+                            text: backend.vigiaRunning ? "Activo" : "Inactivo"
+                            color: backend.vigiaRunning ? win.accent : win.soft
+                            font.pixelSize: 11
+                            font.weight: Font.Bold
+                        }
+                    }
                 }
 
                 // Separador inferior

@@ -53,6 +53,13 @@ TIPS = {
     "FG_SCALE:2": "Agranda la imagen con FGNet, una red neuronal propia FP16 (MIT): más nítida en movimiento y texto/HUD. El juego debe ir sin bordes y a menos resolución que la pantalla. Solo por fuera.",
     "FG_SCALE:3": "Agranda la imagen con modo Híbrido (FGNet + acumulación temporal reutilizando el flujo óptico y la máscara de HUD): máxima nitidez y menor parpadeo/ghosting. El juego debe ir sin bordes y a menos resolución que la pantalla. Solo por fuera.",
     "FG_SCALE:4": "Escalado entero (Integer Scaling): agranda la imagen por múltiplos enteros exactos (2x, 3x…) sin difuminar píxeles. Ideal para pixel art y juegos retro, con 0 coste extra de shader. Solo por fuera.",
+    "FG_SCALE:5": "Escalado Anime (2D / cel-shading): realza líneas y rellenos planos sin emborronar ni crear halos. Ideal para anime, juegos 2D y cel-shading. Solo por fuera.",
+    "FG_ASPECT:0": "Mantiene la relación de aspecto original añadiendo bandas negras si hace falta. Solo por fuera con escalado activo.",
+    "FG_ASPECT:1": "Llena toda la pantalla manteniendo la proporción y recortando el sobrante. Solo por fuera con escalado activo.",
+    "FG_ASPECT:2": "Estira la imagen hasta ocupar toda la pantalla sin bandas negras ni recorte. Solo por fuera con escalado activo.",
+    "FG_VIDEO": "Modo vídeo / anime 24 fps: prioriza un ritmo constante y suave para películas, series o anime a 23,976/24/25/30 fps (estilo SVP).",
+    "FG_CURSOR_SCALE": "Captura y escala el cursor del ratón junto con la imagen al usar FG_Scale, evitando que el puntero quede desfasado. Solo por fuera.",
+    "vigia": "Auto-vigía (freegeneration vigia): detecta en segundo plano juegos con perfil guardado y activa el modo externo automáticamente sin modificar Steam.",
     "FG_GPU": "Elige qué GPU calcula los cuadros por fuera (Dual-GPU offload). Automática usa la GPU principal; Secundaria o Integrada descargan la GPU del juego. Vale al volver a abrir el juego. Solo por fuera.",
     "FG_GPU:inside": "Deshabilitado con «Dentro del juego»: en modo interno siempre interpola la misma GPU del juego. Desactive «Dentro del juego» para elegir otra GPU.",
     "FG_FREESYNC": "Apaga FreeSync en la pantalla mientras se generan cuadros y lo devuelve al acabar. Pruébelo si la pantalla parpadea. Vale desde la próxima vez que se encienda. Solo por fuera.",
@@ -300,6 +307,18 @@ def freesync():
     return 0 if (CACHE / "freesync").exists() else 1
 
 
+def vigia_running():
+    """Comprueba si «freegeneration vigia» sigue vivo según CACHE/vigia.pid."""
+    try:
+        pid = int((CACHE / "vigia.pid").read_text().strip())
+        if pid <= 1:
+            return False
+        os.kill(pid, 0)
+        return True
+    except (OSError, ValueError):
+        return False
+
+
 def normalize_gpu(value):
     """Normaliza FG_GPU sin saltos de línea; vacío vuelve a «auto»."""
     s = re.sub(r"[\r\n]+", "", str(value if value is not None else "")).strip()
@@ -525,6 +544,7 @@ class Measurements:
 class Backend(QObject):
     changed = pyqtSignal()  # perfil o juego elegido
     gpusChanged = pyqtSignal()
+    vigiaChanged = pyqtSignal()
     listed = pyqtSignal()
     told = pyqtSignal()     # mensaje y estado del juego abierto
     found = pyqtSignal(str) # versión nueva; llega de otro hilo
@@ -534,6 +554,7 @@ class Backend(QObject):
         super().__init__()
         self.key, self.p, self._message, self._live, self._hz, self._window_hz, self._selected_screen, self.index = "", {}, "", {}, 0, 0, 0, -1
         self._paused, self._log_touched, self._custom_gpu = False, False, ""
+        self._vigia = vigia_running()
         self.measurements = Measurements()
         self._manual = {}
         self._new, self._updating = "", False
@@ -647,7 +668,14 @@ class Backend(QObject):
         if self.preset == best and not self.message.startswith("No se pudo"):
             self.say(f"Mejor ritmo medido en esta sesión · {best}")
 
+    def _refresh_vigia(self):
+        active = vigia_running()
+        if active != self._vigia:
+            self._vigia = active
+            self.vigiaChanged.emit()
+
     def look(self):
+        self._refresh_vigia()
         if self.key and not self.timer.isActive() and load(self.key) != self._disk: self.read()
         key = running(); fps = ""
         if key:
@@ -677,7 +705,7 @@ class Backend(QObject):
 
     def read(self, notify=True):
         self._disk = p = load(self.key)
-        aliases = {"true": 1, "false": 0, "solo": 1, "no": 0, "rapido": 1, "rápido": 1, "calidad": 2, "fgnet": 2, "maximo": 3, "máximo": 3, "hibrido": 3, "híbrido": 3, "entero": 4, "integer": 4}
+        aliases = {"true": 1, "false": 0, "solo": 1, "no": 0, "rapido": 1, "rápido": 1, "calidad": 2, "fgnet": 2, "maximo": 3, "máximo": 3, "hibrido": 3, "híbrido": 3, "entero": 4, "integer": 4, "anime": 5, "2d": 5, "mantener": 0, "keep": 0, "llenar": 1, "fill": 1, "estirar": 2, "stretch": 2}
         def number(name, default, low, high, words=()):
             raw = p.get(name)
             if raw is None: return default
@@ -690,8 +718,11 @@ class Backend(QObject):
                   "FG_TARGET_FPS": int(number("FG_TARGET_FPS", 0, 0, 1000)), "FG_PERFORMANCE": int(number("FG_PERFORMANCE", 0, 0, 1, ("true", "false"))),
                   "FG_SMOOTH": int(number("FG_SMOOTH", 0, 0, 1, ("true", "false"))), "FG_LOW_LATENCY": int(number("FG_LOW_LATENCY", 0, 0, 1, ("true", "false"))),
                   "FG_EXTRAPOLATE": int(number("FG_EXTRAPOLATE", 0, 0, 1, ("true", "false"))),
+                  "FG_VIDEO": int(number("FG_VIDEO", 0, 0, 1, ("true", "false"))),
                   "FG_FLOW_SCALE": number("FG_FLOW_SCALE", 0.5, 0.25, 1), "FG_UI_THRESHOLD": number("FG_UI_THRESHOLD", 0.5, 0, 1), "FG_SHARPEN": round(number("FG_SHARPEN", 0.0, 0, 1), 2),
-                  "FG_SCALE": int(number("FG_SCALE", 0, 0, 4, ("no", "rapido", "rápido", "calidad", "fgnet", "maximo", "máximo", "hibrido", "híbrido", "entero", "integer"))),
+                  "FG_SCALE": int(number("FG_SCALE", 0, 0, 5, ("no", "rapido", "rápido", "calidad", "fgnet", "maximo", "máximo", "hibrido", "híbrido", "entero", "integer", "anime", "2d"))),
+                  "FG_ASPECT": int(number("FG_ASPECT", 0, 0, 2, ("mantener", "keep", "llenar", "fill", "estirar", "stretch"))),
+                  "FG_CURSOR_SCALE": int(number("FG_CURSOR_SCALE", 1, 0, 1, ("true", "false"))),
                   "FG_GPU": normalize_gpu(p.get("FG_GPU")),
                   "FG_MANGOHUD": int(number("FG_MANGOHUD", 0, 0, 1, ("true", "false"))), "FG_FREESYNC": int(number("FG_FREESYNC", freesync(), 0, 1, ("true", "false"))),
                   "FG_LOG": int(number("FG_LOG", 0, 0, 1, ("true", "false")))}
@@ -724,7 +755,9 @@ class Backend(QObject):
         elif name in ("FG_FLOW_SCALE", "FG_UI_THRESHOLD", "FG_SHARPEN"): value = round(float(value), 2)
         else:
             value = int(value)
-            if name == "FG_SCALE": value = min(max(value, 0), 4)
+            if name == "FG_SCALE": value = min(max(value, 0), 5)
+            elif name == "FG_ASPECT": value = min(max(value, 0), 2)
+            elif name in ("FG_VIDEO", "FG_CURSOR_SCALE"): value = min(max(value, 0), 1)
         if name == "FG_SMOOTH" and value and self.p.get("FG_EXTRAPOLATE"): return  # Extrapolación la anula
         if self.p.get(name, value) == value:
             if name == "FG_EXTRAPOLATE" and value and self.p.get("FG_SMOOTH"):
@@ -847,6 +880,34 @@ class Backend(QObject):
         self.told.emit()
 
     @pyqtSlot()
+    def toggleVigia(self):
+        if vigia_running() or self._vigia:
+            try:
+                r = subprocess.run([COMMAND, "vigia", "--stop"], capture_output=True, text=True, stdin=subprocess.DEVNULL)
+            except OSError as e:
+                self.say(f"No se pudo detener el auto-vigía: {e}")
+                self._refresh_vigia()
+                return
+            if r.returncode != 0:
+                err = r.stderr.strip() or r.stdout.strip() or f"código {r.returncode}"
+                self.say(f"No se pudo detener el auto-vigía: {err}")
+                self._refresh_vigia()
+                return
+            self._vigia = vigia_running()
+            self.vigiaChanged.emit()
+            self.say("Auto-vigía detenido.")
+        else:
+            try:
+                subprocess.Popen([COMMAND, "vigia"], start_new_session=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            except OSError as e:
+                self.say(f"No se pudo iniciar el auto-vigía: {e}")
+                self._refresh_vigia()
+                return
+            self._vigia = True
+            self.vigiaChanged.emit()
+            self.say("Auto-vigía activado.")
+
+    @pyqtSlot()
     def openFull(self):
         self.flush()
         script = str(Path(__file__).resolve())
@@ -889,6 +950,9 @@ class Backend(QObject):
 
     @pyqtProperty(bool, notify=told)
     def updating(self): return self._updating
+
+    @pyqtProperty(bool, notify=vigiaChanged)
+    def vigiaRunning(self): return self._vigia
 
     @pyqtProperty("QVariantList", notify=gpusChanged)
     def gpus(self):

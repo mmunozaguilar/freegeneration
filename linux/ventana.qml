@@ -638,7 +638,7 @@ ApplicationWindow {
                         objectName: "scaleFlow"
                         width: parent.width; spacing: 8 * win.u
                         Repeater {
-                            model: ["No", "Rápido", "Calidad", "Híbrido", "Entero"]
+                            model: ["No", "Rápido", "Calidad", "Híbrido", "Entero", "Anime"]
                             PlainButton {
                                 required property int index
                                 required property string modelData
@@ -649,7 +649,39 @@ ApplicationWindow {
                             }
                         }
                     }
-                    Text { width: parent.width; wrapMode: Text.Wrap; color: win.soft; font.family: win.font.family; font.pixelSize: 13 * win.u; text: "Ponga el juego sin bordes y a menos resolución que la pantalla. Calidad (FGNet) y Híbrido gastan más GPU; Entero escala por múltiplos exactos (pixel art) sin coste extra. Solo por fuera, mejor con mando: el cursor no coincide." }
+                    Text { width: parent.width; wrapMode: Text.Wrap; color: win.soft; font.family: win.font.family; font.pixelSize: 13 * win.u; text: "Ponga el juego sin bordes y a menos resolución que la pantalla. Calidad (FGNet) y Híbrido gastan más GPU; Entero escala por múltiplos exactos (pixel art) sin coste extra; Anime optimiza líneas y rellenos 2D/cel-shading. Active «Cursor escalado» para alinear el puntero al escalar. Solo por fuera." }
+                }
+                Column {
+                    id: aspectSection
+                    objectName: "aspectSection"
+                    width: parent.width; spacing: 8 * win.u
+                    enabled: !win.p.FG_INSIDE && (win.p.FG_SCALE ?? 0) > 0
+                    opacity: enabled ? 1 : 0.45
+                    Text { text: "Relación de aspecto"; color: win.ink; font: win.font }
+                    Flow {
+                        id: aspectFlow
+                        objectName: "aspectFlow"
+                        width: parent.width; spacing: 8 * win.u
+                        Repeater {
+                            model: ["Mantener", "Llenar", "Estirar"]
+                            PlainButton {
+                                required property int index
+                                required property string modelData
+                                readonly property bool chosen: (win.p.FG_ASPECT ?? 0) === index
+                                of: "FG_ASPECT:" + index; text: modelData; onClicked: backend.set("FG_ASPECT", index)
+                                strong: chosen; checkable: true; autoExclusive: true; checked: chosen
+                                Accessible.role: Accessible.RadioButton; Accessible.name: "Relación de aspecto: " + modelData
+                            }
+                        }
+                    }
+                }
+                Toggle {
+                    id: cursorScaleToggle
+                    objectName: "cursorScaleToggle"
+                    width: parent.width; key: "FG_CURSOR_SCALE"
+                    enabled: !win.p.FG_INSIDE && (win.p.FG_SCALE ?? 0) > 0
+                    text: "Cursor escalado"
+                    note: "Escala el puntero con FG_Scale para que coincida con la imagen. Solo por fuera."
                 }
                 Column {
                     id: gpuSection
@@ -709,6 +741,43 @@ ApplicationWindow {
                     width: parent.width; key: "FG_EXTRAPOLATE"
                     text: "Extrapolación (experimental)"
                     note: "El menor retraso; más fallos en bordes y giros rápidos."
+                }
+                Toggle {
+                    id: videoToggle
+                    objectName: "videoToggle"
+                    width: parent.width; key: "FG_VIDEO"
+                    text: "Modo vídeo / anime 24 fps"
+                    note: "Prioriza ritmo constante para películas y anime a 23,976/24/25/30 fps."
+                }
+                Switch {
+                    id: vigiaToggle
+                    objectName: "vigiaToggle"
+                    width: parent.width
+                    checked: backend.vigiaRunning
+                    onToggled: backend.toggleVigia()
+                    text: "Auto-vigía (freegeneration vigia)"
+                    property string note: backend.vigiaRunning
+                        ? "Activo: detecta juegos con perfil guardado y arranca por fuera sin tocar Steam."
+                        : "Inactivo: enciéndalo para activar el modo externo al abrir juegos con perfil."
+                    Tip { of: "vigia" }
+                    padding: 0; spacing: 12 * win.u
+                    Accessible.name: text; Accessible.description: tips["vigia"] ?? ""
+                    indicator: Rectangle {
+                        width: 42 * win.u; height: 22 * win.u; radius: height / 2
+                        color: vigiaToggle.checked ? win.accent : win.raised; border.width: vigiaToggle.checked ? 0 : win.u; border.color: win.line
+                        Rectangle {
+                            width: 16 * win.u; height: width; radius: width / 2; y: 3 * win.u
+                            x: vigiaToggle.checked ? parent.width - width - 3 * win.u : 3 * win.u
+                            color: vigiaToggle.checked ? win.base : win.soft
+                            Behavior on x { NumberAnimation { duration: 120 } }
+                        }
+                        Ring { on: vigiaToggle.visualFocus; radius: height / 2 }
+                    }
+                    contentItem: Column {
+                        leftPadding: 54 * win.u
+                        Text { text: vigiaToggle.text; color: win.ink; font: vigiaToggle.font; width: parent.width - parent.leftPadding; wrapMode: Text.Wrap }
+                        Text { text: vigiaToggle.note; color: win.soft; font.family: win.font.family; font.pixelSize: 13 * win.u; width: parent.width - parent.leftPadding; wrapMode: Text.Wrap }
+                    }
                 }
                 Toggle { width: parent.width; key: "FG_MANGOHUD"; text: "Abrir con MangoHud" }
                 Toggle { width: parent.width; key: "FG_SHOW_FPS"; enabled: !win.p.FG_INSIDE; text: "Ver FPS en pantalla"; note: "Los que salen al monitor, generados incluidos, arriba a la derecha. Solo por fuera." }
