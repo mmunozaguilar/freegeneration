@@ -308,13 +308,14 @@ def freesync():
 
 
 def vigia_running():
-    """Comprueba si «freegeneration vigia» sigue vivo según CACHE/vigia.pid."""
+    """Misma identidad que vigia --status, sin lanzar procesos en el temporizador."""
     try:
         pid = int((CACHE / "vigia.pid").read_text().strip())
         if pid <= 1:
             return False
-        os.kill(pid, 0)
-        return True
+        args = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
+        return (len(args) == 11 and args[1] == b"-c" and b"pid_file = cache_dir" in args[2]
+                and args[4] == os.fsencode(CACHE) and args[8:] == [b"0", b"run", b""])
     except (OSError, ValueError):
         return False
 
@@ -673,6 +674,8 @@ class Backend(QObject):
         if active != self._vigia:
             self._vigia = active
             self.vigiaChanged.emit()
+            if active and self._message == "Iniciando auto-vigía…":
+                self.say("Auto-vigía activado.")
 
     def look(self):
         self._refresh_vigia()
@@ -881,7 +884,11 @@ class Backend(QObject):
 
     @pyqtSlot()
     def toggleVigia(self):
-        if vigia_running() or self._vigia:
+        before = self._vigia
+        self._refresh_vigia()
+        if before != self._vigia:
+            return  # cambió fuera de la ventana: no ejecutar la acción contraria al clic
+        if self._vigia:
             try:
                 r = subprocess.run([COMMAND, "vigia", "--stop"], capture_output=True, text=True, stdin=subprocess.DEVNULL)
             except OSError as e:
@@ -893,9 +900,8 @@ class Backend(QObject):
                 self.say(f"No se pudo detener el auto-vigía: {err}")
                 self._refresh_vigia()
                 return
-            self._vigia = vigia_running()
-            self.vigiaChanged.emit()
-            self.say("Auto-vigía detenido.")
+            self._refresh_vigia()
+            self.say("Auto-vigía sigue activo." if self._vigia else "Auto-vigía detenido.")
         else:
             try:
                 subprocess.Popen([COMMAND, "vigia"], start_new_session=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -903,9 +909,8 @@ class Backend(QObject):
                 self.say(f"No se pudo iniciar el auto-vigía: {e}")
                 self._refresh_vigia()
                 return
-            self._vigia = True
-            self.vigiaChanged.emit()
-            self.say("Auto-vigía activado.")
+            self._refresh_vigia()
+            self.say("Auto-vigía activado." if self._vigia else "Iniciando auto-vigía…")
 
     @pyqtSlot()
     def openFull(self):

@@ -229,16 +229,17 @@ def test_vigia(home):
     pid_file.write_text("1\n")
     assert not v.vigia_running()
 
-    # PID muerto (os.kill lanza ProcessLookupError)
-    pid_file.write_text("999999\n")
-    with mock.patch("os.kill", side_effect=ProcessLookupError):
-        assert not v.vigia_running()
-
-    # PID vivo (os.kill no lanza)
+    # Proceso muerto, PID reutilizado y vigilante de otra caché.
     pid_file.write_text("424242\n")
-    with mock.patch("os.kill", return_value=None) as kill_mock:
+    cmd = b"\0".join([b"python3", b"-c", b"pid_file = cache_dir", b"freegeneration",
+                      os.fsencode(v.CACHE), b"profiles", b"fuera", b"2", b"0", b"run", b""])
+    with mock.patch.object(Path, "read_bytes", side_effect=FileNotFoundError):
+        assert not v.vigia_running()
+    for other in (b"sleep\x0060\0", cmd.replace(os.fsencode(v.CACHE), b"/other")):
+        with mock.patch.object(Path, "read_bytes", return_value=other):
+            assert not v.vigia_running()
+    with mock.patch.object(Path, "read_bytes", return_value=cmd):
         assert v.vigia_running()
-        kill_mock.assert_called_once_with(424242, 0)
 
     pid_file.unlink(missing_ok=True)
     backend = v.Backend(home, extra=False, hud=False)
@@ -256,7 +257,7 @@ def test_vigia(home):
         pid_file.write_text(f"{os.getpid()}\n")
         return mock.MagicMock()
 
-    with mock.patch.object(v.subprocess, "Popen", side_effect=fake_popen) as popen_mock:
+    with mock.patch.object(Path, "read_bytes", return_value=cmd), mock.patch.object(v.subprocess, "Popen", side_effect=fake_popen) as popen_mock:
         backend.toggleVigia()
         popen_mock.assert_called_once()
     assert backend.vigiaRunning is True
@@ -269,7 +270,7 @@ def test_vigia(home):
         pid_file.unlink(missing_ok=True)
         return subprocess.CompletedProcess(cmd, 0, stdout="detenido\n", stderr="")
 
-    with mock.patch.object(v.subprocess, "run", side_effect=fake_run) as run_mock:
+    with mock.patch.object(Path, "read_bytes", return_value=cmd), mock.patch.object(v.subprocess, "run", side_effect=fake_run) as run_mock:
         backend.toggleVigia()
         run_mock.assert_called_once()
     assert backend.vigiaRunning is False
@@ -278,7 +279,8 @@ def test_vigia(home):
 
     # Refresco periódico vía look() al aparecer/desaparecer vigia.pid externamente
     pid_file.write_text(f"{os.getpid()}\n")
-    backend.look()
+    with mock.patch.object(Path, "read_bytes", return_value=cmd):
+        backend.look()
     assert backend.vigiaRunning is True
     pid_file.unlink(missing_ok=True)
     backend.look()
