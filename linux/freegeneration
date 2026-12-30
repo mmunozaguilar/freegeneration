@@ -35,7 +35,7 @@ FG_MangoHud=0|1         1: abre el juego con MangoHud. Solo al abrir el juego (0
 FG_FreeSync=0|1         0: apagar FreeSync mientras interpola; 1: no tocarlo (según «freegeneration freesync»)
 FG_Inside=0|1|solo      1: dentro del juego, con menos retraso; en juegos en línea puede costarle la cuenta. 0: por fuera. solo: como 1, pero nunca por fuera (juegos con lanzador propio). Solo al abrir el juego (0)
 FG_GPU=auto|igpu|secundaria|N|nombre  GPU para calcular por fuera (Dual-GPU offload). Solo al abrir el juego (auto)
-FG_Show_FPS=0|1         1: contador inicial. F3 o «freegeneration fps» cambia de vista (con MangoHud 1, sin él 0)
+FG_Show_FPS=0|1         1: contador inicial. Shift+F3 o «freegeneration fps» cambia de vista (con MangoHud 1, sin él 0)
 FG_Auto=0|1             0: excluye este perfil de «freegeneration vigia» (1)
 FG_Log=0|1              escribe medidas cada segundo en el registro del sistema (0)'
 fallo() { # en la terminal se para; con un juego detrás avisa y lo abre igual

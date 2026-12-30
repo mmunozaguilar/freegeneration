@@ -126,15 +126,15 @@ La suma detecta una descarga dañada; no es una firma. El ZIP portable abre la p
 
 ---
 
-## Contador de FPS con F3
+## Contador de FPS con Shift+F3
 
-Cada pulsación de **F3** pasa por compacto, doble, tiempos, gráfica y oculto. El cambio dura una sesión. `FG_SHOW_FPS=1` inicia en compacto. F7 y la grabación son independientes. En Linux también sirve `freegeneration fps`.
+Cada pulsación de **Shift+F3** pasa por compacto, doble, tiempos, gráfica y oculto. El cambio dura una sesión. `FG_SHOW_FPS=1` inicia en compacto. F7 y la grabación son independientes. En Linux también sirve `freegeneration fps`.
 
 - **Doble** muestra entrada y salida con la generación incluida. En Linux por fuera, la salida usa las presentaciones de pantalla cuando están disponibles. Sin ese protocolo, en la capa Vulkan y en Windows cuenta envíos, que el compositor podría descartar.
 - **Tiempos** añade los ms medios por cuadro de entrada y el 1 % bajo en FPS. Es el inverso de la media del 1 % de intervalos más largos de los últimos 10 segundos, hasta 4096 muestras. Aparece tras 100 intervalos. No mide la latencia del mando.
 - **Gráfica** muestra hasta 48 intervalos de entrada, el más reciente a la derecha. Escala de 0 a 50 ms, con avisos por encima de 25 ms.
 
-En Plasma, el ayudante opcional `fps-key` requiere KF6 GlobalAccel al compilar y al ejecutar. Solicita F3 solo mientras la superposición está visible y si está libre. Otros escritorios dependen del portal de atajos. La capa Vulkan usa las mismas entradas que F7. Si otro programa usa F3, se puede cambiar la vista con el comando de Linux.
+En Plasma, el ayudante opcional `fps-key` requiere KF6 GlobalAccel al compilar y al ejecutar. Solicita Shift+F3 solo mientras la superposición está visible y si está libre. Otros escritorios dependen del portal de atajos. La capa Vulkan usa las mismas entradas que F7. Si otro programa usa Shift+F3, se puede cambiar la vista con el comando de Linux.
 
 ## Guía de comandos en Linux
 

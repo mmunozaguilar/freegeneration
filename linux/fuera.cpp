@@ -1271,7 +1271,7 @@ static void onFrame(pw_buffer* b) {
     cfg.perf = cfg.perf || mean.performance(cfg.balance, double(W) * H, mean.value / 1e6, chosen);
     const int s = frame++ % Interpolator::SLOTS;
     st.in++;
-    if (frame) panel.sample(gap / 1e6);
+    if (steady) panel.sample(gap / 1e6);
     // Si el juego pasa de lento a rápido aún puede quedar en cola algo de este hueco, que se va a reescribir.
     auto mine = [&](const Item& i) { bool m = i.img == ip->real(s); for (int k = 1; k <= ip->outputs(); k++) m |= i.img == ip->generated(s, k); return m; };
     const size_t beforePlan = plan.size();
@@ -1868,7 +1868,7 @@ static void portalSetupShortcuts() {
         dbus_message_iter_close_container(&scArr, &scStruct);
     };
     addShortcut("toggle", "Encender o apagar freegeneration", "CTRL+ALT+s");
-    addShortcut("fps", "Cambiar contador FPS de freegeneration", "F3");
+    addShortcut("fps", "Cambiar contador FPS de freegeneration", "SHIFT+F3");
     addShortcut("hud", "Abrir menú HUD de freegeneration", "CTRL+ALT+o");
     dbus_message_iter_close_container(&it, &scArr);
     dbus_message_iter_append_basic(&it, DBUS_TYPE_STRING, &parent);
@@ -1892,7 +1892,7 @@ static void portalSetupShortcuts() {
     }
     portalShortcutsMatch = true;
     dbus_connection_flush(portalConn);
-    LOG("atajos globales registrados vía portal (Ctrl+Alt+S pausar/reanudar, Ctrl+Alt+O HUD, F3 contador)");
+    LOG("atajos globales registrados vía portal (Ctrl+Alt+S pausar/reanudar, Ctrl+Alt+O HUD, Shift+F3 contador)");
 }
 
 static void portalLaunchHud() {
@@ -2175,7 +2175,7 @@ static void waitForPortal(int game) {
         tell("motivo", "por dentro no llegó a arrancar; casi siempre es porque el juego usa OpenGL o es de 32 bits");
 }
 
-// El ayudante opcional deja libre F3 al ocultar la ventana o cerrar el proceso.
+// El ayudante opcional deja libre Shift+F3 al ocultar la ventana o cerrar el proceso.
 static void startFpsKey(pw_loop* loop) {
     char path[4096]{};
     if (readlink("/proc/self/exe", path, sizeof path - 1) <= 0) return;

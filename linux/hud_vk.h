@@ -203,6 +203,8 @@ private:
     FnXcbPoll pXcbPoll = nullptr;
     FnXcbConn pXcbDisconnect = nullptr;
     unsigned char kc[ACT_COUNT][2] = {};
+    unsigned char shiftKc[2] = {};
+    bool evShiftL = false, evShiftR = false;
     bool x11Prev[ACT_COUNT] = {};
     Clock::time_point x11DownAt[ACT_COUNT] = {};
     Clock::time_point lastFired[ACT_COUNT] = {};
@@ -289,13 +291,17 @@ private:
         kc[ACT_RIGHT][1]  = pKs(x11Dpy, 0xff98UL); // XK_KP_Right
         kc[ACT_ENTER][0]  = pKs(x11Dpy, 0xff0dUL); // XK_Return
         kc[ACT_ENTER][1]  = pKs(x11Dpy, 0xff8dUL); // XK_KP_Enter
-        kc[ACT_FPS][0] = pKs(x11Dpy, 0xffc0UL); // XK_F3
+        kc[ACT_FPS][0]    = pKs(x11Dpy, 0xffc0UL); // XK_F3 (requiere Shift)
         kc[ACT_BENCH][0]  = pKs(x11Dpy, 0xffc4UL); // XK_F7
+        shiftKc[0]        = pKs(x11Dpy, 0xffe1UL); // XK_Shift_L
+        shiftKc[1]        = pKs(x11Dpy, 0xffe2UL); // XK_Shift_R
 
         char keys[32] = {};
         pXQueryKeymap(x11Dpy, keys);
+        const bool shiftDown = x11KeyDown(keys, shiftKc[0]) || x11KeyDown(keys, shiftKc[1]);
         for (int a = 0; a < ACT_COUNT; a++) {
-            x11Prev[a] = x11KeyDown(keys, kc[a][0]) || x11KeyDown(keys, kc[a][1]);
+            const bool down = x11KeyDown(keys, kc[a][0]) || x11KeyDown(keys, kc[a][1]);
+            x11Prev[a] = (a == ACT_FPS) ? (down && shiftDown) : down;
         }
     }
 
@@ -313,9 +319,11 @@ private:
         pXcbDisconnect = loadSym<FnXcbConn>(xcbLib, "xcb_disconnect");
         if (!pConnect || !pGrab || !pFlush || !pXcbPoll || !pXcbDisconnect) return;
         xcbGrabs = pConnect(nullptr, nullptr);
-        for (auto& codes : kc)
-            for (unsigned char code : codes)
+        for (int a = 0; a < ACT_COUNT; a++) {
+            if (a == ACT_FPS) continue; // Shift+F3: no reservar F3 solo
+            for (unsigned char code : kc[a])
                 if (code) pGrab(xcbGrabs, 0, (uint32_t)win, 1 << 15 /* AnyModifier */, code, 1, 1 /* Async */);
+        }
         pFlush(xcbGrabs);
     }
 
@@ -344,6 +352,7 @@ public:
     void shutdown() {
         for (int fd : evFds) close(fd);
         evFds.clear();
+        evShiftL = evShiftR = false;
         releaseKeys();
         if (xcbLib) dlclose(xcbLib);
         xcbLib = nullptr;
@@ -395,8 +404,10 @@ public:
             else while (void* e = pXcbPoll(xcbGrabs)) free(e);
             char keys[32] = {};
             pXQueryKeymap(x11Dpy, keys);
+            const bool shiftDown = x11KeyDown(keys, shiftKc[0]) || x11KeyDown(keys, shiftKc[1]);
             for (int a = 0; a < ACT_COUNT; a++) {
-                const bool down = x11KeyDown(keys, kc[a][0]) || x11KeyDown(keys, kc[a][1]);
+                const bool rawDown = x11KeyDown(keys, kc[a][0]) || x11KeyDown(keys, kc[a][1]);
+                const bool down = (a == ACT_FPS) ? (rawDown && shiftDown) : rawDown;
                 const bool isArrow = (a == ACT_UP || a == ACT_DOWN || a == ACT_LEFT || a == ACT_RIGHT);
                 const int deb = isArrow ? 90 : 250;
                 if (down && !x11Prev[a]) {
@@ -420,7 +431,10 @@ public:
         for (int fd : evFds) {
             struct input_event ev;
             while (read(fd, &ev, sizeof(ev)) == (ssize_t)sizeof(ev)) {
-                if (ev.type != EV_KEY || (ev.value != 1 && ev.value != 2)) continue;
+                if (ev.type != EV_KEY) continue;
+                if (ev.code == KEY_LEFTSHIFT) { evShiftL = (ev.value != 0); continue; }
+                if (ev.code == KEY_RIGHTSHIFT) { evShiftR = (ev.value != 0); continue; }
+                if (ev.value != 1 && ev.value != 2) continue;
                 Action act = ACT_COUNT;
                 bool allowRepeat = false;
                 switch (ev.code) {
@@ -432,7 +446,7 @@ public:
                     case KEY_RIGHT:   act = ACT_RIGHT; allowRepeat = true; break;
                     case KEY_ENTER:
                     case KEY_KPENTER: act = ACT_ENTER; break;
-                    case KEY_F3:      act = ACT_FPS; break;
+                    case KEY_F3:      if (evShiftL || evShiftR) act = ACT_FPS; break;
                     case KEY_F7:      act = ACT_BENCH; break;
                     default: break;
                 }

@@ -27,7 +27,7 @@ makedepends=(
 )
 optdepends=(
   'gamescope: micro-compositor compatible con la capa Vulkan y HDR'
-  'kglobalaccel: F3 para cambiar el contador de FPS en KDE Plasma'
+  'kglobalaccel: Shift+F3 para cambiar el contador de FPS en KDE Plasma'
   'kscreen: ajuste automático de FreeSync en KDE Plasma'
   'libnotify: avisos de escritorio desde el lanzador'
   'mangohud: límite automático de FPS y contador en pantalla'

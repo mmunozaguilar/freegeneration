@@ -736,7 +736,7 @@ Window {
                               + "Estabilidad · " + win.stats.count + " muestras evaluadas a " + win.stats.hz + " Hz"
                             : "Sin medición externa de KWin. Los guiones indican datos no disponibles."
                     }
-                HudSwitch { key: "FG_SHOW_FPS"; text: "Mostrar FPS al iniciar"; note: "F3 cambia de vista u oculta" }
+                HudSwitch { key: "FG_SHOW_FPS"; text: "Mostrar FPS al iniciar"; note: "Shift+F3 cambia de vista u oculta" }
                 HudSwitch { key: "FG_LOG"; text: "Guardar registro" }
 
                 // Lo que el juego abierto no puede cambiar

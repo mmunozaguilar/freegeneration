@@ -471,7 +471,7 @@ struct Swap {
                 if (stop) return;
                 p = pending;
             }
-            hud.fps.sample(p.realGap);
+            if (p.realGap > 0.0 && p.realGap < 100.0) hud.fps.sample(p.realGap);
             behind = ms(Clock::now() - p.at);
             auto updateLat = [&](bool late, Clock::time_point done) {
                 if (const double x = ms(done - p.at), y = lat; !late || x < y) lat = y + (x - y) * (x > y ? 0.3 : 0.05); // si ya había terminado, x es de más

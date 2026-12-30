@@ -89,9 +89,10 @@ target_link_libraries(fuera PRIVATE Vulkan::Vulkan PkgConfig::PW)
 add_dependencies(fuera video)
 
 # Sin dependencia Qt/KDE en el motor ni en la capa Vulkan.
+find_package(Qt6 COMPONENTS Gui QUIET)
 find_package(KF6GlobalAccel QUIET)
-if(TARGET KF6::GlobalAccel)
+if(TARGET KF6::GlobalAccel AND TARGET Qt6::Gui)
   add_executable(fps-key fps-key.cpp)
-  target_link_libraries(fps-key PRIVATE KF6::GlobalAccel Qt6::Widgets)
+  target_link_libraries(fps-key PRIVATE KF6::GlobalAccel Qt6::Gui)
   add_dependencies(fuera fps-key)
 endif()

@@ -126,9 +126,9 @@ The checksum catches a damaged download; it is not a signature. The portable ZIP
 
 ---
 
-## F3 frame counter
+## Shift+F3 frame counter
 
-Press **F3** to cycle through output FPS, input and output, timing, graph and hidden. The selection lasts for the session. Set `FG_SHOW_FPS=1` to start compact. Linux also accepts `freegeneration fps`. Plasma uses the optional KF6 GlobalAccel helper while the overlay is visible. Other desktops depend on the shortcuts portal. The Vulkan layer uses the F7 input path.
+Press **Shift+F3** to cycle through output FPS, input and output, timing, graph and hidden. The selection lasts for the session. Set `FG_SHOW_FPS=1` to start compact. Linux also accepts `freegeneration fps`. Plasma uses the optional KF6 GlobalAccel helper while the overlay is visible. Other desktops depend on the shortcuts portal. The Vulkan layer uses the F7 input path.
 
 Timing shows mean input frame duration and 1% low FPS, derived from the slowest 1% of input intervals over up to 10 seconds (100–4096 samples). The graph shows 48 intervals up to 50 ms, newest on the right. Output counts submissions unless Wayland presentation feedback is available.
 

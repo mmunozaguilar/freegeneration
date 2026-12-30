@@ -6,7 +6,7 @@
 #include <cstring>
 
 
-// Medidas de entrada y salida separadas. F3 solo modifica esta sesión.
+// Medidas de entrada y salida separadas. Shift+F3 solo modifica esta sesión.
 struct FpsPanel {
     enum { Off, Compact, Dual, Timing, Detail, Count };
     int mode = Off, real = 0, out = 0, low = 0;
@@ -73,6 +73,7 @@ struct FpsPanel {
             std::snprintf(line[1], 32, "%.1f MS  1%% %s", 1000. / real, value);
         }
         w = 1 + 4 * unsigned(std::max(std::strlen(line[0]), std::strlen(line[1])));
+        if (mode == Detail) w = std::max(w, 50u);
         h = mode == Detail ? Height : line[1][0] ? 14 : 7;
     }
     static int glyph(char c) {

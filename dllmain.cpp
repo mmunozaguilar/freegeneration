@@ -1015,7 +1015,7 @@ struct Engine {
     void setVisible(bool v) {
         if (v == visible) return;
         visible = v;
-        if (v) fpsKeyReg = RegisterHotKey(wnd, ID_HOTKEY_FPS, MOD_NOREPEAT, VK_F3) != FALSE;
+        if (v) fpsKeyReg = RegisterHotKey(wnd, ID_HOTKEY_FPS, MOD_SHIFT | MOD_NOREPEAT, VK_F3) != FALSE;
         else {
             if (fpsKeyReg) UnregisterHotKey(wnd, ID_HOTKEY_FPS);
             fpsKeyReg = false;
@@ -1210,7 +1210,7 @@ struct Engine {
         const double maxGap100 = videoMode ? 2.5e6 : 1e6; // vídeo/anime: tolerar hasta 250 ms (cadencia 12 fps / pausas cortas)
         const bool steady = ++frames > 1 && d100 > 0 && d100 < maxGap100;
         const double gapMs = d100 / 1e4;
-        fps.sample(gapMs);
+        if (steady) fps.sample(gapMs);
         lastRealGapMs = steady ? gapMs : 0.0;
         if (!steady) {
             paceDt.reset();
