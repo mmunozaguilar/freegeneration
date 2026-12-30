@@ -128,11 +128,13 @@ La suma detecta una descarga dañada; no es una firma. El ZIP portable abre la p
 
 ## Contador de FPS con Shift+F3
 
-Cada pulsación de **Shift+F3** pasa por compacto, doble, tiempos, gráfica y oculto. El cambio dura una sesión. `FG_SHOW_FPS=1` inicia en compacto. F7 y la grabación son independientes. En Linux también sirve `freegeneration fps`.
+Cada pulsación de **Shift+F3** pasa por compacto, doble, tiempos, gráfica, detalle técnico en Linux y oculto. El cambio dura una sesión. `FG_SHOW_FPS=1` inicia en compacto. F7 y la grabación son independientes. En Linux también sirve `freegeneration fps`.
 
 - **Doble** muestra entrada y salida con la generación incluida. En Linux por fuera, la salida usa las presentaciones de pantalla cuando están disponibles. Sin ese protocolo, en la capa Vulkan y en Windows cuenta envíos, que el compositor podría descartar.
-- **Tiempos** añade los ms medios por cuadro de entrada y el 1 % bajo en FPS. Es el inverso de la media del 1 % de intervalos más largos de los últimos 10 segundos, hasta 4096 muestras. Aparece tras 100 intervalos. No mide la latencia del mando.
-- **Gráfica** muestra hasta 48 intervalos de entrada, el más reciente a la derecha. Escala de 0 a 50 ms, con avisos por encima de 25 ms.
+- **Tiempos** añade los ms medios por cuadro de entrada y el 1 % bajo (en milisegundos en Linux y en FPS en Windows). Se calcula a partir de la media del 1 % de intervalos más largos de los últimos 10 segundos, hasta 4096 muestras. Aparece tras 100 intervalos. No mide la latencia del mando.
+- **Gráfica en Linux** dibuja los últimos dos segundos. Azul para entrada, violeta para salida. La base clara muestra la media por columna y la capa oscura llega al máximo. Los puntos naranjas señalan intervalos de entrada superiores a 1,5 veces la mediana, con un umbral mínimo de 16 ms. El pico numérico incluye lo que sobrepasa la escala.
+- **Detalle técnico** añade métricas de FreeGen, dispositivo y memoria. Con presentación Wayland incluye tiempos de cola y compositor, descartes y captura a pantalla. El uso de GPU y la VRAM son globales cuando el controlador los ofrece. FreeGen no puede ver las operaciones internas del motor del juego.
+- Al compilar en Linux se requieren las cabeceras de Cairo. Si la superposición transparente no está disponible se conserva el contador básico. Windows conserva la gráfica de 48 muestras.
 
 En Plasma, el ayudante opcional `fps-key` requiere KF6 GlobalAccel al compilar y al ejecutar. Solicita Shift+F3 solo mientras la superposición está visible y si está libre. Otros escritorios dependen del portal de atajos. La capa Vulkan usa las mismas entradas que F7. Si otro programa usa Shift+F3, se puede cambiar la vista con el comando de Linux.
 

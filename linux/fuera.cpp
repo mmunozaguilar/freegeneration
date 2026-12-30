@@ -6,7 +6,7 @@
 #include "pacing.h"
 #include "../ajustes.h"
 #include "../bench.h"
-#include "../fps.h"
+#include "contador_vk.h"
 #include <sys/socket.h>
 #include "zkde-screencast.h"
 #include "plasma-window.h"
@@ -700,6 +700,8 @@ static void learn(double e) { // e: refrescos que tardó un cuadro en verse; sie
 
 // FG_SHOW_FPS: los fps que salen por la pantalla, arriba a la derecha. Un trozo del búfer por elemento de ring: así no se pinta sobre lo que la GPU está leyendo.
 static FpsPanel panel;
+static std::unique_ptr<contador::Overlay> counter;
+static bool readSwap;
 static int fpsKey = -1;
 static int fpsNow; // 0: aún no se sabe
 static struct { VkBuffer buf; VkDeviceMemory mem; uint8_t* map; VkDeviceSize each; uint32_t s, w, h; } label; // s: píxeles por punto de la letra
@@ -745,12 +747,26 @@ static struct {
     int gaps, omitted, replaced, timeouts; // intervalos largos, omisiones propias, imágenes reutilizadas, falta de imagen Vulkan
     int in, shown, lost; double sum, sum2, worst, lat, latMax, late, gpu, buf, comp; int nlat; int64_t t0, prev; uint32_t flags; } st;
 
+static void updateCounter(double seconds) {
+    panel.update(st.in / seconds,fpsNow);
+    if (!counter) return;
+    auto& a=counter->info;
+    double n=std::max(1,st.in), m=std::max(1,st.nlat);
+    a.processing=st.gpu/n; a.arrival=st.late/n; a.queue=st.buf/n;
+    a.latency=st.lat/m; a.latencyMax=st.latMax; a.composer=st.comp/m;
+    a.lost=st.lost; a.omitted=st.omitted; a.repeated=st.replaced;
+    a.holes=st.gaps; a.timeouts=st.timeouts;
+    a.hz=period ? 1e9/period : 0;
+    a.direct=st.flags & WP_PRESENTATION_FEEDBACK_KIND_ZERO_COPY;
+    a.cfg=settings();
+}
+
 static void report(int64_t t) {
     if (!st.t0) st.t0 = t;
     if (t - st.t0 < 1000000000) return;
     double s = (t - st.t0) / 1e9, n = std::max(st.shown, 1), mean = st.sum / n;
     fpsNow = std::lround(st.shown / s);
-    panel.update(st.in / s, fpsNow);
+    updateCounter(s);
     if (FILE* f = fopen(cache("fps.tmp").c_str(), "w")) { fprintf(f, "%d FPS\n", fpsNow); fclose(f); rename(cache("fps.tmp").c_str(), cache("fps").c_str()); } // lo enseña el menú
     // Una instantánea por segundo, ligada al proceso. Los tiempos son de
     // wp_presentation, no de la cola de envío. Enteros para cualquier locale.
@@ -835,6 +851,7 @@ static void measure(const Item& it) { // KWin dice cuándo salió de verdad por 
             lostAt = 0; learn(e); trend.observe(e);
             delivery.shown(e, t);
             double gMs = -1.0;
+            if (counter && st.prev && t > st.prev) counter->info.present((t-st.prev)/1e6);
             if (st.prev && t > st.prev && t - st.prev < 200'000'000) {
                 const double g = (t - st.prev) / 1e6;
                 gMs = g;
@@ -938,7 +955,12 @@ static void show(const Item& it) {
             }
             f.CmdCopyImage(b.c, img, VK_IMAGE_LAYOUT_GENERAL, screen[i], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &c);
         }
-        if ((fpsNow && panel.mode) || bench.active()) drawLabel(b, screen[i]);
+        if ((fpsNow && panel.mode) || bench.active()) {
+            // El escalado requiere la imagen ya compuesta, incluidas las bandas.
+            VkImage source=readSwap ? screen[i] : img;
+            if (!counter || (!readSwap && (up || integerScale || centerOnly)) ||
+                !counter->record(b.c,mp,source,screen[i],panel,bench.active())) drawLabel(b,screen[i]);
+        }
     } else {
         VkClearColorValue zero{}; VkImageSubresourceRange all{ VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
         vkCmdClearColorImage(b.c, screen[i], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &zero, 1, &all);
@@ -956,11 +978,13 @@ static void show(const Item& it) {
         // Sin wp_presentation solo conocemos envíos, nunca atribuirlos a KWin.
         const auto t = now();
         if (!st.t0) st.t0 = t;
+        if (counter && st.prev) counter->info.present((t-st.prev)/1e6);
+        st.prev=t;
         ++st.shown;
         if (t - st.t0 >= 1000000000) {
             const double secs = (t - st.t0) / 1e9;
-            panel.update(st.in / secs, st.shown / secs);
-            fpsNow = panel.out;
+            fpsNow=std::lround(st.shown/secs);
+            updateCounter(secs);
             st = {};
             st.t0 = t;
         }
@@ -978,6 +1002,8 @@ static void hide() {
     plan.clear(); frame = 0; paceDt.reset(); videoDedup.reset(); lastAt = 0; delivery.lateRun = 0; fpsNow = 0;
     if (up) up->resetHistory();
     panel.clear();
+    if (counter) counter->info.cursor=0;
+    if (counter) counter->info.cursor=0;
     if (visible) { show({}); unlink(cache("fps").c_str()); }
 }
 
@@ -1026,6 +1052,7 @@ static void resetPortalView(bool dropOverlay) {
         if (b.done) f.DestroyFence(dev, b.done, nullptr);
         b = {};
     }
+    counter.reset();
     if (label.buf) dropLabel();
     rcas.reset(); up.reset(); ip.reset();
     scaleLayout = {};
@@ -1147,6 +1174,15 @@ static void build() {
     if (caps.maxImageCount) ci.minImageCount = std::min(ci.minImageCount, caps.maxImageCount);
     ci.imageFormat = curFmt; ci.imageColorSpace = curColorSpace;
     ci.imageExtent = { screenW, screenH }; ci.imageArrayLayers = 1; ci.imageUsage = VK_IMAGE_USAGE_TRANSFER_DST_BIT; ci.preTransform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
+    readSwap = (caps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) && (up || integerScale || centerOnly);
+    if (readSwap) ci.imageUsage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    counter=std::make_unique<contador::Overlay>();
+    VkPhysicalDeviceProperties props{};
+    vkGetPhysicalDeviceProperties(pd,&props);
+    counter->configure(f,dev,mp,props,curFmt,screenW,screenH,curHdr,float16);
+    auto& metrics=counter->info;
+    metrics.width=W; metrics.height=H; metrics.feedback=presentation!=nullptr;
+    metrics.memory=ip->bytes()/1048576.; metrics.scaler=integerScale ? 4 : up ? up->mode() : 0;
     const bool preMul = caps.supportedCompositeAlpha & VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR;
     swapAlpha = preMul; opaqueSet = false;
     ci.compositeAlpha = preMul ? VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR : VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR; // mantiene alfa para hide(); setOpaque() declara opacidad al pintar

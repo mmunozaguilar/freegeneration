@@ -8,20 +8,25 @@
 
 // Medidas de entrada y salida separadas. Shift+F3 solo modifica esta sesión.
 struct FpsPanel {
-    enum { Off, Compact, Dual, Timing, Detail, Count };
+    enum { Off, Compact, Dual, Timing, Detail, Stats, Count };
     int mode = Off, real = 0, out = 0, low = 0;
+    double medianMs=0, lowMs=0;
     bool enabled = false;
     uint64_t revision = 1;
     static constexpr unsigned N = 4096;
     float gaps[N]{};
     unsigned pos = 0, count = 0;
     float bars[48]{};
-    void clear() { pos = count = 0; low = real = out = 0; std::fill_n(bars, 48, 0.f); ++revision; }
+    void clear() { medianMs=lowMs=0; pos = count = 0; low = real = out = 0; std::fill_n(bars, 48, 0.f); ++revision; }
     void sync(bool show) {
         if (enabled != show) { enabled = show; mode = show ? Compact : Off; ++revision; }
     }
     void next() {
+#ifdef __linux__
         mode = (mode + 1) % Count;
+#else
+        mode = (mode + 1) % Stats;
+#endif
         if (mode == Timing) update(real, out);
         else ++revision;
     }
@@ -50,11 +55,17 @@ struct FpsPanel {
             total += g;
         }
         low = 0;
+        lowMs = medianMs = 0;
+        if (n) {
+            std::nth_element(tmp,tmp+n/2,tmp+n);
+            medianMs=tmp[n/2];
+        }
         if (n < 100) return;
         unsigned k = (n + 99) / 100;
         std::nth_element(tmp, tmp + k, tmp + n, [](float a, float b) { return a > b; });
         double slow = 0;
         for (unsigned i = 0; i < k; ++i) slow += tmp[i];
+        lowMs = slow/k;
         low = int(std::min(9999., std::round(1000 * k / slow)));
     }
 

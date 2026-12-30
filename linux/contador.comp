@@ -1,0 +1,29 @@
+#version 450
+// Solo la esquina del cuadro pasa por esta mezcla. Cairo entrega ARGB premultiplicado.
+layout(local_size_x=128) in;
+layout(std430, binding=0) buffer Tile { uint pixels[]; };
+layout(push_constant) uniform Args { uint count; uint offset; uint fmt; uint hdr; } u;
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= u.count) return;
+    uint overlay = pixels[i];
+    if (overlay == 0u) return;
+    vec4 fg = unpackUnorm4x8(overlay);
+    if (u.fmt != 0u && u.fmt != 3u) fg.rgb = fg.bgr;
+    uint j = u.offset + (u.fmt == 4u ? 2u*i : i);
+    if (u.fmt == 4u) {
+        vec4 bg = vec4(unpackHalf2x16(pixels[j]), unpackHalf2x16(pixels[j+1u]));
+        if (u.hdr == 2u) fg.rgb *= 203.0 / 80.0;
+        vec4 mixed = bg * (1.0-fg.a) + fg;
+        pixels[j] = packHalf2x16(mixed.rg);
+        pixels[j+1u] = packHalf2x16(mixed.ba);
+    } else if (u.fmt >= 2u) {
+        uint v = pixels[j];
+        vec3 bg = vec3(uvec3(v,v>>10,v>>20) & 1023u);
+        vec3 col = bg*(1.0-fg.a) + fg.rgb*(u.hdr == 1u ? 594.0 : 1023.0);
+        uvec3 k = uvec3(round(clamp(col,0.0,1023.0)));
+        pixels[j] = k.x | (k.y<<10) | (k.z<<20) | 0xc0000000u;
+    } else {
+        pixels[j] = packUnorm4x8(unpackUnorm4x8(pixels[j]) * (1.0-fg.a) + fg);
+    }
+}

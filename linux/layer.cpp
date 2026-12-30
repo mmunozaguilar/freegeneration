@@ -4,6 +4,7 @@
 #include "../ajustes.h"
 #include "../bench.h"
 #include "hud_vk.h"
+#include "contador_vk.h"
 #include "rcas_vk.h"
 #include <vulkan/vk_layer.h>
 #include <atomic>
@@ -130,6 +131,7 @@ struct Swap {
     std::unique_ptr<Interpolator> ip;
     RcasPass rcas;
     fg_hud::HudOverlay hud;
+    contador::Overlay counter;
     fg_bench::Recorder bench;
     uint32_t benchHdr = 0;
     double hudRealFps = 0, hudOutFps = 0;
@@ -199,6 +201,11 @@ struct Swap {
         FG_VK(ip->init(f, d->h, d->mp, fmt, w, h, scale, d->families, hm, d->fp16));
         rcas.configure(f, d->h, d->mp, fmt, w, h, (uint32_t)hm);
         hud.configure(f, d->h, d->gdpa, d->mp, fmt, w, h, (uint32_t)hm);
+        VkPhysicalDeviceProperties props{};
+        d->in->GetPhysicalDeviceProperties(d->pd,&props);
+        counter.configure(f,d->h,d->mp,props,fmt,w,h,benchHdr,d->fp16);
+        counter.info.inside=true; counter.info.width=w; counter.info.height=h;
+        counter.info.memory=ip->bytes()/1048576.;
         virt.resize(std::max(ci.minImageCount, 3u));
         for (uint32_t i = 0; i < virt.size(); i++) {
             VkImageCreateInfo ii{ VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO };
@@ -571,7 +578,7 @@ struct Swap {
                 }
                 preciseSleepUntil(targetAt);
                 r = show(img);
-                auto t = Clock::now(); double e = ms(t - prev); prev = t; shown++; sum2 += e * e; worst = std::max(worst, e);
+                auto t = Clock::now(); double e = ms(t - prev); prev = t; counter.info.present(e); shown++; sum2 += e * e; worst = std::max(worst, e);
                 if (r >= 0 && bench.active()) {
                     bench.record(ms(t - birth), e, isGen ? 0.0 : p.realGap,
                                  lat.load(std::memory_order_relaxed), !isGen, p.o[k].t, p.mult, false, 0.0);
@@ -633,7 +640,16 @@ struct Swap {
         const bool drawMenu = hud.visible();
         const bool benchOn = bench.active();
         const bool drawMini = !drawMenu && (hud.fps.mode || benchOn);
-        if (drawMenu || drawMini) {
+        transition(f, b.c, out[i], VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        copy(b.c, src, VK_IMAGE_LAYOUT_GENERAL, out[i], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        bool fallback=false;
+        if (drawMini) {
+            counter.info.cfg=cfg;
+            counter.info.hz=realHz.load(std::memory_order_relaxed);
+            counter.info.processing=lat.load(std::memory_order_relaxed);
+            fallback=!counter.record(b.c,d->mp,src,out[i],hud.fps,benchOn);
+        }
+        if (drawMenu || fallback) {
             static const double envHz = number("FREEGENERATION_HZ");
             const double liveHz = realHz.load(std::memory_order_relaxed);
             const fg_hud::Telemetry tel{
@@ -646,8 +662,6 @@ struct Swap {
             };
             hud.record(b.c, src, tel, drawMini, &hudImg, &hudRect);
         }
-        transition(f, b.c, out[i], VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-        copy(b.c, src, VK_IMAGE_LAYOUT_GENERAL, out[i], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
         if (hudImg != VK_NULL_HANDLE && hudRect.extent.width > 0 && hudRect.extent.height > 0) {
             barrier(f, b.c);
             VkImageSubresourceLayers l{ VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };

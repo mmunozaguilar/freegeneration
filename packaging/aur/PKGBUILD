@@ -8,6 +8,7 @@ url='https://github.com/mmunozaguilar/freegeneration'
 # freegeneration (incl. FGNet y FGTemp) y AMD FidelityFX FSR 1 (linux/escala/) usan MIT.
 license=('MIT')
 depends=(
+  'cairo'
   'dbus'
   'hicolor-icon-theme'
   'libdrm'

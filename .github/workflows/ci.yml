@@ -37,6 +37,7 @@ jobs:
             libwayland-bin \
             wayland-protocols \
             libpipewire-0.3-dev \
+            libcairo2-dev \
             libdrm-dev \
             libdbus-1-dev \
             pkg-config \

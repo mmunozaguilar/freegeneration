@@ -58,19 +58,23 @@ if(FG_BENCH_ONLY)
   return()
 endif()
 
+find_package(PkgConfig REQUIRED)
+pkg_check_modules(CAIRO REQUIRED IMPORTED_TARGET cairo)
+set(counter_spv ${CMAKE_CURRENT_BINARY_DIR}/ContadorSpv.h)
+add_custom_command(OUTPUT ${counter_spv} DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/contador.comp VERBATIM
+  COMMAND ${GLSLANG} --quiet --target-env vulkan1.2 -V -S comp --vn spvContador ${CMAKE_CURRENT_SOURCE_DIR}/contador.comp -o ${counter_spv})
 set(hud_spv ${CMAKE_CURRENT_BINARY_DIR}/HudOverlay.h)
 add_custom_command(OUTPUT ${hud_spv} DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/hud.comp VERBATIM
   COMMAND ${GLSLANG} --quiet --target-env vulkan1.2 -V -S comp --vn spvHudOverlay ${CMAKE_CURRENT_SOURCE_DIR}/hud.comp -o ${hud_spv})
 
-add_library(freegeneration_capa MODULE layer.cpp ${spv} ${hud_spv} ${CMAKE_CURRENT_BINARY_DIR}/Rcas.h)
+add_library(freegeneration_capa MODULE layer.cpp ${counter_spv} ${spv} ${hud_spv} ${CMAKE_CURRENT_BINARY_DIR}/Rcas.h)
 # Sin -static-libgcc: Wine mata hilos con pthread_exit y dos copias del desenrollador acaban en abort() al cerrar el juego.
-target_link_libraries(freegeneration_capa PRIVATE Vulkan::Headers Threads::Threads -static-libstdc++ -Wl,--no-undefined -Wl,--exclude-libs,ALL)
+target_link_libraries(freegeneration_capa PRIVATE PkgConfig::CAIRO Vulkan::Headers Threads::Threads -static-libstdc++ -Wl,--no-undefined -Wl,--exclude-libs,ALL)
 add_executable(video video.cpp ${spv} ${CMAKE_CURRENT_BINARY_DIR}/Rcas.h)
 target_link_libraries(video PRIVATE Vulkan::Vulkan)
 add_dependencies(video freegeneration_capa) # con make -j, los dos generarían los mismos .h a la vez
 
 # Versión externa: captura la ventana y dibuja encima
-find_package(PkgConfig REQUIRED)
 pkg_check_modules(PW REQUIRED IMPORTED_TARGET libpipewire-0.3 wayland-client libdrm dbus-1)
 pkg_get_variable(WP wayland-protocols pkgdatadir)
 set(P ${CMAKE_CURRENT_SOURCE_DIR}/protocolos)
@@ -85,7 +89,7 @@ foreach(x zkde-screencast=${P}/zkde-screencast-unstable-v1.xml plasma-window=${P
   list(APPEND proto ${n}.h ${n}.c)
 endforeach()
 add_executable(fuera fuera.cpp ${proto} ${spv} ${escala})
-target_link_libraries(fuera PRIVATE Vulkan::Vulkan PkgConfig::PW)
+target_link_libraries(fuera PRIVATE Vulkan::Vulkan PkgConfig::CAIRO Threads::Threads PkgConfig::PW)
 add_dependencies(fuera video)
 
 # Sin dependencia Qt/KDE en el motor ni en la capa Vulkan.
