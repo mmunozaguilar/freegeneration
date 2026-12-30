@@ -79,7 +79,7 @@ static int ini(const wchar_t* sec, const wchar_t* k) {
     wchar_t p[MAX_PATH]; ExpandEnvironmentStringsW(L"%LOCALAPPDATA%\\freegeneration\\config.ini", p, MAX_PATH);
     return GetPrivateProfileIntW(sec, k, -1, p);
 }
-enum { ESTADO = 2001, COMBO = 2003, ANADIR = 2004, QUITAR = 2005 };
+enum { ESTADO = 2001, COMBO = 2003, ANADIR = 2004, QUITAR = 2005, MOTIVO = 2027 };
 
 // La GUI abierta dice ser la 0.0.1 y su «GitHub» es el servidor de prueba.sh, que da mal la primera suma.
 static int actualiza() {
@@ -143,6 +143,7 @@ int main(int argc, char**) {
     atajo(); es("el atajo apaga", !e->vivo);
     e->initHr = E_INVALIDARG; atajo();
     es("fallo de captura: se explica en la ventana", tiene(texto(ESTADO), L"No se pudo activar en juegoя.exe"));
+    es("y dice el motivo, qué hacer y el código", tiene(texto(MOTIVO), L"ventana sin bordes") && tiene(texto(MOTIVO), L"0x80070057") && IsWindowVisible(GetDlgItem(g_gui, MOTIVO)));
     e->initHr = S_OK; e->teclaOk = 0; atajo();
     es("con Insert ocupada tambien arranca", e->vivo == 1);
 

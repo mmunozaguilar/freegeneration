@@ -16,7 +16,11 @@
 #include <commctrl.h>
 #include <shlobj.h>
 #include <objbase.h>
+#include <objidl.h>
+#include <gdiplus.h>
 #include <dxgi.h>
+#include <dwmapi.h>
+#include <initializer_list>
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
@@ -78,7 +82,11 @@ enum CtrlId {
     IDC_GPU_COMBO      = 2023,
     IDC_ASPECT_COMBO   = 2024,
     IDC_VIDEO_CHK      = 2025,
-    IDC_BALANCE_COMBO  = 2026
+    IDC_BALANCE_COMBO  = 2026,
+    IDC_NOTICE         = 2027,
+    IDC_FILL_CHK       = 2028,
+    IDC_BTN_MORE       = 2029,
+    IDC_PLATE_FIRST    = 2030  // 1x a 6x y Auto: 2030 a 2036
 };
 
 // Firmas de freegeneration.dll cargada dinámicamente
@@ -241,6 +249,7 @@ static std::wstring g_activeExe;
 static bool g_activeIsProfile = false;
 static ULONGLONG g_startedAt = 0;
 static std::wstring g_notice;             // último aviso, visible en la ventana mientras no haya motor en marcha
+static std::wstring g_noticeText;         // su motivo y qué hacer
 static std::wstring g_hotkey = L"Ctrl+Alt+S"; // vacío si todos los atajos estaban ocupados
 
 static HWND g_focusCandidateHwnd = nullptr;
@@ -253,6 +262,9 @@ static std::wstring g_manualPausedExe;
 // Handles de controles
 static HWND g_lblStatus = nullptr;
 static HWND g_btnToggle = nullptr;
+static HWND g_lblNotice = nullptr;        // motivo del último aviso y qué hacer
+static HWND g_chkFill = nullptr;
+static HWND g_btnMore = nullptr;
 static HWND g_btnUpdate = nullptr;
 static std::wstring g_newTag;             // «v1.2.3» si hay una versión más nueva publicada
 static bool g_updating = false;
@@ -654,9 +666,10 @@ static void updateTrayTip(const wchar_t* text) {
     Shell_NotifyIconW(NIM_MODIFY, &g_nid);
 }
 
-// Aviso corto en la ventana y completo en la bandeja (con un juego delante no se puede abrir un diálogo).
+// Aviso en la ventana y en la bandeja (con un juego delante no se puede abrir un diálogo).
 static void notify(const std::wstring& title, const std::wstring& text) {
     g_notice = title;
+    g_noticeText = text;
     if (!g_trayAdded) return;
     wcsncpy_s(g_nid.szInfoTitle, title.c_str(), _TRUNCATE);
     wcsncpy_s(g_nid.szInfo, text.c_str(), _TRUNCATE);
@@ -666,13 +679,13 @@ static void notify(const std::wstring& title, const std::wstring& text) {
 }
 
 static std::wstring engineErrorText(HRESULT hr) {
+    wchar_t code[32];
+    swprintf_s(code, L"\nCódigo: 0x%08lx", (unsigned long)hr);
     if (hr == REGDB_E_CLASSNOTREG || hr == E_NOINTERFACE)
-        return L"Este Windows no permite capturar ventanas: hace falta Windows 10 versión 1903 o más nuevo.";
+        return std::wstring(L"Este Windows no permite capturar ventanas: hace falta Windows 10 versión 1903 o más nuevo.") + code;
     if (hr == E_INVALIDARG || hr == E_ACCESSDENIED)
-        return L"Windows no deja capturar esa ventana. Ponga el juego en ventana sin bordes y pruebe otra vez.";
-    wchar_t code[16];
-    swprintf_s(code, L"0x%08lx", (unsigned long)hr);
-    return std::wstring(L"No se pudo empezar (") + code + L"). Actualice el controlador de la tarjeta gráfica y ponga el juego en ventana sin bordes.";
+        return std::wstring(L"Windows no deja capturar esa ventana. En las opciones de vídeo del juego ponga «ventana sin bordes» en lugar de pantalla completa y actívela otra vez.") + code;
+    return std::wstring(L"No se pudo empezar. Actualice el controlador de la tarjeta gráfica y ponga el juego en ventana sin bordes.") + code;
 }
 
 static std::wstring hotkeyHint() {
@@ -681,6 +694,278 @@ static std::wstring hotkeyHint() {
 
 static bool activeCanHaveProfile() {
     return g_running && !g_activeIsProfile && !isIgnoredSystemExe(g_activeExe);
+}
+
+// ---------------------------------------------------------------- dibujo
+// Mismo aspecto que la ventana de Linux (linux/ventana.qml). Los controles siguen siendo los de Windows
+// (teclado, lectores de pantalla y mensajes de siempre); aquí solo se cambia cómo se pintan.
+namespace gp = Gdiplus;
+static constexpr int WIN_W = 880, WIN_H = 604, HEADER_H = 250;
+static constexpr float SLANT = 0.21f;
+static constexpr COLORREF BASE = RGB(13, 17, 25), RAISED = RGB(29, 35, 47), LINE = RGB(84, 98, 120),
+                          ACCENT = RGB(99, 155, 245), INK = RGB(240, 242, 245), SOFT = RGB(172, 180, 194), WARN = RGB(245, 176, 76);
+enum Kind { K_BUTTON, K_MAIN, K_CHECK, K_PLATE, K_COMBO, K_SLIDER, K_PLAIN };
+struct Item { HWND h; int x, y, w, hh, page; bool bold; Kind kind; };
+static std::vector<Item> g_items;
+static int g_shownPage = 1;               // de Item::page: 0 = siempre visible, 1 = ajustes corrientes, 2 = «Más ajustes»
+static HWND g_tips = nullptr, g_hover = nullptr;
+static HFONT g_fontHead = nullptr, g_fontSub = nullptr, g_fontSmall = nullptr;
+static HDC g_bgDc = nullptr;              // la ventana ya pintada; cada control copia de aquí su fondo
+static HBITMAP g_bgBmp = nullptr;
+static HBRUSH g_raisedBrush = nullptr;
+static std::wstring g_head, g_sub, g_subAccent, g_body; // cabecera: titular, segunda línea, cifra en azul y motivo del aviso
+static int g_headMult = 2;
+static WNDPROC g_oldProc[3] = {};         // botón, lista, deslizador
+
+static gp::Color col(COLORREF c, int a = 255) { return gp::Color((BYTE)a, GetRValue(c), GetGValue(c), GetBValue(c)); }
+
+static void slanted(gp::Graphics& g, const gp::Brush& b, float x, float y, float w, float h) { // w incluye la inclinación
+    const float k = h * SLANT;
+    const gp::PointF p[] = { {x + k, y}, {x + w, y}, {x + w - k, y + h}, {x, y + h} };
+    g.FillPolygon(&b, p, 4);
+}
+
+static void roundPath(gp::GraphicsPath& p, float x, float y, float w, float h, float r) {
+    const float d = r * 2;
+    p.AddArc(x, y, d, d, 180, 90); p.AddArc(x + w - d, y, d, d, 270, 90);
+    p.AddArc(x + w - d, y + h - d, d, d, 0, 90); p.AddArc(x, y + h - d, d, d, 90, 90);
+    p.CloseFigure();
+}
+static void roundBox(gp::Graphics& g, float x, float y, float w, float h, float r, const gp::Brush* fill, const gp::Pen* pen) {
+    gp::GraphicsPath p; roundPath(p, x, y, w, h, r);
+    if (fill) g.FillPath(fill, &p);
+    if (pen) g.DrawPath(pen, &p);
+}
+
+static void ink(HDC dc, const std::wstring& t, RECT rc, HFONT f, COLORREF c, UINT flags) {
+    SelectObject(dc, f); SetBkMode(dc, TRANSPARENT); SetTextColor(dc, c);
+    DrawTextW(dc, t.c_str(), -1, &rc, flags | DT_NOPREFIX);
+}
+
+static RECT sr(int x, int y, int w, int h) { return { S(x), S(y), S(x + w), S(y + h) }; }
+
+static void renderBackground() {
+    HDC wnd = GetDC(g_hwnd);
+    if (!g_bgDc) g_bgDc = CreateCompatibleDC(wnd);
+    HBITMAP bmp = CreateCompatibleBitmap(wnd, S(WIN_W), S(WIN_H));
+    ReleaseDC(g_hwnd, wnd);
+    SelectObject(g_bgDc, bmp);
+    if (g_bgBmp) DeleteObject(g_bgBmp);
+    g_bgBmp = bmp;
+    {
+        gp::Graphics g(g_bgDc);
+        g.SetSmoothingMode(gp::SmoothingModeAntiAlias);
+        g.Clear(col(BASE));
+        g.ScaleTransform(g_dpi / 96.0f, g_dpi / 96.0f);
+        // Tiras inclinadas: cada una es un cuadro; el borde dice si es del juego (blanco) o generado (azul).
+        for (int i = 0; i < 9; ++i) {
+            const float x = i * 104.0f - 48.0f, w = 52.0f + HEADER_H * SLANT;
+            gp::LinearGradientBrush fade(gp::PointF(0, -1), gp::PointF(0, (float)HEADER_H + 1),
+                                         gp::Color((BYTE)(110 + i * 14), (BYTE)(26 + i * 5), (BYTE)(62 + i * 8), (BYTE)(124 + i * 11)), gp::Color(0, 13, 17, 25));
+            slanted(g, fade, x, 0, w, (float)HEADER_H);
+            gp::SolidBrush head(col(i % g_headMult == 0 ? INK : ACCENT));
+            slanted(g, head, x + (HEADER_H - 5) * SLANT, 0, 52.0f + 5 * SLANT, 5);
+        }
+        gp::SolidBrush raised(col(RAISED)), white(col(INK)), blue(col(ACCENT)), warn(col(WARN));
+        roundBox(g, 646, 18, 202, 32, 4, &raised, nullptr);
+        slanted(g, white, 658, 27, 11, 14);
+        slanted(g, blue, 748, 27, 11, 14);
+        if (!g_body.empty()) {
+            roundBox(g, 456, 66, 392, 128, 4, &raised, nullptr);
+            slanted(g, warn, 470, 80, 9, 18);
+        }
+        roundBox(g, 176, 314, 72, 32, 4, &raised, nullptr); // marco de «Fps que busca Auto»
+    }
+    ink(g_bgDc, L"Del juego", sr(675, 18, 70, 32), g_fontSmall, INK, DT_SINGLELINE | DT_VCENTER);
+    ink(g_bgDc, L"Generados", sr(765, 18, 80, 32), g_fontSmall, INK, DT_SINGLELINE | DT_VCENTER);
+    if (!g_body.empty()) {
+        ink(g_bgDc, g_head, sr(32, 86, 400, 108), g_fontSub, INK, DT_WORDBREAK | DT_END_ELLIPSIS);
+    } else {
+        ink(g_bgDc, g_head, sr(32, 66, 816, 58), g_fontHead, INK, DT_SINGLELINE | DT_NOCLIP | DT_VCENTER | DT_END_ELLIPSIS);
+        RECT line = sr(32, 124, 816, 42), used = line;
+        ink(g_bgDc, g_sub, line, g_fontSub, INK, DT_SINGLELINE | DT_NOCLIP | DT_VCENTER | DT_END_ELLIPSIS);
+        DrawTextW(g_bgDc, g_sub.c_str(), -1, &used, DT_SINGLELINE | DT_CALCRECT | DT_NOPREFIX);
+        line.left = used.right + S(8);
+        ink(g_bgDc, g_subAccent, line, g_fontSub, ACCENT, DT_SINGLELINE | DT_NOCLIP | DT_VCENTER);
+    }
+    GdiFlush();
+    SelectObject(g_bgDc, GetStockObject(OEM_FIXED_FONT));
+}
+
+static void setText(HWND h, const std::wstring& t) { // sin repintar si no cambia
+    wchar_t now[512]{};
+    GetWindowTextW(h, now, 512);
+    if (t != now) SetWindowTextW(h, t.c_str());
+}
+
+static void setHeader(const std::wstring& head, const std::wstring& sub, const std::wstring& accent, const std::wstring& body, int mult) {
+    mult = std::max(mult, 1);
+    if (g_bgBmp && head == g_head && sub == g_sub && accent == g_subAccent && body == g_body && mult == g_headMult) return;
+    g_head = head; g_sub = sub; g_subAccent = accent; g_body = body; g_headMult = mult;
+    renderBackground();
+    setText(g_lblNotice, body);
+    ShowWindow(g_lblNotice, body.empty() ? SW_HIDE : SW_SHOWNA);
+    RECT rc = sr(0, 0, WIN_W, HEADER_H);
+    RedrawWindow(g_hwnd, &rc, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
+}
+
+static void paintControl(HWND h, Kind kind) {
+    PAINTSTRUCT ps;
+    HDC out = BeginPaint(h, &ps);
+    RECT rc; GetClientRect(h, &rc);
+    POINT at{}; MapWindowPoints(h, g_hwnd, &at, 1);
+    HDC dc = CreateCompatibleDC(out);
+    HBITMAP bmp = CreateCompatibleBitmap(out, std::max(rc.right, 1L), std::max(rc.bottom, 1L));
+    HGDIOBJ oldBmp = SelectObject(dc, bmp), oldFont = GetCurrentObject(dc, OBJ_FONT);
+    BitBlt(dc, 0, 0, rc.right, rc.bottom, g_bgDc, at.x, at.y, SRCCOPY);
+
+    const bool on = IsWindowEnabled(h), focus = GetFocus() == h, hover = on && g_hover == h;
+    const bool checked = (kind == K_CHECK || kind == K_PLATE) && SendMessageW(h, BM_GETCHECK, 0, 0) == BST_CHECKED;
+    const bool down = kind != K_COMBO && kind != K_SLIDER && (SendMessageW(h, BM_GETSTATE, 0, 0) & BST_PUSHED);
+    const float u = g_dpi / 96.0f, W = (float)rc.right, H = (float)rc.bottom;
+    const COLORREF text = on ? INK : LINE;
+    wchar_t label[256]{};
+    GetWindowTextW(h, label, 256);
+    RECT tr = rc;
+    COLORREF tc = text;
+    HFONT font = g_font;
+    UINT flags = DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_END_ELLIPSIS;
+    {
+        gp::Graphics g(dc);
+        g.SetSmoothingMode(gp::SmoothingModeAntiAlias);
+        gp::SolidBrush raised(col(hover ? RGB(41, 49, 65) : RAISED)), line(col(LINE)), accent(col(on ? ACCENT : LINE)), white(col(text)), base(col(BASE));
+        gp::Pen edge(col(hover ? INK : LINE), u), ring(col(INK), 2 * u);
+        switch (kind) {
+        case K_MAIN:
+        case K_BUTTON: {
+            gp::SolidBrush strong(col(down ? RGB(74, 128, 214) : hover ? RGB(130, 176, 250) : ACCENT));
+            gp::SolidBrush quiet(col(down ? LINE : hover ? RGB(41, 49, 65) : BASE));
+            const bool filled = on && (kind == K_MAIN || h == g_btnUpdate);
+            roundBox(g, u, u, W - 2 * u, H - 2 * u, 4 * u, filled ? &strong : &quiet, focus ? &ring : filled ? nullptr : &edge);
+            if (filled) tc = BASE;
+            font = g_fontBold;
+            break;
+        }
+        case K_CHECK: {
+            const float y = (H - 22 * u) / 2, r = 11 * u;
+            roundBox(g, 2 * u, y, 42 * u, 22 * u, r, checked ? &accent : &raised, focus ? &ring : checked ? nullptr : &edge);
+            gp::SolidBrush ball(col(checked ? BASE : on ? SOFT : LINE));
+            g.FillEllipse(&ball, checked ? 25 * u : 5 * u, y + 3 * u, 16 * u, 16 * u);
+            tr.left = S(56);
+            flags = DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS;
+            break;
+        }
+        case K_PLATE: {
+            slanted(g, checked ? accent : raised, 0, 0, W, H);
+            if (focus) {
+                const float k = H * SLANT, i = 3 * u;
+                const gp::PointF p[] = { {k + i, i}, {W - i, i}, {W - k - i, H - i}, {i, H - i} };
+                gp::Pen inner(col(checked ? BASE : INK), 2 * u);
+                g.DrawPolygon(&inner, p, 4);
+            }
+            const int n = GetDlgCtrlID(h) - IDC_PLATE_FIRST + 1; // 7 = Auto
+            for (int i = 0; i < 6; ++i) { // la cadencia: un cuadro del juego y los que se generan detrás
+                const int a = n == 7 ? (i ? 230 - i * 34 : 255) : i < n ? 255 : 46;
+                gp::SolidBrush dash(col(checked ? BASE : i ? ACCENT : INK, a));
+                slanted(g, dash, W / 2 - 30 * u + i * 9 * u - 1 * u, H - 28 * u, 9 * u, 12 * u);
+            }
+            tr.bottom = rc.bottom - S(26);
+            tr.left += S(6);
+            font = g_fontSub;
+            if (checked) tc = BASE;
+            break;
+        }
+        case K_COMBO: {
+            roundBox(g, u, u, W - 2 * u, H - 2 * u, 4 * u, &raised, focus ? &ring : hover ? &edge : nullptr);
+            gp::Pen arrow(col(on ? SOFT : LINE), 1.6f * u);
+            const gp::PointF p[] = { {W - 22 * u, H / 2 - 2 * u}, {W - 17 * u, H / 2 + 3 * u}, {W - 12 * u, H / 2 - 2 * u} };
+            g.DrawLines(&arrow, p, 3);
+            const int sel = (int)SendMessageW(h, CB_GETCURSEL, 0, 0);
+            label[0] = 0;
+            if (sel >= 0 && SendMessageW(h, CB_GETLBTEXTLEN, sel, 0) < 255) SendMessageW(h, CB_GETLBTEXT, sel, (LPARAM)label);
+            tr.left = S(12); tr.right -= S(30);
+            flags = DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS;
+            break;
+        }
+        case K_SLIDER: {
+            RECT thumb{}; SendMessageW(h, TBM_GETTHUMBRECT, 0, (LPARAM)&thumb);
+            const float x = (thumb.left + thumb.right) / 2.0f, y = H / 2;
+            g.FillRectangle(&line, 6 * u, y - 2 * u, W - 12 * u, 4 * u);
+            g.FillRectangle(&accent, 6 * u, y - 2 * u, std::max(x - 6 * u, 0.0f), 4 * u);
+            if (focus) roundBox(g, x - 10 * u, y - 13 * u, 20 * u, 26 * u, 4 * u, &base, &ring);
+            slanted(g, white, x - 7 * u, y - 10 * u, 14 * u, 20 * u);
+            label[0] = 0;
+            break;
+        }
+        case K_PLAIN: break;
+        }
+    }
+    ink(dc, label, tr, font, tc, flags);
+    BitBlt(out, 0, 0, rc.right, rc.bottom, dc, 0, 0, SRCCOPY);
+    SelectObject(dc, oldFont); SelectObject(dc, oldBmp);
+    DeleteObject(bmp); DeleteDC(dc);
+    EndPaint(h, &ps);
+}
+
+static LRESULT CALLBACK controlProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
+    const Kind kind = (Kind)GetWindowLongPtrW(h, GWLP_USERDATA);
+    const WNDPROC old = g_oldProc[kind == K_COMBO ? 1 : kind == K_SLIDER ? 2 : 0];
+    switch (msg) {
+    case WM_PAINT: paintControl(h, kind); return 0;
+    case WM_ERASEBKGND: return 1;
+    case WM_MOUSEMOVE:
+        if (g_hover != h) {
+            g_hover = h;
+            TRACKMOUSEEVENT t{ sizeof(t), TME_LEAVE, h, 0 }; TrackMouseEvent(&t);
+            InvalidateRect(h, nullptr, FALSE);
+        }
+        break;
+    case WM_MOUSELEAVE:
+        if (g_hover == h) g_hover = nullptr;
+        InvalidateRect(h, nullptr, FALSE);
+        break;
+    // Con estos, Windows pinta encima sin pasar por WM_PAINT: se calla el dibujo y se repinta el nuestro.
+    case BM_SETCHECK: case BM_SETSTATE: case CB_SETCURSEL: case WM_SETTEXT: case WM_ENABLE: case WM_SETFOCUS: case WM_KILLFOCUS: {
+        const bool shown = (GetWindowLongPtrW(h, GWL_STYLE) & WS_VISIBLE) != 0; // WM_SETREDRAW volvería visible uno oculto
+        if (shown) DefWindowProcW(h, WM_SETREDRAW, FALSE, 0);
+        const LRESULT r = CallWindowProcW(old, h, msg, wp, lp);
+        if (shown) { DefWindowProcW(h, WM_SETREDRAW, TRUE, 0); InvalidateRect(h, nullptr, FALSE); }
+        return r;
+    }
+    }
+    const LRESULT r = CallWindowProcW(old, h, msg, wp, lp);
+    if ((kind == K_COMBO && (msg == WM_LBUTTONDOWN || msg == WM_LBUTTONUP || msg == WM_COMMAND || msg == WM_KEYDOWN || msg == WM_CAPTURECHANGED)) ||
+        (kind == K_SLIDER && (msg == TBM_SETPOS || msg == WM_LBUTTONDOWN || msg == WM_KEYDOWN || msg == WM_MOUSEWHEEL || (msg == WM_MOUSEMOVE && (wp & MK_LBUTTON)))))
+        InvalidateRect(h, nullptr, FALSE);
+    return r;
+}
+
+static void drawListItem(const DRAWITEMSTRUCT& d) {
+    if (d.itemState & ODS_COMBOBOXEDIT) { InvalidateRect(d.hwndItem, nullptr, FALSE); return; } // la parte cerrada es de paintControl
+    if (d.itemID == (UINT)-1) return;
+    const bool sel = (d.itemState & ODS_SELECTED) != 0;
+    HBRUSH b = CreateSolidBrush(sel ? ACCENT : RAISED);
+    FillRect(d.hDC, &d.rcItem, b); DeleteObject(b);
+    wchar_t t[256]{};
+    if (SendMessageW(d.hwndItem, CB_GETLBTEXTLEN, d.itemID, 0) < 255) SendMessageW(d.hwndItem, CB_GETLBTEXT, d.itemID, (LPARAM)t);
+    RECT r = d.rcItem; r.left += S(12); r.right -= S(6);
+    ink(d.hDC, t, r, g_font, sel ? BASE : INK, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+}
+
+static HICON makeIcon(int px) {
+    gp::Bitmap b(px, px, PixelFormat32bppARGB);
+    {
+        gp::Graphics g(&b);
+        g.SetSmoothingMode(gp::SmoothingModeAntiAlias);
+        const float u = px / 32.0f;
+        gp::SolidBrush base(col(BASE)), white(col(INK)), blue(col(ACCENT));
+        roundBox(g, 0, 0, 32 * u, 32 * u, 6 * u, &base, nullptr);
+        slanted(g, white, 4 * u, 7 * u, 11 * u, 18 * u);
+        slanted(g, blue, 13 * u, 7 * u, 11 * u, 18 * u);
+        slanted(g, blue, 22 * u, 7 * u, 8 * u, 18 * u);
+    }
+    HICON icon = nullptr;
+    return b.GetHICON(&icon) == gp::Ok ? icon : LoadIconW(nullptr, IDI_APPLICATION);
 }
 
 static void refreshStatusUi() {
@@ -724,7 +1009,7 @@ static void refreshStatusUi() {
     } else if (active && realFps > 0.5f) {
         if (!g_activeExe.empty()) {
             wchar_t tail[64]{};
-            swprintf_s(tail, L" (%dx)  ·  %.0f → %.0f FPS", mult, realFps, outFps);
+            swprintf_s(tail, L" (%dx)", mult);
             std::wstring s = g_activeExe + tail + (g_activeIsProfile ? L"  ·  Su perfil" : L"  ·  Global");
             wchar_t tipTail[32]{};
             swprintf_s(tipTail, L" (%dx)", mult);
@@ -746,9 +1031,28 @@ static void refreshStatusUi() {
             wcsncpy_s(tip, L"freegeneration — Capturando", _TRUNCATE);
         }
     }
-    SetWindowTextW(g_lblStatus, status);
-    SetWindowTextW(g_btnToggle, ((g_running ? L"Detener" : L"Activar") + hotkeyHint()).c_str());
-    SetWindowTextW(g_btnAddProf, activeCanHaveProfile() ? L"+ Este juego" : L"+ Añadir…");
+    setText(g_lblStatus, status);
+    setText(g_btnToggle, (g_running ? L"Detener" : L"Activar") + hotkeyHint());
+    setText(g_btnAddProf, activeCanHaveProfile() ? L"+ Este juego" : L"+ Añadir…");
+    if (g_running != (IsWindowVisible(g_lblStatus) != FALSE)) ShowWindow(g_lblStatus, g_running ? SW_SHOWNA : SW_HIDE);
+
+    const ProfileSettings& shown = currentSettingsRef();
+    const int cadence = shown.adaptive ? 2 : shown.mult;
+    if (!g_dll.mod) {
+        setHeader(L"Falta freegeneration.dll", L"", L"", L"El programa no la encuentra en su carpeta. Vuelva a instalar freegeneration; si el antivirus la borró, permítala antes.", cadence);
+    } else if (g_running) {
+        std::wstring name = g_activeExe.empty() ? L"Juego activo" : g_activeExe;
+        if (name.size() > 4 && name.compare(name.size() - 4, 4, L".exe") == 0) name.resize(name.size() - 4);
+        if (g_enginePaused) setHeader(name, L"En pausa: pulse Insert para seguir", L"", L"", 1);
+        else if (active && realFps > 0.5f) setHeader(name, L"El juego dibuja " + std::to_wstring(std::lround(realFps)) + L", usted ve", std::to_wstring(std::lround(outFps)), L"", mult);
+        else setHeader(name, L"Esperando cuadros del juego…", L"", L"", mult);
+    } else if (g_autoEnable && g_focusTicks > 0 && !g_focusCandidateExe.empty()) {
+        setHeader(L"Activando…", g_focusCandidateExe, L"", L"", cadence);
+    } else if (!g_notice.empty()) {
+        setHeader(g_notice, L"", L"", g_noticeText, cadence);
+    } else {
+        setHeader(L"En espera", g_hotkey.empty() ? L"Abra un juego que tenga perfil" : L"Abra su juego y pulse " + g_hotkey, L"", L"", cadence);
+    }
     updateTrayTip(tip);
 }
 
@@ -854,16 +1158,6 @@ static void toggleEngine(bool fromHotkey) {
         stopEngine(true);
     } else {
         HWND fg = GetForegroundWindow();
-        if (!fromHotkey && fg == g_hwnd) {
-            ShowWindow(g_hwnd, SW_HIDE);
-            MessageBoxW(nullptr, g_hotkey.empty()
-                ? L"Otro programa usa los atajos de freegeneration. Añada un perfil para el juego y se activará solo al abrirlo."
-                : (L"Vaya a la ventana del juego y pulse " + g_hotkey + L" para activar freegeneration sobre ella.").c_str(),
-                L"freegeneration", MB_ICONINFORMATION);
-            ShowWindow(g_hwnd, SW_SHOW);
-            refreshStatusUi();
-            return;
-        }
         // Inicio manual: limpia cualquier pausa previa y aplica el perfil si coincide el .exe.
         g_manualPausedHwnd = nullptr;
         g_manualPausedExe.clear();
@@ -873,7 +1167,9 @@ static void toggleEngine(bool fromHotkey) {
         // Los juegos UWP viven dentro de applicationframehost.exe: esos sí se pueden activar a mano.
         if (!fg || pid == GetCurrentProcessId() ||
             (!fgExe.empty() && isIgnoredSystemExe(fgExe) && fgExe != L"applicationframehost.exe")) {
-            notify(L"Primero vaya a la ventana del juego", L"Con el juego delante, pulse " + (g_hotkey.empty() ? std::wstring(L"el atajo") : g_hotkey) + L".");
+            notify(L"Primero vaya a la ventana del juego", g_hotkey.empty()
+                ? std::wstring(L"Otro programa usa los atajos de freegeneration. Añada un perfil para el juego y se activará solo al abrirlo.")
+                : L"Con el juego delante, pulse " + g_hotkey + L". Si el juego está en pantalla completa, póngalo antes en ventana sin bordes.");
             refreshStatusUi();
             return;
         }
@@ -1117,6 +1413,14 @@ static void rebuildGpuComboForValue(const std::wstring& gpuVal) {
     SendMessageW(g_cbGpu, CB_SETCURSEL, selIdx, 0);
 }
 
+// Las placas son la cara visible de g_cbMult y g_cbAdapt, que guardan el valor. El objetivo solo vale en Auto.
+static void syncPlates(const ProfileSettings& s) {
+    CheckRadioButton(g_hwnd, IDC_PLATE_FIRST, IDC_PLATE_FIRST + 6, IDC_PLATE_FIRST + (s.adaptive ? 6 : s.mult - 1));
+    SendMessageW(g_chkFill, BM_SETCHECK, s.adaptive == 2 ? BST_CHECKED : BST_UNCHECKED, 0);
+    EnableWindow(g_chkFill, s.adaptive != 0);
+    EnableWindow(g_edTarget, s.adaptive != 0);
+}
+
 static void syncControlsFromConfig() {
     g_updatingUi = true;
     const bool isProfile = (g_selectedProfileIdx > 0 && static_cast<size_t>(g_selectedProfileIdx - 1) < g_profiles.size());
@@ -1143,8 +1447,8 @@ static void syncControlsFromConfig() {
     SendMessageW(g_slUi, TBM_SETPOS, TRUE, std::clamp(uPos, 0, 100));
     SendMessageW(g_slSharp, TBM_SETPOS, TRUE, shStep);
     wchar_t vb[16];
-    swprintf_s(vb, L"%.2f", s.flow); SetWindowTextW(g_lblFlow, vb);
-    swprintf_s(vb, L"%.2f", s.ui);   SetWindowTextW(g_lblUi, vb);
+    swprintf_s(vb, L"%.0f%%", s.flow * 100); SetWindowTextW(g_lblFlow, vb);
+    swprintf_s(vb, L"%.0f%%", s.ui * 100);   SetWindowTextW(g_lblUi, vb);
     swprintf_s(vb, L"%d%%", shStep * 10); SetWindowTextW(g_lblSharp, vb);
     const bool extrapOn = (s.extrapolate != 0);
     SendMessageW(g_chkPerf, BM_SETCHECK, s.perf ? BST_CHECKED : BST_UNCHECKED, 0);
@@ -1152,8 +1456,8 @@ static void syncControlsFromConfig() {
     SendMessageW(g_chkSmooth, BM_SETCHECK, (!extrapOn && s.smooth) ? BST_CHECKED : BST_UNCHECKED, 0);
     EnableWindow(g_chkSmooth, extrapOn ? FALSE : TRUE);
     SetWindowTextW(g_chkSmooth, extrapOn
-        ? L"Suavizar ritmo — anulado por Extrapolar"
-        : L"Suavizar ritmo de salida (FG_Smooth)");
+        ? L"Suavizar: lo anula Extrapolar"
+        : L"Suavizar (más retraso)");
     SendMessageW(g_chkLowLat, BM_SETCHECK, s.lowLatency ? BST_CHECKED : BST_UNCHECKED, 0);
     SendMessageW(g_chkExtrap, BM_SETCHECK, extrapOn ? BST_CHECKED : BST_UNCHECKED, 0);
     SendMessageW(g_chkVideo, BM_SETCHECK, s.video ? BST_CHECKED : BST_UNCHECKED, 0);
@@ -1173,9 +1477,7 @@ static void syncControlsFromConfig() {
     SendMessageW(g_chkAutoGlob, BM_SETCHECK, g_autoEnable ? BST_CHECKED : BST_UNCHECKED, 0);
     SendMessageW(g_chkHide, BM_SETCHECK, g_hideOnClose ? BST_CHECKED : BST_UNCHECKED, 0);
 
-    // El multiplicador solo aplica en modo Fijo; objetivo FPS en modos Adaptativo / Rellenar.
-    EnableWindow(g_cbMult, s.adaptive == 0);
-    EnableWindow(g_edTarget, s.adaptive != 0);
+    syncPlates(s);
     g_updatingUi = false;
 }
 
@@ -1219,12 +1521,12 @@ static void readControlsToConfig() {
         g_updatingUi = true;
         SendMessageW(g_chkSmooth, BM_SETCHECK, BST_UNCHECKED, 0);
         EnableWindow(g_chkSmooth, FALSE);
-        SetWindowTextW(g_chkSmooth, L"Suavizar ritmo — anulado por Extrapolar");
+        SetWindowTextW(g_chkSmooth, L"Suavizar: lo anula Extrapolar");
         g_updatingUi = false;
     } else {
         s.smooth = (SendMessageW(g_chkSmooth, BM_GETCHECK, 0, 0) == BST_CHECKED) ? 1 : 0;
         EnableWindow(g_chkSmooth, TRUE);
-        SetWindowTextW(g_chkSmooth, L"Suavizar ritmo de salida (FG_Smooth)");
+        SetWindowTextW(g_chkSmooth, L"Suavizar (más retraso)");
     }
     s.scale = std::clamp((int)SendMessageW(g_cbScale, CB_GETCURSEL, 0, 0), 0, 5);
     s.aspect = std::clamp((int)SendMessageW(g_cbAspect, CB_GETCURSEL, 0, 0), 0, 2);
@@ -1250,15 +1552,14 @@ static void readControlsToConfig() {
     }
 
     wchar_t vb[16];
-    swprintf_s(vb, L"%.2f", s.flow);
+    swprintf_s(vb, L"%.0f%%", s.flow * 100);
     SetWindowTextW(g_lblFlow, vb);
-    swprintf_s(vb, L"%.2f", s.ui);
+    swprintf_s(vb, L"%.0f%%", s.ui * 100);
     SetWindowTextW(g_lblUi, vb);
     swprintf_s(vb, L"%d%%", shStep * 10);
     SetWindowTextW(g_lblSharp, vb);
 
-    EnableWindow(g_cbMult, s.adaptive == 0);
-    EnableWindow(g_edTarget, s.adaptive != 0);
+    syncPlates(s);
 
     // Aplicar en vivo solo si no está corriendo o si el perfil editado es el que está activo.
     bool affectsLive = !g_running;
@@ -1511,9 +1812,10 @@ static void onUpdateMessage(WPARAM what, const std::wstring& text) {
     if (what == UPD_LAUNCHED) { SetWindowTextW(g_btnUpdate, L"Instalando…"); return; }
     if (what == UPD_FOUND) {
         g_newTag = text;
-        const std::wstring before = g_notice; // el botón ya lo dice: no tapar un aviso anterior
+        const std::wstring before = g_notice, beforeText = g_noticeText; // el botón ya lo dice: no tapar un aviso anterior
         notify(L"Hay una versión nueva: " + text, L"Pulse «Actualizar» en la ventana de freegeneration.");
         g_notice = before;
+        g_noticeText = beforeText;
     } else {
         g_updating = false;
         notify(L"No se pudo actualizar", text);
@@ -1524,21 +1826,172 @@ static void onUpdateMessage(WPARAM what, const std::wstring& text) {
     ShowWindow(g_btnUpdate, SW_SHOWNA);
 }
 
-static void createFonts() {
-    if (g_font) DeleteObject(g_font);
-    if (g_fontBold) DeleteObject(g_fontBold);
-    int h = -MulDiv(9, (int)g_dpi, 72);
-    g_font = CreateFontW(h, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
-                         OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
-    g_fontBold = CreateFontW(h, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
-                             OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
+static HFONT makeFont(int px, int weight, bool italic, const wchar_t* face) {
+    return CreateFontW(-S(px), 0, 0, 0, weight, italic, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
+                       CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, face);
 }
 
-static HWND addCtrl(const wchar_t* cls, const wchar_t* text, DWORD style, DWORD exStyle, int x, int y, int w, int h, int id, bool bold = false) {
-    HWND cw = CreateWindowExW(exStyle, cls, text, WS_CHILD | WS_VISIBLE | style,
+static void deleteFonts() {
+    for (HFONT* f : { &g_font, &g_fontBold, &g_fontSmall, &g_fontHead, &g_fontSub })
+        if (*f) { DeleteObject(*f); *f = nullptr; }
+}
+
+static void createFonts() {
+    deleteFonts();
+    g_font = makeFont(14, FW_NORMAL, false, L"Segoe UI");
+    g_fontBold = makeFont(14, FW_SEMIBOLD, false, L"Segoe UI");
+    g_fontSmall = makeFont(13, FW_NORMAL, false, L"Segoe UI");
+    g_fontHead = makeFont(50, FW_BOLD, true, L"Bahnschrift SemiBold Condensed");
+    g_fontSub = makeFont(29, FW_BOLD, true, L"Bahnschrift SemiBold Condensed");
+}
+
+// Coloca un control según los ppp de la pantalla (al crearlo y al cambiar de monitor).
+static void placeItem(const Item& i) {
+    SendMessageW(i.h, WM_SETFONT, (WPARAM)(i.bold ? g_fontBold : g_font), FALSE);
+    if (i.kind == K_COMBO) {
+        SendMessageW(i.h, CB_SETITEMHEIGHT, (WPARAM)-1, S(26));
+        SendMessageW(i.h, CB_SETITEMHEIGHT, 0, S(28));
+    }
+    SetWindowPos(i.h, nullptr, S(i.x), S(i.y), S(i.w), S(i.hh), SWP_NOZORDER | SWP_NOACTIVATE);
+}
+
+static HWND addCtrl(const wchar_t* cls, const wchar_t* text, DWORD style, Kind kind, int x, int y, int w, int h, int id,
+                    const wchar_t* tip = nullptr, int page = 0, bool bold = false) {
+    HWND cw = CreateWindowExW(0, cls, text, WS_CHILD | style | (page == 2 ? 0 : WS_VISIBLE),
                               S(x), S(y), S(w), S(h), g_hwnd, (HMENU)(INT_PTR)id, g_inst, nullptr);
-    if (cw) SendMessageW(cw, WM_SETFONT, (WPARAM)(bold ? g_fontBold : g_font), TRUE);
+    if (!cw) return nullptr;
+    if (kind != K_PLAIN) {
+        SetWindowLongPtrW(cw, GWLP_USERDATA, kind);
+        g_oldProc[kind == K_COMBO ? 1 : kind == K_SLIDER ? 2 : 0] = (WNDPROC)SetWindowLongPtrW(cw, GWLP_WNDPROC, (LONG_PTR)controlProc);
+    }
+    g_items.push_back({ cw, x, y, w, h, page, bold, kind });
+    placeItem(g_items.back());
+    if (tip) {
+        TOOLINFOW ti{};
+        ti.cbSize = TTTOOLINFOW_V1_SIZE; // sin manifiesto, comctl32 5.82 rechaza el tamaño nuevo
+        ti.uFlags = TTF_IDISHWND | TTF_SUBCLASS;
+        ti.hwnd = g_hwnd;
+        ti.uId = (UINT_PTR)cw;
+        ti.lpszText = const_cast<wchar_t*>(tip);
+        SendMessageW(g_tips, TTM_ADDTOOLW, 0, (LPARAM)&ti);
+    }
     return cw;
+}
+
+static HWND addLabel(const wchar_t* text, int x, int y, int w, int page = 0) {
+    return addCtrl(L"STATIC", text, SS_LEFT | SS_ENDELLIPSIS, K_PLAIN, x, y, w, 20, 0, nullptr, page);
+}
+static HWND addSwitch(const wchar_t* text, int x, int y, int id, const wchar_t* tip, int page = 0) {
+    return addCtrl(L"BUTTON", text, BS_AUTOCHECKBOX | WS_TABSTOP, K_CHECK, x, y, 270, 30, id, tip, page);
+}
+static HWND addCombo(const wchar_t* label, int x, int y, int id, const wchar_t* tip, int page, std::initializer_list<const wchar_t*> options) {
+    addLabel(label, x, y, 256, page);
+    HWND h = addCtrl(L"COMBOBOX", L"", CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS | WS_VSCROLL | WS_TABSTOP,
+                     K_COMBO, x, y + 22, 256, 240, id, tip, page);
+    for (auto o : options) SendMessageW(h, CB_ADDSTRING, 0, (LPARAM)o);
+    return h;
+}
+static HWND addSlider(const wchar_t* label, int x, int y, int id, int lo, int hi, HWND* value, int valueId, const wchar_t* tip, int page) {
+    addLabel(label, x, y, 200, page);
+    *value = addCtrl(L"STATIC", L"", SS_RIGHT, K_PLAIN, x + 200, y, 50, 20, valueId, nullptr, page);
+    HWND h = addCtrl(TRACKBAR_CLASSW, label, TBS_HORZ | TBS_NOTICKS | WS_TABSTOP, K_SLIDER, x - 6, y + 24, 262, 28, id, tip, page);
+    SendMessageW(h, TBM_SETRANGE, TRUE, MAKELPARAM(lo, hi));
+    return h;
+}
+
+static void showPage(int page) {
+    g_shownPage = page;
+    for (const Item& i : g_items)
+        if (i.page) ShowWindow(i.h, i.page == page ? SW_SHOWNA : SW_HIDE);
+    setText(g_btnMore, page == 2 ? L"Volver" : L"Más ajustes");
+}
+
+static void createControls() {
+    g_tips = CreateWindowExW(WS_EX_TOPMOST, TOOLTIPS_CLASSW, nullptr, WS_POPUP | TTS_ALWAYSTIP | TTS_NOPREFIX,
+                             CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, g_hwnd, nullptr, g_inst, nullptr);
+    SendMessageW(g_tips, TTM_SETMAXTIPWIDTH, 0, S(340));
+    SendMessageW(g_tips, TTM_SETDELAYTIME, TTDT_AUTOPOP, 20000);
+
+    addCtrl(L"STATIC", *FG_VERSION ? L"freegeneration " FG_VERSION : L"freegeneration", SS_LEFT | SS_ENDELLIPSIS, K_PLAIN, 32, 18, 560, 20, 0, nullptr, 0, true);
+    g_lblStatus = addCtrl(L"STATIC", L"", SS_LEFT | SS_ENDELLIPSIS | SS_NOPREFIX, K_PLAIN, 32, 40, 560, 20, IDC_STATUS_BADGE);
+    g_lblNotice = addCtrl(L"STATIC", L"", SS_LEFT | SS_NOPREFIX, K_PLAIN, 490, 78, 346, 110, IDC_NOTICE);
+
+    g_btnToggle = addCtrl(L"BUTTON", L"Activar", BS_PUSHBUTTON | WS_TABSTOP, K_MAIN, 32, 174, 230, 36, IDC_BTN_TOGGLE,
+        L"Empieza o detiene la generación de cuadros. El atajo funciona con el juego delante.");
+    g_btnUpdate = addCtrl(L"BUTTON", L"", BS_PUSHBUTTON | WS_TABSTOP, K_BUTTON, 272, 174, 176, 36, IDM_UPDATE,
+        L"Descarga la versión nueva, comprueba que llegó bien, la instala y vuelve a abrir el programa.");
+    ShowWindow(g_btnUpdate, SW_HIDE);
+
+    static const wchar_t* const plates[7][2] = {
+        { L"1x", L"No genera nada: se ven solo los cuadros del juego." },
+        { L"2x", L"Genera 1 cuadro por cada uno del juego: a 60 fps se ven 120. Es el que menos GPU gasta al generar." },
+        { L"3x", L"Genera 2 cuadros por cada uno del juego: a 60 fps se ven 180. Gasta más GPU que 2x y se notan más los fallos." },
+        { L"4x", L"Genera 3 cuadros por cada uno del juego: a 45 fps se ven 180. Se notan más los fallos." },
+        { L"5x", L"Genera 4 cuadros por cada uno del juego. Para pantallas de 240 a 300 Hz." },
+        { L"6x", L"Genera 5 cuadros por cada uno del juego. Para pantallas de 240 a 360 Hz." },
+        { L"Auto", L"Decide solo cuántos cuadros generar para acercarse a los fps que se buscan." } };
+    for (int i = 0; i < 7; ++i)
+        addCtrl(L"BUTTON", plates[i][0], BS_AUTORADIOBUTTON | BS_PUSHLIKE | (i ? 0 : WS_GROUP | WS_TABSTOP), K_PLATE,
+                32 + i * 70, 226, i == 6 ? 100 : 80, 76, IDC_PLATE_FIRST + i, plates[i][1]);
+    // Guardan el valor que muestran las placas; no se ven.
+    g_cbMult = CreateWindowExW(0, L"COMBOBOX", L"", WS_CHILD | CBS_DROPDOWNLIST, 0, 0, 10, 10, g_hwnd, (HMENU)(INT_PTR)IDC_MULT_COMBO, g_inst, nullptr);
+    for (auto t : { L"1x", L"2x", L"3x", L"4x", L"5x", L"6x" }) SendMessageW(g_cbMult, CB_ADDSTRING, 0, (LPARAM)t);
+    g_cbAdapt = CreateWindowExW(0, L"COMBOBOX", L"", WS_CHILD | CBS_DROPDOWNLIST, 0, 0, 10, 10, g_hwnd, (HMENU)(INT_PTR)IDC_ADAPT_COMBO, g_inst, nullptr);
+    for (auto t : { L"Fijo", L"Adaptativo", L"Rellenar" }) SendMessageW(g_cbAdapt, CB_ADDSTRING, 0, (LPARAM)t);
+
+    HWND target = addLabel(L"Fps que busca Auto", 32, 320, 140);
+    SetWindowLongPtrW(target, GWL_STYLE, GetWindowLongPtrW(target, GWL_STYLE) | WS_GROUP); // fin del grupo de placas
+    g_edTarget = addCtrl(L"EDIT", L"auto", ES_CENTER | ES_AUTOHSCROLL | WS_TABSTOP, K_PLAIN, 182, 320, 60, 20, IDC_TARGET_EDIT,
+        L"Los fps que se quieren ver en pantalla con Auto. Con «auto», los Hz de la pantalla.");
+    g_chkFill = addSwitch(L"Generar solo los que falten", 272, 315, IDC_FILL_CHK,
+        L"El juego va a todo lo que pueda y solo se generan los cuadros que falten para llegar a los fps que se buscan.");
+
+    g_cbProfile = addCombo(L"Ajustes de", 592, 226, IDC_PROFILE_COMBO,
+        L"Global vale para los juegos sin perfil. Cada perfil guarda los ajustes de un juego.", 0, {});
+    g_btnAddProf = addCtrl(L"BUTTON", L"+ Añadir…", BS_PUSHBUTTON | WS_TABSTOP, K_BUTTON, 592, 288, 150, 32, IDC_BTN_ADD_PROF,
+        L"Crea un perfil para el juego que está activo o para el .exe que elija.");
+    g_btnDelProf = addCtrl(L"BUTTON", L"Quitar", BS_PUSHBUTTON | WS_TABSTOP, K_BUTTON, 750, 288, 98, 32, IDC_BTN_DEL_PROF,
+        L"Borra este perfil. El juego pasa a usar los ajustes de Global.");
+    g_chkAutoProf = addSwitch(L"Activar al abrir este juego", 592, 326, IDC_AUTO_PROF_CHK,
+        L"Al poner este juego delante, la generación empieza sin pulsar el atajo.");
+
+    // Ajustes corrientes
+    g_chkPerf = addSwitch(L"Gastar menos GPU", 32, 376, IDC_PERF_CHK,
+        L"Generar cuesta cerca de una quinta parte menos de GPU, con algo menos de calidad.", 1);
+    g_chkSmooth = addSwitch(L"Suavizar (más retraso)", 32, 412, IDC_SMOOTH_CHK,
+        L"Guarda medio cuadro más para repartirlos a un paso parejo. Extrapolar la anula.", 1);
+    g_chkLowLat = addSwitch(L"Baja latencia (VRR)", 32, 448, IDC_LOWLAT_CHK,
+        L"Enseña cada cuadro en cuanto está listo. Conviene en pantallas FreeSync o G-Sync.", 1);
+    g_slUi = addSlider(L"Dejar quieto el HUD", 312, 376, IDC_UI_SLIDER, 0, 100, &g_lblUi, IDC_UI_VAL,
+        L"Deja quietos los marcadores, el mapa y los textos del juego. Súbala si tiemblan o se deforman; en 0 % no los protege.", 1);
+    g_slSharp = addSlider(L"Nitidez", 312, 442, IDC_SHARP_SLIDER, 0, 10, &g_lblSharp, IDC_SHARP_VAL,
+        L"Marca más los bordes de la imagen. En 0 % la deja como sale del juego.", 1);
+    SendMessageW(g_slSharp, TBM_SETPAGESIZE, 0, 1);
+    g_cbScale = addCombo(L"Agrandar hasta llenar la pantalla", 592, 376, IDC_SCALE_COMBO,
+        L"Baje la resolución del juego y agrándelo aquí para ganar fps.", 1,
+        { L"No (tamaño nativo)", L"Rápido (Lanczos3 + RCAS)", L"Calidad (FGNet v2)", L"Híbrido (FGNet v2 + temporal)", L"Entero (pixel art)", L"Anime (2D / cel-shading)" });
+    g_cbAspect = addCombo(L"Relación de aspecto", 592, 442, IDC_ASPECT_COMBO,
+        L"Qué hacer si el juego y la pantalla no tienen la misma forma.", 1, { L"Mantener (barras)", L"Llenar (recortar)", L"Estirar" });
+
+    // Más ajustes
+    g_chkExtrap = addSwitch(L"Extrapolar (experimental)", 32, 376, IDC_EXTRAP_CHK,
+        L"Adivina el cuadro siguiente en vez de esperarlo: menos retraso y más fallos en la imagen.", 2);
+    g_chkVideo = addSwitch(L"Modo vídeo o anime 24 fps", 32, 412, IDC_VIDEO_CHK,
+        L"Para películas y anime: tiene en cuenta los cuadros repetidos.", 2);
+    g_chkAutoGlob = addSwitch(L"Activar al abrir juegos", 32, 448, IDC_AUTO_GLOB_CHK,
+        L"Permite que los perfiles empiecen solos. Apagado, siempre hay que usar el atajo.", 2);
+    g_chkHide = addSwitch(L"Seguir junto al reloj al cerrar", 32, 484, IDC_HIDE_CHK,
+        L"Al cerrar o minimizar, el programa sigue en la bandeja y el atajo funciona.", 2);
+    g_slFlow = addSlider(L"Detalle del movimiento", 312, 376, IDC_FLOW_SLIDER, 25, 100, &g_lblFlow, IDC_FLOW_VAL,
+        L"Con cuánto detalle se mira el movimiento. Más alto gasta más GPU.", 2);
+    g_cbBalance = addCombo(L"Uso de GPU", 312, 442, IDC_BALANCE_COMBO,
+        L"Quién decide cuánta GPU se gasta: usted, la carga del momento o siempre el mínimo.", 2, { L"Perfil manual", L"Carga automática", L"Ahorro de GPU" });
+    g_cbGpu = addCombo(L"GPU para interpolar (Dual-GPU)", 592, 376, IDC_GPU_COMBO,
+        L"Con dos tarjetas, la que genera los cuadros. En automático, la misma del juego.", 2, {});
+
+    addLabel(L"Menú dentro del juego: tecla Insert.", 32, 559, 560);
+    g_btnMore = addCtrl(L"BUTTON", L"Más ajustes", BS_PUSHBUTTON | WS_TABSTOP, K_BUTTON, 708, 550, 140, 36, IDC_BTN_MORE,
+        L"Extrapolar, modo vídeo, detalle del movimiento, segunda GPU y arranque.");
 }
 
 static void showTrayMenu() {
@@ -1563,7 +2016,7 @@ static void addTrayIcon() {
     g_nid.uID = ID_TRAY_ICON;
     g_nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
     g_nid.uCallbackMessage = WM_TRAY;
-    g_nid.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
+    g_nid.hIcon = makeIcon(GetSystemMetrics(SM_CXSMICON));
     wcsncpy_s(g_nid.szTip, L"freegeneration — En espera", _TRUNCATE);
     g_trayAdded = Shell_NotifyIconW(NIM_ADD, &g_nid) != FALSE;
 }
@@ -1582,111 +2035,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         UINT dpi = GetDpiForWindow(hwnd);
         g_dpi = dpi ? dpi : 96;
         createFonts();
-
-        addCtrl(L"STATIC", *FG_VERSION ? L"freegeneration " FG_VERSION : L"freegeneration", SS_LEFT | SS_ENDELLIPSIS, 0, 16, 12, 220, 20, 0, true);
-        g_btnUpdate = addCtrl(L"BUTTON", L"", BS_PUSHBUTTON | WS_TABSTOP, 0, 244, 6, 140, 24, IDM_UPDATE);
-        ShowWindow(g_btnUpdate, SW_HIDE);
-        g_lblStatus = addCtrl(L"STATIC", L"", SS_LEFT | SS_ENDELLIPSIS, 0, 16, 32, 368, 18, IDC_STATUS_BADGE);
-
-        g_btnToggle = addCtrl(L"BUTTON", L"Activar", BS_PUSHBUTTON, 0, 16, 56, 368, 30, IDC_BTN_TOGGLE, true);
-
-        // Separador visual
-        addCtrl(L"STATIC", L"", SS_ETCHEDHORZ, 0, 16, 96, 368, 2, 0);
-
-        // Fila de perfiles por juego (.exe)
-        addCtrl(L"STATIC", L"Perfil:", SS_LEFT, 0, 16, 111, 42, 18, 0);
-        g_cbProfile = addCtrl(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, 0, 62, 108, 182, 180, IDC_PROFILE_COMBO);
-        g_btnAddProf = addCtrl(L"BUTTON", L"+ Añadir…", BS_PUSHBUTTON | WS_TABSTOP, 0, 250, 107, 74, 24, IDC_BTN_ADD_PROF);
-        g_btnDelProf = addCtrl(L"BUTTON", L"Quitar", BS_PUSHBUTTON | WS_TABSTOP, 0, 330, 107, 54, 24, IDC_BTN_DEL_PROF);
-
-        addCtrl(L"STATIC", L"", SS_ETCHEDHORZ, 0, 16, 139, 368, 2, 0);
-
-        int y = 151;
-        addCtrl(L"STATIC", L"Modo:", SS_LEFT, 0, 16, y + 3, 130, 18, 0);
-        g_cbAdapt = addCtrl(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP, 0, 156, y, 228, 120, IDC_ADAPT_COMBO);
-        SendMessageW(g_cbAdapt, CB_ADDSTRING, 0, (LPARAM)L"Fijo (multiplicador)");
-        SendMessageW(g_cbAdapt, CB_ADDSTRING, 0, (LPARAM)L"Adaptativo (entero, 1x a 6x)");
-        SendMessageW(g_cbAdapt, CB_ADDSTRING, 0, (LPARAM)L"Rellenar hasta Hz objetivo");
-
-        y += 30;
-        addCtrl(L"STATIC", L"Multiplicador:", SS_LEFT, 0, 16, y + 3, 130, 18, 0);
-        g_cbMult = addCtrl(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP, 0, 156, y, 228, 160, IDC_MULT_COMBO);
-        SendMessageW(g_cbMult, CB_ADDSTRING, 0, (LPARAM)L"1x (solo pasar)");
-        SendMessageW(g_cbMult, CB_ADDSTRING, 0, (LPARAM)L"2x");
-        SendMessageW(g_cbMult, CB_ADDSTRING, 0, (LPARAM)L"3x");
-        SendMessageW(g_cbMult, CB_ADDSTRING, 0, (LPARAM)L"4x");
-        SendMessageW(g_cbMult, CB_ADDSTRING, 0, (LPARAM)L"5x");
-        SendMessageW(g_cbMult, CB_ADDSTRING, 0, (LPARAM)L"6x");
-
-        y += 30;
-        addCtrl(L"STATIC", L"Objetivo FPS (auto):", SS_LEFT, 0, 16, y + 3, 134, 18, 0);
-        g_edTarget = addCtrl(L"EDIT", L"auto", ES_LEFT | ES_AUTOHSCROLL | WS_TABSTOP, WS_EX_CLIENTEDGE, 156, y, 228, 22, IDC_TARGET_EDIT);
-
-        y += 32;
-        addCtrl(L"STATIC", L"Flow Scale:", SS_LEFT, 0, 16, y + 2, 130, 18, 0);
-        g_slFlow = addCtrl(TRACKBAR_CLASSW, L"", TBS_HORZ | TBS_NOTICKS | WS_TABSTOP, 0, 152, y, 188, 22, IDC_FLOW_SLIDER);
-        SendMessageW(g_slFlow, TBM_SETRANGE, TRUE, MAKELPARAM(25, 100));
-        g_lblFlow = addCtrl(L"STATIC", L"0.50", SS_RIGHT, 0, 344, y + 2, 40, 18, IDC_FLOW_VAL);
-
-        y += 28;
-        addCtrl(L"STATIC", L"Protección HUD:", SS_LEFT, 0, 16, y + 2, 130, 18, 0);
-        g_slUi = addCtrl(TRACKBAR_CLASSW, L"", TBS_HORZ | TBS_NOTICKS | WS_TABSTOP, 0, 152, y, 188, 22, IDC_UI_SLIDER);
-        SendMessageW(g_slUi, TBM_SETRANGE, TRUE, MAKELPARAM(0, 100));
-        g_lblUi = addCtrl(L"STATIC", L"0.50", SS_RIGHT, 0, 344, y + 2, 40, 18, IDC_UI_VAL);
-
-        y += 28;
-        addCtrl(L"STATIC", L"Nitidez RCAS:", SS_LEFT, 0, 16, y + 2, 130, 18, 0);
-        g_slSharp = addCtrl(TRACKBAR_CLASSW, L"", TBS_HORZ | TBS_NOTICKS | WS_TABSTOP, 0, 152, y, 188, 22, IDC_SHARP_SLIDER);
-        SendMessageW(g_slSharp, TBM_SETRANGE, TRUE, MAKELPARAM(0, 10));
-        SendMessageW(g_slSharp, TBM_SETPAGESIZE, 0, 1);
-        g_lblSharp = addCtrl(L"STATIC", L"0%", SS_RIGHT, 0, 344, y + 2, 40, 18, IDC_SHARP_VAL);
-
-        y += 30;
-        addCtrl(L"STATIC", L"Escalado:", SS_LEFT, 0, 16, y + 3, 130, 18, 0);
-        g_cbScale = addCtrl(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP, 0, 156, y, 228, 180, IDC_SCALE_COMBO);
-        SendMessageW(g_cbScale, CB_ADDSTRING, 0, (LPARAM)L"No (tamaño nativo)");
-        SendMessageW(g_cbScale, CB_ADDSTRING, 0, (LPARAM)L"Rápido (Lanczos3 + RCAS)");
-        SendMessageW(g_cbScale, CB_ADDSTRING, 0, (LPARAM)L"Calidad (FGNet v2)");
-        SendMessageW(g_cbScale, CB_ADDSTRING, 0, (LPARAM)L"Híbrido (FGNet v2 + temporal)");
-        SendMessageW(g_cbScale, CB_ADDSTRING, 0, (LPARAM)L"Entero (pixel art)");
-        SendMessageW(g_cbScale, CB_ADDSTRING, 0, (LPARAM)L"Anime (2D / cel-shading)");
-
-        y += 30;
-        addCtrl(L"STATIC", L"Relación de aspecto:", SS_LEFT, 0, 16, y + 3, 130, 18, 0);
-        g_cbAspect = addCtrl(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP, 0, 156, y, 228, 120, IDC_ASPECT_COMBO);
-        SendMessageW(g_cbAspect, CB_ADDSTRING, 0, (LPARAM)L"Mantener (barras)");
-        SendMessageW(g_cbAspect, CB_ADDSTRING, 0, (LPARAM)L"Llenar (recortar)");
-        SendMessageW(g_cbAspect, CB_ADDSTRING, 0, (LPARAM)L"Estirar");
-
-        y += 30;
-        addCtrl(L"STATIC", L"GPU (FG_GPU):", SS_LEFT, 0, 16, y + 3, 130, 18, 0);
-        g_cbGpu = addCtrl(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, 0, 156, y, 228, 160, IDC_GPU_COMBO);
-
-        y += 32;
-        g_chkPerf = addCtrl(L"BUTTON", L"Forzar rendimiento", BS_AUTOCHECKBOX | WS_TABSTOP, 0, 16, y, 164, 20, IDC_PERF_CHK);
-        g_cbBalance = addCtrl(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP, 0, 184, y, 200, 120, IDC_BALANCE_COMBO);
-        for (auto label : { L"Perfil manual", L"Carga automática", L"Ahorro de GPU" })
-            SendMessageW(g_cbBalance, CB_ADDSTRING, 0, (LPARAM)label);
-        y += 28;
-        g_chkSmooth = addCtrl(L"BUTTON", L"Suavizar ritmo de salida (FG_Smooth)", BS_AUTOCHECKBOX | WS_TABSTOP, 0, 16, y, 368, 20, IDC_SMOOTH_CHK);
-        y += 24;
-        g_chkLowLat = addCtrl(L"BUTTON", L"Baja latencia (VRR) (FG_LOW_LATENCY)", BS_AUTOCHECKBOX | WS_TABSTOP, 0, 16, y, 368, 20, IDC_LOWLAT_CHK);
-        y += 24;
-        g_chkExtrap = addCtrl(L"BUTTON", L"Extrapolar (exp.) — latencia mínima, más artefactos", BS_AUTOCHECKBOX | WS_TABSTOP, 0, 16, y, 368, 20, IDC_EXTRAP_CHK);
-        y += 24;
-        g_chkVideo = addCtrl(L"BUTTON", L"Modo vídeo 24 fps (FG_VIDEO)", BS_AUTOCHECKBOX | WS_TABSTOP, 0, 16, y, 368, 20, IDC_VIDEO_CHK);
-        y += 24;
-        g_chkAutoProf = addCtrl(L"BUTTON", L"Auto-activar este perfil al enfocar el juego", BS_AUTOCHECKBOX | WS_TABSTOP, 0, 16, y, 368, 20, IDC_AUTO_PROF_CHK);
-
-        y += 24;
-        addCtrl(L"STATIC", L"", SS_ETCHEDHORZ, 0, 16, y, 368, 2, 0);
-        y += 10;
-        g_chkAutoGlob = addCtrl(L"BUTTON", L"Activar automáticamente en juegos con perfil", BS_AUTOCHECKBOX | WS_TABSTOP, 0, 16, y, 368, 20, IDC_AUTO_GLOB_CHK);
-        y += 24;
-        g_chkHide = addCtrl(L"BUTTON", L"Ocultar a la bandeja al cerrar/minimizar", BS_AUTOCHECKBOX | WS_TABSTOP, 0, 16, y, 368, 20, IDC_HIDE_CHK);
-        y += 28;
-        addCtrl(L"STATIC", L"Juego en ventana sin bordes. Menú dentro del juego: tecla Insert", SS_LEFT, 0, 16, y, 368, 18, 0);
-
+        createControls();
         enumerateDxgiAdapters();
         loadConfig();
         rebuildProfileCombo();
@@ -1701,7 +2050,49 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                    alt ? L"Otro programa ya usa Ctrl+Alt+S." : L"Otro programa usa Ctrl+Alt+S y Ctrl+Alt+G. Con un perfil, el juego se activa solo al abrirlo.");
         }
         refreshStatusUi();
+        if (!g_bgBmp) renderBackground();
         SetTimer(hwnd, ID_TIMER_STATS, 500, nullptr);
+        return 0;
+    }
+
+    case WM_ERASEBKGND:
+        BitBlt((HDC)wp, 0, 0, S(WIN_W), S(WIN_H), g_bgDc, 0, 0, SRCCOPY);
+        return 1;
+
+    case WM_CTLCOLORSTATIC: // también el cuadro de fps cuando está desactivado
+    case WM_CTLCOLOREDIT: {
+        HDC dc = (HDC)wp;
+        HWND ctl = (HWND)lp;
+        if (ctl == g_edTarget) {
+            SetTextColor(dc, IsWindowEnabled(ctl) ? INK : LINE);
+            SetBkColor(dc, RAISED);
+            return (LRESULT)g_raisedBrush;
+        }
+        RECT rc; GetClientRect(ctl, &rc);
+        POINT at{}; MapWindowPoints(ctl, hwnd, &at, 1);
+        BitBlt(dc, 0, 0, rc.right, rc.bottom, g_bgDc, at.x, at.y, SRCCOPY);
+        SetTextColor(dc, ctl == g_lblNotice ? INK : SOFT);
+        SetBkMode(dc, TRANSPARENT);
+        return (LRESULT)GetStockObject(NULL_BRUSH);
+    }
+
+    case WM_CTLCOLORLISTBOX:
+        SetBkColor((HDC)wp, RAISED);
+        return (LRESULT)g_raisedBrush;
+
+    case WM_DRAWITEM:
+        drawListItem(*(const DRAWITEMSTRUCT*)lp);
+        return TRUE;
+
+    case WM_DPICHANGED: {
+        const RECT& to = *(const RECT*)lp;
+        g_dpi = HIWORD(wp);
+        createFonts();
+        SetWindowPos(hwnd, nullptr, to.left, to.top, to.right - to.left, to.bottom - to.top, SWP_NOZORDER | SWP_NOACTIVATE);
+        renderBackground();
+        for (const Item& i : g_items) placeItem(i);
+        SendMessageW(g_tips, TTM_SETMAXTIPWIDTH, 0, S(340));
+        RedrawWindow(hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
         return 0;
     }
 
@@ -1720,7 +2111,24 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_COMMAND: {
         const WORD id = LOWORD(wp);
         const WORD code = HIWORD(wp);
+        if (id >= IDC_PLATE_FIRST && id <= IDC_PLATE_FIRST + 6) {
+            if (code != BN_CLICKED || g_updatingUi) return 0;
+            const int n = id - IDC_PLATE_FIRST;
+            const int mode = (int)SendMessageW(g_cbAdapt, CB_GETCURSEL, 0, 0);
+            if (n < 6) SendMessageW(g_cbMult, CB_SETCURSEL, n, 0);
+            SendMessageW(g_cbAdapt, CB_SETCURSEL, n < 6 ? 0 : std::max(mode, 1), 0);
+            readControlsToConfig();
+            return 0;
+        }
         switch (id) {
+        case IDC_FILL_CHK:
+            if (code != BN_CLICKED) return 0;
+            SendMessageW(g_cbAdapt, CB_SETCURSEL, SendMessageW(g_chkFill, BM_GETCHECK, 0, 0) == BST_CHECKED ? 2 : 1, 0);
+            readControlsToConfig();
+            return 0;
+        case IDC_BTN_MORE:
+            if (code == BN_CLICKED) showPage(g_shownPage == 2 ? 1 : 2);
+            return 0;
         case IDC_BTN_TOGGLE:
         case IDM_TOGGLE:
             toggleEngine(id == IDM_TOGGLE);
@@ -1754,8 +2162,6 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             g_quitting = true;
             DestroyWindow(hwnd);
             return 0;
-        case IDC_MULT_COMBO:
-        case IDC_ADAPT_COMBO:
         case IDC_SCALE_COMBO:
         case IDC_ASPECT_COMBO:
         case IDC_BALANCE_COMBO:
@@ -1816,8 +2222,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         removeTrayIcon();
         saveCurrentSelection();
         g_dll.unload();
-        if (g_font) { DeleteObject(g_font); g_font = nullptr; }
-        if (g_fontBold) { DeleteObject(g_fontBold); g_fontBold = nullptr; }
+        deleteFonts();
         PostQuitMessage(0);
         return 0;
     }
@@ -1843,6 +2248,11 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nShow) {
         return 0;
     }
 
+    ULONG_PTR gdiplus = 0;
+    gp::GdiplusStartupInput gdiplusIn;
+    gp::GdiplusStartup(&gdiplus, &gdiplusIn, nullptr);
+    g_raisedBrush = CreateSolidBrush(RAISED);
+
     INITCOMMONCONTROLSEX icc{ sizeof(icc), ICC_BAR_CLASSES | ICC_STANDARD_CLASSES };
     InitCommonControlsEx(&icc);
 
@@ -1851,8 +2261,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nShow) {
     wc.lpfnWndProc = WndProc;
     wc.hInstance = hInst;
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-    wc.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
-    wc.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1);
+    wc.hIcon = makeIcon(GetSystemMetrics(SM_CXICON));
+    wc.hIconSm = makeIcon(GetSystemMetrics(SM_CXSMICON));
     wc.lpszClassName = L"FreegenerationGuiWindow";
     RegisterClassExW(&wc);
 
@@ -1860,8 +2270,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nShow) {
     g_dpi = hdc ? (UINT)GetDeviceCaps(hdc, LOGPIXELSX) : 96;
     if (hdc) ReleaseDC(nullptr, hdc);
 
-    DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
-    RECT rc{ 0, 0, S(400), S(656) };
+    DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
+    RECT rc{ 0, 0, S(WIN_W), S(WIN_H) };
     AdjustWindowRectEx(&rc, style, FALSE, 0);
 
     HWND hwnd = CreateWindowExW(0, wc.lpszClassName, L"freegeneration", style,
@@ -1872,6 +2282,10 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nShow) {
         if (SUCCEEDED(co)) CoUninitialize();
         return 1;
     }
+
+    const BOOL dark = TRUE; // barra de título oscura (Windows 10 2004) y del color de la ventana (Windows 11)
+    DwmSetWindowAttribute(hwnd, 20, &dark, sizeof(dark));
+    DwmSetWindowAttribute(hwnd, 35, &BASE, sizeof(BASE));
 
     ShowWindow(hwnd, nShow);
     UpdateWindow(hwnd);

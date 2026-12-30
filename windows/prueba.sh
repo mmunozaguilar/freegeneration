@@ -35,7 +35,7 @@ PY
 for _ in $(seq 50); do [ -s "$t/puerto" ] && break; sleep 0.1; done
 u="http://127.0.0.1:$(cat "$t/puerto")/"
 "$CXX" "${F[@]}" -mwindows -municode -DWINVER=0x0A00 -D_WIN32_WINNT=0x0A00 -DNOMINMAX -DFG_VERSION='L"0.0.1"' -DFG_UPDATE_API="L\"${u}latest\"" -DFG_UPDATE_FILES="L\"$u\"" \
-  windows/gui.cpp -lcomctl32 -lshell32 -lole32 -luuid -lwininet -lbcrypt -o "$t/vieja.exe" || exit 1
+  windows/gui.cpp -lcomctl32 -lshell32 -lole32 -luuid -lwininet -lbcrypt -lgdiplus -ldwmapi -o "$t/vieja.exe" || exit 1
 
 # Instalador, en otro prefijo y a la vez: instalar, actualizar y desinstalar con el programa abierto.
 instalador() (

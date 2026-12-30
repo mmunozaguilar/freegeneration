@@ -304,25 +304,17 @@ Open **"freegeneration"** from your application menu or run `freegeneration vent
 
 A zero-dependency native Win32 DPI-aware app that sits in the system tray and saves settings in `%LOCALAPPDATA%\freegeneration\config.ini` under `[freegeneration]` (global defaults), `[profiles]`, and `[profile:<game.exe>]`.
 
-- **Status badge & main button:** shows current state (`En espera · Pulse Ctrl+Alt+S sobre el juego` or, while running, the game and whether it uses `Su perfil` or `Global`); failures are explained there too. If another program owns `Ctrl+Alt+S`, the shortcut becomes `Ctrl+Alt+G`. Next to it, a manual **Activar / Desactivar (`Ctrl+Alt+S`)** toggle.
-- **Per-game profiles:** dropdown selector with **`Global (por defecto)`** and each added `.exe`. The profile is picked automatically from the focused `.exe` name; games without one use `Global`. A profile is created by changing anything in the `Insert` menu, with **`+ Este juego`** (while the game is running), or with **`+ Añadir…`** to browse for the executable; **`Quitar`** deletes the selected one.
-- **Modo (`FG_ADAPTIVE`):** `Fijo (multiplicador)`, `Adaptativo (entero, 1x a 6x)`, or `Rellenar hasta Hz objetivo`.
-- **Multiplicador (`FG_MULTIPLIER`):** `1x (solo pasar)` to `6x` (active in Fixed mode).
-- **Objetivo FPS (`FG_TARGET_FPS`):** `auto` or a numeric FPS target (active in Adaptive/Fill modes).
-- **Flow Scale (`FG_FLOW_SCALE`):** slider from `0.25` to `1.00` (default `0.50`).
-- **Protección HUD (`FG_UI_THRESHOLD`):** slider from `0.00` to `1.00` (default `0.50`).
-- **Nitidez RCAS (`FG_SHARPEN`):** slider from `0%` to `100%` in `10%` steps (default `0%`, zero cost when off).
-- **Escalado (`FG_SCALE`):** `No (tamaño nativo)`, `Rápido (Lanczos3 + RCAS)`, `Calidad (FGNet v2)`, `Híbrido (FGNet v2 + temporal)`, `Entero (pixel art)`, or `Anime (2D / cel-shading)`.
-- **Relación de aspecto (`FG_ASPECT`):** `Mantener (barras)`, `Llenar (recortar)`, or `Estirar` (enabled when `FG_SCALE > 0`).
-- **Checkboxes:**
-  - `Forzar rendimiento` (`FG_PERFORMANCE`)
-  - `Suavizar ritmo de salida (FG_Smooth)` (`FG_SMOOTH`, automatically disabled/locked when `Extrapolar` is checked)
-  - `Baja latencia (VRR)` (`FG_LOW_LATENCY`)
-  - `Extrapolar (exp.)` (`FG_EXTRAPOLATE`)
-  - `Modo vídeo 24 fps (FG_VIDEO)` (`FG_VIDEO`)
-  - `Auto-activar este perfil al enfocar el juego` (`AutoActivate` per `.exe`)
-  - `Activar automáticamente en juegos con perfil` (`AutoEnable` global, triggers after ~1.5 s of focus)
-  - `Ocultar a la bandeja al cerrar/minimizar` (`HideOnClose`)
+- **Header & main button:** the current state in large type: `En espera`, or the game with its real and displayed fps. If a game cannot be captured, the reason, what to change, and the Windows error code stay on screen. **Activar / Detener (`Ctrl+Alt+S`)** sits below; if another program owns that shortcut it becomes `Ctrl+Alt+G`.
+- **`1x` to `6x` (`FG_MULTIPLIER`) and `Auto` (`FG_ADAPTIVE`):** one click. `Auto` aims for **Fps que busca Auto (`FG_TARGET_FPS`)**, `auto` or a number; **Generar solo los que falten** switches it to fill mode.
+- **Per-game profiles (`Ajustes de`):** `Global (por defecto)` and each added `.exe`. The profile is picked automatically from the focused `.exe` name; games without one use `Global`. A profile is created by changing anything in the `Insert` menu, with **`+ Este juego`** (while the game is running), or with **`+ Añadir…`** to browse for the executable; **`Quitar`** deletes the selected one. **Activar al abrir este juego** is `AutoActivate` for that `.exe`.
+- **Main page:**
+  - `Gastar menos GPU` (`FG_PERFORMANCE`), `Suavizar (más retraso)` (`FG_SMOOTH`, locked when `Extrapolar` is on), `Baja latencia (VRR)` (`FG_LOW_LATENCY`)
+  - `Dejar quieto el HUD` (`FG_UI_THRESHOLD`, default `50%`) and `Nitidez` (`FG_SHARPEN`, default `0%`, zero cost when off)
+  - `Agrandar hasta llenar la pantalla` (`FG_SCALE`): `No (tamaño nativo)`, `Rápido (Lanczos3 + RCAS)`, `Calidad (FGNet v2)`, `Híbrido (FGNet v2 + temporal)`, `Entero (pixel art)`, or `Anime (2D / cel-shading)`
+  - `Relación de aspecto` (`FG_ASPECT`): `Mantener (barras)`, `Llenar (recortar)`, or `Estirar` (enabled when `FG_SCALE > 0`)
+- **`Más ajustes` page:**
+  - `Extrapolar (experimental)` (`FG_EXTRAPOLATE`), `Modo vídeo o anime 24 fps` (`FG_VIDEO`), `Activar al abrir juegos` (`AutoEnable` global, triggers after ~1.5 s of focus), `Seguir junto al reloj al cerrar` (`HideOnClose`)
+  - `Detalle del movimiento` (`FG_FLOW_SCALE`, `25%` to `100%`, default `50%`), `Uso de GPU`, and `GPU para interpolar (Dual-GPU)`
 - **System tray icon & menu:** double-click/left-click restores the window; right-click opens `Mostrar/Ocultar ventana`, `Activar/Desactivar (Ctrl+Alt+S)`, `Menú dentro del juego (Insert)`, and `Salir`.
 - **Console host & DLL API:** `host.exe 2 0.5` remains available for headless/CLI testing. Custom loaders can bind `freegeneration.dll` directly:
 

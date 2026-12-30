@@ -34,7 +34,7 @@ FLAGS=(-std=c++17 -O2 -s -Wall -Wextra -DUNICODE -D_UNICODE -DNOMINMAX -DWINVER=
 
 "$CXX" "${FLAGS[@]}" -mwindows -municode -static -DFG_VERSION="L\"${VERSION#v}\"" \
   "$ROOT/windows/gui.cpp" \
-  -lcomctl32 -lshell32 -lole32 -luuid -lwininet -lbcrypt \
+  -lcomctl32 -lshell32 -lole32 -luuid -lwininet -lbcrypt -lgdiplus -ldwmapi \
   -o "$BUILD/freegeneration-gui.exe"
 
 # 2. Instalador nativo Win32 con los binarios incrustados como recursos RT_RCDATA
