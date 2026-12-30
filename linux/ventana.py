@@ -66,7 +66,7 @@ TIPS = {
     "FG_GPU": "Elige qué GPU calcula los cuadros por fuera (Dual-GPU offload). Automática usa la GPU principal; Secundaria o Integrada descargan la GPU del juego. Vale al volver a abrir el juego. Solo por fuera.",
     "FG_GPU:inside": "Deshabilitado con «Dentro del juego»: en modo interno siempre interpola la misma GPU del juego. Desactive «Dentro del juego» para elegir otra GPU.",
     "FG_FREESYNC": "Apaga FreeSync en la pantalla mientras se generan cuadros y lo devuelve al acabar. Pruébelo si la pantalla parpadea. Vale desde la próxima vez que se encienda. Solo por fuera.",
-    "FG_SHOW_FPS": "Inicia el contador arriba a la derecha. Shift+F3 alterna FPS, entrada y salida, tiempos, gráfica y oculto durante la sesión.",
+    "FG_SHOW_FPS": "Inicia el contador arriba a la derecha. Shift+F3 alterna FPS, entrada y salida, tiempos, gráfica, detalle técnico y oculto durante la sesión.",
     "FG_LOG": "Apunta medidas cada segundo en el registro del sistema, para buscar fallos. Déjelo apagado para jugar.",
     "FG_MANGOHUD": "Abre el juego con MangoHud, que solo cuenta los cuadros del juego y no los generados. Vale al volver a abrir el juego. Por fuera puede dar microstutter a Hz fijos.",
     "FG_INSIDE": "Genera dentro del propio juego: menos retraso. No lo use en juegos en línea o con antitrampas: podrían expulsarlo. Apagado, trabaja por fuera y no toca el juego. Vale al volver a abrir el juego.",

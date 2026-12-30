@@ -1003,7 +1003,6 @@ static void hide() {
     if (up) up->resetHistory();
     panel.clear();
     if (counter) counter->info.cursor=0;
-    if (counter) counter->info.cursor=0;
     if (visible) { show({}); unlink(cache("fps").c_str()); }
 }
 

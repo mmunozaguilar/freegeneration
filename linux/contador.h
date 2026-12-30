@@ -163,7 +163,7 @@ static Picture render(const FpsPanel& p, const Info& info, int width, int height
     cairo_select_font_face(c,"DejaVu Sans",CAIRO_FONT_SLANT_NORMAL,CAIRO_FONT_WEIGHT_BOLD);
     Pen pen{c};
     int right=logicalW-18;
-    if (rec) pen.text(12,53,22,coral,"REC");
+    if (rec) pen.text(p.mode ? 12 : right,53,22,coral,"REC",!p.mode);
     if (p.mode) {
         pen.text(right,63,24,green,"FPS",true);
         pen.text(right-61,62,53,green,p.out ? format("%d",p.out).c_str() : "--",true);
@@ -214,7 +214,7 @@ static Picture render(const FpsPanel& p, const Info& info, int width, int height
                     row("Latencia máxima",ms(info.latencyMax));
                 }
                 row("Huecos / descartes",format("%d / %d",info.holes,info.lost));
-                row("Omitidos / reutilizados",format("%d / %d",info.omitted,info.repeated));
+                row("Omitidos / retirados",format("%d / %d",info.omitted,info.repeated));
                 row("Esperas agotadas",num(info.timeouts));
                 row("Presentación directa",info.direct ? "Sí" : "No");
             }
