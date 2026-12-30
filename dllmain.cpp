@@ -1210,7 +1210,7 @@ struct Engine {
         const double maxGap100 = videoMode ? 2.5e6 : 1e6; // vídeo/anime: tolerar hasta 250 ms (cadencia 12 fps / pausas cortas)
         const bool steady = ++frames > 1 && d100 > 0 && d100 < maxGap100;
         const double gapMs = d100 / 1e4;
-        if (steady) fps.sample(gapMs);
+        if (frames > 1) fps.sample(gapMs);
         lastRealGapMs = steady ? gapMs : 0.0;
         if (!steady) {
             paceDt.reset();

@@ -154,7 +154,7 @@ struct Swap {
     uint32_t turn = 0;
 
     std::thread th; std::mutex m; std::condition_variable cv;
-    struct Pending { int s, n; Smoother::Out o[Smoother::MAX]; bool fixed, split, extrap, lowLat; Clock::time_point at; double realGap; int mult; }; // fixed: instantes desde `birth`; si no, desde que la GPU termina
+    struct Pending { int s, n; Smoother::Out o[Smoother::MAX]; bool fixed, split, extrap, lowLat; Clock::time_point at; double realGap; int mult; double inputMs; }; // fixed: instantes desde `birth`; si no, desde que la GPU termina
     const Clock::time_point birth = Clock::now(); Smoother smooth; std::atomic<double> lat{ 0 }, realHz{ 0 }, behind{ 0 }; // lat: ms GPU; behind: ms que el último cuadro esperó por la cola de la pantalla; realHz: refresco real de esta pantalla
     bool has = false, stop = false, replaced = false, hasTiming = false, fifoRelaxed = false; Pending pending{};
     std::atomic<VkResult> state{ VK_SUCCESS };
@@ -327,7 +327,7 @@ struct Swap {
         const bool fracLowLat = !extrap && fill && cfg.lowLatency && !cfg.smooth && M > 1 && dt > 0;
         const bool fixed = !extrap && !fracLowLat && (cfg.smooth || fill) && M > 1;
         const bool lowLat = !extrap && !fixed && !fracLowLat && cfg.lowLatency && M > 1;
-        Pending p{ s, M, {}, fixed, false, extrap, lowLat || fracLowLat, now, steady ? gap : 0.0, M };
+        Pending p{ s, M, {}, fixed, false, extrap, lowLat || fracLowLat, now, steady ? gap : 0.0, M, frame ? gap : 0.0 };
         if (extrap) {
             smooth.live = false;
             fracPacer.reset();
@@ -471,7 +471,7 @@ struct Swap {
                 if (stop) return;
                 p = pending;
             }
-            if (p.realGap > 0.0 && p.realGap < 100.0) hud.fps.sample(p.realGap);
+            hud.fps.sample(p.inputMs);
             behind = ms(Clock::now() - p.at);
             auto updateLat = [&](bool late, Clock::time_point done) {
                 if (const double x = ms(done - p.at), y = lat; !late || x < y) lat = y + (x - y) * (x > y ? 0.3 : 0.05); // si ya había terminado, x es de más

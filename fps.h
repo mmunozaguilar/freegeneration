@@ -26,7 +26,9 @@ struct FpsPanel {
         else ++revision;
     }
     void sample(double ms) {
-        if (!(ms > 0 && ms < 10000)) { pos = count = 0; return; }
+        if (!(ms > 0)) return;
+        // El contador incluye tirones aunque el interpolador descarte ese intervalo.
+        if (ms > 1000) { clear(); return; }
         gaps[pos] = float(ms);
         pos = (pos + 1) % N;
         count = std::min(N, count + 1);

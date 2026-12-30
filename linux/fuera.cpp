@@ -1271,7 +1271,7 @@ static void onFrame(pw_buffer* b) {
     cfg.perf = cfg.perf || mean.performance(cfg.balance, double(W) * H, mean.value / 1e6, chosen);
     const int s = frame++ % Interpolator::SLOTS;
     st.in++;
-    if (steady) panel.sample(gap / 1e6);
+    if (frame > 1) panel.sample(gap / 1e6);
     // Si el juego pasa de lento a rápido aún puede quedar en cola algo de este hueco, que se va a reescribir.
     auto mine = [&](const Item& i) { bool m = i.img == ip->real(s); for (int k = 1; k <= ip->outputs(); k++) m |= i.img == ip->generated(s, k); return m; };
     const size_t beforePlan = plan.size();
