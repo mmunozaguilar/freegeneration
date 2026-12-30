@@ -137,7 +137,16 @@ void main() {
 
     if (miniMode) {
         rowIdx = 0;
-        rowTextY = max(0, int(floor((lh - 8.0) * 0.5)));
+        rowTextY = 8;
+        if (u.state.w >= 3u) {
+            numRows = 2u;
+            if (ly >= 20) { rowIdx = 1; rowTextY = 24; }
+            if (u.state.w == 4u && ly >= 38 && ly < 58 && lx >= 10 && lx < int(lw) - 10) {
+                uint bar = min(47u, uint((lx - 10) * 48 / max(1, int(lw) - 20)));
+                int height = int(fetchChar(2u, bar));
+                if (58 - ly <= height) panelCol = height > 10 ? warnCol : okCol;
+            }
+        }
     } else {
         uint itemCount = (numRows > 4u) ? (numRows - 4u) : 0u;
         int itemsStartY = 74;
@@ -210,7 +219,7 @@ void main() {
                 if (miniMode) {
                     if (!isActive) {
                         txtCol = warnCol;
-                    } else if (u.state.z > 0u && col >= u.state.z) {
+                    } else if (rowIdx == 0 && u.state.z > 0u && col >= u.state.z) {
                         txtCol = okCol;
                     } else {
                         txtCol = vec3(0.96, 0.99, 1.0);

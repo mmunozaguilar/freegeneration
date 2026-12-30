@@ -20,6 +20,7 @@ mkdir -p \
   "$APPDIR/usr/share/freegeneration" \
   "$APPDIR/usr/share/icons/hicolor/256x256/apps"
 
+if [ -x "$BUILD/cmake/fps-key" ]; then install -m755 "$BUILD/cmake/fps-key" "$APPDIR/usr/lib/freegeneration/"; fi
 install -m755 "$BUILD/cmake/fuera" "$BUILD/cmake/libfreegeneration_capa.so" "$APPDIR/usr/lib/freegeneration/"
 install -m644 "$SRC/auto_perfil.py" "$SRC/ventana.py" "$SRC/ventana.qml" "$SRC/hud.qml" "$SRC"/escala/LICENCIA-*.txt "$APPDIR/usr/lib/freegeneration/"
 # La versión publicada, para que la ventana avise de las nuevas. No confundir con la huella de más abajo.
@@ -43,8 +44,10 @@ cp "$APPDIR/freegeneration.png" "$APPDIR/usr/share/icons/hicolor/256x256/apps/fr
 ln -sf freegeneration.png "$APPDIR/.DirIcon"
 
 # Huella de versión para actualizar ~/.local solo cuando cambia la AppImage.
+fps_files=("$APPDIR/usr/lib/freegeneration/fuera")
+if [ -x "$APPDIR/usr/lib/freegeneration/fps-key" ]; then fps_files+=("$APPDIR/usr/lib/freegeneration/fps-key"); fi
 sha256sum \
-  "$APPDIR/usr/lib/freegeneration/fuera" \
+  "${fps_files[@]}" \
   "$APPDIR/usr/lib/freegeneration/libfreegeneration_capa.so" \
   "$APPDIR/usr/lib/freegeneration/auto_perfil.py" "$APPDIR/usr/lib/freegeneration/ventana.py" \
   "$APPDIR/usr/lib/freegeneration/ventana.qml" \
@@ -90,6 +93,7 @@ instalar() {
     return 1
   fi
   mkdir -p "$LIB" "$(dirname "$BIN")" "$(dirname "$APP")" "$(dirname "$KEY")" "$(dirname "$CAPA")" "$(dirname "$ICON")"
+  if [ -x "$HERE/usr/lib/freegeneration/fps-key" ]; then install -m755 "$HERE/usr/lib/freegeneration/fps-key" "$LIB/"; fi
   install -m755 "$HERE/usr/lib/freegeneration/fuera" "$HERE/usr/lib/freegeneration/libfreegeneration_capa.so" "$LIB/"
   install -m644 "$HERE/usr/lib/freegeneration/auto_perfil.py" "$HERE/usr/lib/freegeneration/ventana.py" "$HERE/usr/lib/freegeneration/ventana.qml" "$HERE/usr/lib/freegeneration/hud.qml" "$HERE/usr/lib/freegeneration/version" "$HERE/usr/lib/freegeneration"/LICENCIA-*.txt "$LIB/"
   install -m755 "$HERE/usr/bin/freegeneration" "$BIN"

@@ -20,12 +20,14 @@ makedepends=(
   'gcc'
   'git'
   'glslang'
+  'kglobalaccel'
   'pkgconf'
   'vulkan-headers'
   'wayland-protocols'
 )
 optdepends=(
   'gamescope: micro-compositor compatible con la capa Vulkan y HDR'
+  'kglobalaccel: F3 para cambiar el contador de FPS en KDE Plasma'
   'kscreen: ajuste automático de FreeSync en KDE Plasma'
   'libnotify: avisos de escritorio desde el lanzador'
   'mangohud: límite automático de FPS y contador en pantalla'
@@ -55,6 +57,7 @@ package() {
   local libdir="${pkgdir}/usr/lib/freegeneration"
 
   # Binarios y recursos internos
+  if [[ -x "${build}/fps-key" ]]; then install -Dm755 "${build}/fps-key" "${libdir}/fps-key"; fi
   install -Dm755 "${build}/fuera" "${libdir}/fuera"
   install -Dm755 "${build}/libfreegeneration_capa.so" "${libdir}/libfreegeneration_capa.so"
   install -Dm644 "${src}/linux/auto_perfil.py" "${libdir}/auto_perfil.py"

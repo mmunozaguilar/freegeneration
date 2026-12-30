@@ -4,6 +4,7 @@
 #pragma once
 #include "interpolator_vk.h"
 #include "../ajustes.h"
+#include "../fps.h"
 #include "HudOverlay.h"
 #include <atomic>
 #include <cmath>
@@ -179,7 +180,7 @@ inline HudSettings readSettingsFresh() {
 
 class HudInput {
 public:
-    enum Action { ACT_TOGGLE = 0, ACT_CLOSE, ACT_UP, ACT_DOWN, ACT_LEFT, ACT_RIGHT, ACT_ENTER, ACT_BENCH, ACT_COUNT };
+    enum Action { ACT_TOGGLE = 0, ACT_CLOSE, ACT_UP, ACT_DOWN, ACT_LEFT, ACT_RIGHT, ACT_ENTER, ACT_BENCH, ACT_FPS, ACT_COUNT };
 
 private:
     using FnOpenDisplay = void* (*)(const char*);
@@ -288,6 +289,7 @@ private:
         kc[ACT_RIGHT][1]  = pKs(x11Dpy, 0xff98UL); // XK_KP_Right
         kc[ACT_ENTER][0]  = pKs(x11Dpy, 0xff0dUL); // XK_Return
         kc[ACT_ENTER][1]  = pKs(x11Dpy, 0xff8dUL); // XK_KP_Enter
+        kc[ACT_FPS][0] = pKs(x11Dpy, 0xffc0UL); // XK_F3
         kc[ACT_BENCH][0]  = pKs(x11Dpy, 0xffc4UL); // XK_F7
 
         char keys[32] = {};
@@ -375,6 +377,10 @@ public:
                 any = true;
             }
         }
+        if (unlink(cache("fps-toggle").c_str()) == 0 && tryFire(ACT_FPS, now, 150)) {
+            out[ACT_FPS] = true;
+            any = true;
+        }
         if (unlink(cache("bench-toggle").c_str()) == 0) {
             if (tryFire(ACT_BENCH, now, 250)) {
                 out[ACT_BENCH] = true;
@@ -395,7 +401,7 @@ public:
                 const int deb = isArrow ? 90 : 250;
                 if (down && !x11Prev[a]) {
                     x11DownAt[a] = now;
-                    if ((hudOpen || a == ACT_TOGGLE || a == ACT_BENCH) && tryFire((Action)a, now, deb)) {
+                    if ((hudOpen || a == ACT_TOGGLE || a == ACT_BENCH || a == ACT_FPS) && tryFire((Action)a, now, deb)) {
                         out[a] = true;
                         any = true;
                     }
@@ -426,12 +432,13 @@ public:
                     case KEY_RIGHT:   act = ACT_RIGHT; allowRepeat = true; break;
                     case KEY_ENTER:
                     case KEY_KPENTER: act = ACT_ENTER; break;
+                    case KEY_F3:      act = ACT_FPS; break;
                     case KEY_F7:      act = ACT_BENCH; break;
                     default: break;
                 }
                 if (act == ACT_COUNT) continue;
                 if (ev.value == 2 && (!allowRepeat || !hudOpen)) continue;
-                if (!hudOpen && act != ACT_TOGGLE && act != ACT_BENCH) continue;
+                if (!hudOpen && act != ACT_TOGGLE && act != ACT_BENCH && act != ACT_FPS) continue;
                 const int deb = allowRepeat ? 90 : 250;
                 if (tryFire(act, now, deb)) {
                     out[act] = true;
@@ -800,35 +807,17 @@ class HudOverlay {
 
     void buildMiniUbo(Ubo& u, const Telemetry& tel) {
         std::memset(&u, 0, sizeof(u));
-        char fpsTxt[24];
-        if (tel.paused) {
-            if (tel.outFps > 0.5)
-                std::snprintf(fpsTxt, sizeof fpsTxt, "%d FPS OFF", static_cast<int>(std::lround(tel.outFps)));
-            else
-                std::snprintf(fpsTxt, sizeof fpsTxt, "-- FPS OFF");
-        } else if (tel.realFps > 0.5 && tel.outFps > 0.5) {
-            if (tel.outFps > tel.realFps * 1.15)
-                std::snprintf(fpsTxt, sizeof fpsTxt, "%d->%d FPS",
-                              static_cast<int>(std::lround(tel.realFps)), static_cast<int>(std::lround(tel.outFps)));
-            else
-                std::snprintf(fpsTxt, sizeof fpsTxt, "%d FPS", static_cast<int>(std::lround(tel.outFps)));
-        } else {
-            std::snprintf(fpsTxt, sizeof fpsTxt, "-- FPS");
-        }
-        char txt[44];
-        if (tel.benchActive) {
-            const int secs = std::max(0, static_cast<int>(tel.benchSec));
-            if (tel.showFps) std::snprintf(txt, sizeof txt, "REC %ds | %s", secs, fpsTxt);
-            else std::snprintf(txt, sizeof txt, "REC %ds CSV", secs);
-        } else {
-            std::snprintf(txt, sizeof txt, "%s", fpsTxt);
-        }
-
-        const size_t len = std::strlen(txt);
-        const char* fpsPos = std::strstr(txt, "FPS");
-        const uint32_t fpsCol = fpsPos ? static_cast<uint32_t>(fpsPos - txt) : 0u;
-        const uint32_t lw = std::max(72u, static_cast<uint32_t>(len) * 8u + 20u);
-        const uint32_t lh = 24u;
+        fps.layout(false);
+        char txt[48];
+        if (tel.benchActive && !tel.showFps)
+            std::snprintf(txt, sizeof txt, "REC %ds CSV", int(tel.benchSec));
+        else
+            std::snprintf(txt, sizeof txt, "%s%s%s", tel.benchActive ? "REC " : "", fps.line[0], tel.paused ? " OFF" : "");
+        const char* sep = std::strchr(txt, '>');
+        const uint32_t fpsCol = sep ? uint32_t(sep - txt) : 0u;
+        const uint32_t len = uint32_t(std::max(std::strlen(txt), std::strlen(fps.line[1])));
+        const uint32_t lw = std::max(72u, len * 8u + 20u);
+        const uint32_t lh = fps.mode == FpsPanel::Detail ? 64 : fps.mode == FpsPanel::Timing ? 40 : 24;
 
         uint32_t sc = 1u;
         if (h >= 3400u && w >= 3400u) sc = 3u;
@@ -854,7 +843,13 @@ class HudOverlay {
         u.state[0] = 0u;
         u.state[1] = tel.paused ? 0u : 1u;
         u.state[2] = fpsCol;
-        u.state[3] = 0u;
+        u.state[3] = fps.mode;
+        clearRow(u, 1);
+        putText(u, 1, 0, fps.line[1]);
+        if (fps.mode == FpsPanel::Detail) {
+            auto* heights = reinterpret_cast<uint8_t*>(u.text[2]);
+            for (int i = 0; i < 48; ++i) heights[i] = uint8_t(std::min(20.f, fps.bars[i] * 0.4f + 0.5f));
+        }
 
         clearRow(u, 0);
         putText(u, 0, 0, txt);
@@ -1025,6 +1020,7 @@ public:
         cfg = readSettingsFresh();
     }
 
+    FpsPanel fps;
     void initInput() { input.init(); }
     void shutdownInput() { input.shutdown(); }
 
@@ -1040,6 +1036,7 @@ public:
         bool open = visible();
         bool acts[HudInput::ACT_COUNT] = {};
         if (input.poll(open, acts)) {
+            if (acts[HudInput::ACT_FPS]) fps.next();
             if (acts[HudInput::ACT_BENCH]) {
                 benchToggleReq = true;
             }

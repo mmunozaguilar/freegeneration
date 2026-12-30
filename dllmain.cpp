@@ -5,6 +5,7 @@
 #include "capture.h"
 #include "ajustes.h"
 #include "bench.h"
+#include "fps.h"
 #include "windows/scaler.h"
 #include "windows/fgnet_d3d11.h"
 #include "windows/hud.h"
@@ -203,6 +204,7 @@ static void copyProfileLabel(wchar_t* out, int n) {
 }
 
 static constexpr int  ID_HOTKEY_HUD      = 1;
+static constexpr int  ID_HOTKEY_FPS = 3;
 static constexpr int  ID_HOTKEY_BENCH    = 2;
 static constexpr UINT WM_FG_TOGGLE_HUD   = WM_APP + 10;
 static constexpr UINT WM_FG_TOGGLE_BENCH = WM_APP + 11;
@@ -481,7 +483,11 @@ struct Engine {
     InGameHud hud;
     fg_bench::Recorder bench;
     bool hotkeyReg = false;
-    bool benchKeyReg = false;
+    bool benchKeyReg = false, fpsKeyReg = false;
+    FpsPanel fps;
+    std::vector<uint8_t> fpsPixels;
+    uint64_t fpsTag = 0;
+    unsigned fpsScale = 0;
     double lastRealGapMs = 0.0;
     HANDLE arrived = nullptr, timer = nullptr;
 
@@ -866,6 +872,10 @@ struct Engine {
                 self->toggleHud(false);
                 return 0;
             }
+            if (msg == WM_HOTKEY && wp == ID_HOTKEY_FPS) {
+                self->fps.next();
+                return 0;
+            }
             if (msg == WM_HOTKEY && wp == ID_HOTKEY_BENCH) {
                 self->toggleBench();
                 return 0;
@@ -921,6 +931,7 @@ struct Engine {
         if (FAILED(hr)) { resetGraphics(); return hr; }
         hdrActive = (cap.dxgiFormat() == Capture::DXGI_HDR);
         g_hdrActive = hdrActive ? 1 : 0;
+        fps.sync(readEnvBool("FG_SHOW_FPS") != 0);
         statStart = now();
         hr = buildSize(s);
         if (SUCCEEDED(hr) && !hdrActive && cap.dxgiFormat() == Capture::DXGI_HDR) {
@@ -1004,6 +1015,12 @@ struct Engine {
     void setVisible(bool v) {
         if (v == visible) return;
         visible = v;
+        if (v) fpsKeyReg = RegisterHotKey(wnd, ID_HOTKEY_FPS, MOD_NOREPEAT, VK_F3) != FALSE;
+        else {
+            if (fpsKeyReg) UnregisterHotKey(wnd, ID_HOTKEY_FPS);
+            fpsKeyReg = false;
+            fps.clear();
+        }
         ShowWindow(wnd, v ? SW_SHOWNOACTIVATE : SW_HIDE);
         if (v) hud.ensureTopmost();
         else g_statActive = 0;
@@ -1051,12 +1068,33 @@ struct Engine {
             const bool paused = g_paused.load() != 0;
             g_statRealFps = (float)(statReal / elapsedSec);
             g_statOutFps = paused ? 0.0f : (float)(statOut / elapsedSec);
+            fps.update(g_statRealFps.load(), g_statOutFps.load());
             g_statMult = paused ? 1 : chosen;
             g_statActive = (!paused && visible) ? 1 : 0;
             statReal = 0;
             statOut = 0;
             statStart = tNow;
         }
+    }
+
+    void drawFps() {
+        if (!fps.mode || !fps.out || !backTex) return;
+        const unsigned width = unsigned(outSize.cx), height = unsigned(outSize.cy);
+        unsigned scale = std::max(1u, height / 288);
+        const uint64_t tag = fps.revision * 2 + hdrActive;
+        if (tag != fpsTag) fps.layout(false);
+        while (scale > 1 && (fps.w + 2) * scale > width) --scale;
+        unsigned w = fps.w * scale, h = fps.h * scale, edge = 2 * scale;
+        if (w + edge > width || h + edge > height) return;
+        unsigned pitch = w * (hdrActive ? 8 : 4);
+        if (tag != fpsTag || scale != fpsScale) {
+            fpsPixels.resize(pitch * h);
+            fps.paint(fpsPixels.data(), scale, hdrActive ? FpsPanel::RGBA16 : FpsPanel::RGBA, hdrActive);
+            fpsTag = tag;
+            fpsScale = scale;
+        }
+        D3D11_BOX box{width - w - edge, edge, 0, width - edge, edge + h, 1};
+        ctx->UpdateSubresource(backTex.Get(), 0, &box, fpsPixels.data(), pitch, 0);
     }
 
     void renderAndPresent(float t) {
@@ -1079,6 +1117,7 @@ struct Engine {
         } else if (rcasOnly.isReady()) {
             rcasOnly.apply(finalOut);
         }
+        drawFps();
         ctx->Flush();
     }
 
@@ -1171,6 +1210,7 @@ struct Engine {
         const double maxGap100 = videoMode ? 2.5e6 : 1e6; // vídeo/anime: tolerar hasta 250 ms (cadencia 12 fps / pausas cortas)
         const bool steady = ++frames > 1 && d100 > 0 && d100 < maxGap100;
         const double gapMs = d100 / 1e4;
+        fps.sample(gapMs);
         lastRealGapMs = steady ? gapMs : 0.0;
         if (!steady) {
             paceDt.reset();
@@ -1349,6 +1389,7 @@ struct Engine {
     ~Engine() {
         finishBench();
         g_overlayWnd.store(nullptr, std::memory_order_release);
+        if (wnd && fpsKeyReg) UnregisterHotKey(wnd, ID_HOTKEY_FPS);
         if (wnd && hotkeyReg) {
             UnregisterHotKey(wnd, ID_HOTKEY_HUD);
             hotkeyReg = false;

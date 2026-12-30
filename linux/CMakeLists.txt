@@ -87,3 +87,11 @@ endforeach()
 add_executable(fuera fuera.cpp ${proto} ${spv} ${escala})
 target_link_libraries(fuera PRIVATE Vulkan::Vulkan PkgConfig::PW)
 add_dependencies(fuera video)
+
+# Sin dependencia Qt/KDE en el motor ni en la capa Vulkan.
+find_package(KF6GlobalAccel QUIET)
+if(TARGET KF6::GlobalAccel)
+  add_executable(fps-key fps-key.cpp)
+  target_link_libraries(fps-key PRIVATE KF6::GlobalAccel Qt6::Widgets)
+  add_dependencies(fuera fps-key)
+endif()

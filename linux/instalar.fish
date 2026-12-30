@@ -42,6 +42,9 @@ end
 cmake --build $build -j --target fuera freegeneration_capa >/dev/null; or exit 1
 rm -rf $lib
 mkdir -p $lib (path dirname $bin $app $key); or exit 1
+if test -x $build/fps-key
+    install -m755 $build/fps-key $lib/; or exit 1
+end
 install -m755 $build/fuera $build/libfreegeneration_capa.so $lib/; or exit 1
 install -m644 $src/ventana.py $src/auto_perfil.py $src/ventana.qml $src/hud.qml $src/escala/LICENCIA-*.txt $lib/; or exit 1
 git -C $src describe --tags --match 'v*' >$lib/version 2>/dev/null; or rm -f $lib/version # con él, la ventana avisa de versiones nuevas

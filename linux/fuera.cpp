@@ -6,6 +6,8 @@
 #include "pacing.h"
 #include "../ajustes.h"
 #include "../bench.h"
+#include "../fps.h"
+#include <sys/socket.h>
 #include "zkde-screencast.h"
 #include "plasma-window.h"
 #define namespace namespace_ // el protocolo usa una palabra reservada de C++
@@ -673,7 +675,7 @@ static bool integerScale; // FG_Scale=4 (entero, VK_FILTER_NEAREST sin shader ex
 static bool centerOnly;   // FG_Scale=4 con k < 2 en capa a pantalla completa: centrado 1x sobre negro sin emborronar
 struct Slot { VkCommandBuffer c; VkFence done; };
 static Slot slot[Interpolator::SLOTS];
-struct Blit { VkCommandBuffer c; VkSemaphore acquired; VkFence done; int fps = 0; }; // fps: los que tiene pintados su trozo de «label»
+struct Blit { VkCommandBuffer c; VkSemaphore acquired; VkFence done; uint64_t fps = 0; }; // fps: los que tiene pintados su trozo de «label»
 static constexpr int RING = 8;
 static Blit ring[RING]; static uint32_t turn;
 static VkSwapchainKHR swap; static std::vector<VkImage> screen; static std::vector<VkSemaphore> ready;
@@ -697,12 +699,15 @@ static void learn(double e) { // e: refrescos que tardó un cuadro en verse; sie
 }
 
 // FG_SHOW_FPS: los fps que salen por la pantalla, arriba a la derecha. Un trozo del búfer por elemento de ring: así no se pinta sobre lo que la GPU está leyendo.
+static FpsPanel panel;
+static int fpsKey = -1;
 static int fpsNow; // 0: aún no se sabe
 static struct { VkBuffer buf; VkDeviceMemory mem; uint8_t* map; VkDeviceSize each; uint32_t s, w, h; } label; // s: píxeles por punto de la letra
-static constexpr int LABEL = 12; // letras: «1000 FPS REC»
+
 
 static void buildLabel() {
-    label.s = std::max(1u, screenH / 288); label.w = (LABEL * 4 + 1) * label.s; label.h = 7 * label.s;
+    for (auto& b : ring) b.fps = 0;
+    label.s = std::clamp(screenH / 288, 1u, 8u); label.w = FpsPanel::Width * label.s; label.h = FpsPanel::Height * label.s;
     label.each = VkDeviceSize(label.w) * label.h * (curFmt == VK_FORMAT_R16G16B16A16_SFLOAT ? 8 : 4);
     VkBufferCreateInfo bi{ VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, nullptr, 0, label.each * RING, VK_BUFFER_USAGE_TRANSFER_SRC_BIT };
     VK(vkCreateBuffer(dev, &bi, nullptr, &label.buf));
@@ -716,32 +721,22 @@ static void dropLabel() { vkDestroyBuffer(dev, label.buf, nullptr); vkFreeMemory
 
 static void drawLabel(Blit& b, VkImage to) {
     const bool rec = bench.active();
-    char text[20];
-    int n = 0;
-    if (rec && fpsNow) n = snprintf(text, sizeof text, "%d FPS REC", std::min(fpsNow, 999));
-    else if (rec) n = snprintf(text, sizeof text, "REC");
-    else n = snprintf(text, sizeof text, "%d FPS", std::min(fpsNow, 9999));
-    const int tag = (std::min(fpsNow, 9999) << 1) | (rec ? 1 : 0);
-    const uint32_t w = (n * 4 + 1) * label.s, edge = 2 * label.s;
-    if (w + edge > screenW || label.h + edge > screenH) return;
+    const uint64_t tag = panel.revision * 2 + rec;
+    static uint64_t layoutTag;
+    if (layoutTag != tag) { panel.layout(rec); layoutTag = tag; }
+    const uint32_t edge = 2 * label.s;
+    uint32_t scale = label.s;
+    while (scale > 1 && panel.w * scale + edge > screenW) --scale;
+    const uint32_t w = panel.w * scale, h = panel.h * scale;
+    if (w + edge > screenW || h + edge > screenH || w > label.w || h > label.h) return;
     const VkDeviceSize at = (&b - ring) * label.each;
     if (b.fps != tag) {
         b.fps = tag;
-        static const uint16_t digits[] = { 075557, 026227, 071747, 071717, 055711, 074717, 074757, 071111, 075757, 075717 }; // 3x5, una cifra octal por fila
-        for (uint32_t y = 0; y < label.h; y++) for (uint32_t x = 0; x < w; x++) {
-            const int row = int(y / label.s) - 1, col = int(x / label.s) - 1;
-            const char k = col >= 0 ? text[std::min(col / 4, n - 1)] : ' ';
-            const int g = k >= '0' && k <= '9' ? digits[k - '0']
-                        : k == 'F' ? 074744 : k == 'P' ? 075744 : k == 'S' ? 074717
-                        : k == 'R' ? 075765 : k == 'E' ? 074747 : k == 'C' ? 074447 : 0;
-            const bool on = row >= 0 && row < 5 && col >= 0 && col % 4 < 3 && g >> (14 - row * 3 - col % 4) & 1;
-            const size_t i = size_t(y) * w + x; // blanco de 203 nits en HDR, como el de los menús
-            if (curFmt == VK_FORMAT_R16G16B16A16_SFLOAT) ((uint64_t*)(label.map + at))[i] = !on ? 0x3C00000000000000 : curHdr ? 0x3C00411441144114 : 0x3C003C003C003C00;
-            else ((uint32_t*)(label.map + at))[i] = curFmt == FMT ? (on ? 0xFFFFFFFF : 0xFF000000) : !on ? 0xC0000000 : curHdr ? 0xC0000000 | 594 << 20 | 594 << 10 | 594 : 0xFFFFFFFF;
-        }
+        panel.paint(label.map + at, scale, curFmt == FMT ? FpsPanel::BGRA :
+                    curFmt == VK_FORMAT_R16G16B16A16_SFLOAT ? FpsPanel::RGBA16 : FpsPanel::RGB10, curHdr);
     }
     barrier(f, b.c);
-    VkBufferImageCopy c{ at, 0, 0, { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, { int32_t(screenW - w - edge), int32_t(edge), 0 }, { w, label.h, 1 } };
+    VkBufferImageCopy c{ at, 0, 0, { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, { int32_t(screenW - w - edge), int32_t(edge), 0 }, { w, h, 1 } };
     vkCmdCopyBufferToImage(b.c, label.buf, to, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &c);
 }
 
@@ -755,6 +750,7 @@ static void report(int64_t t) {
     if (t - st.t0 < 1000000000) return;
     double s = (t - st.t0) / 1e9, n = std::max(st.shown, 1), mean = st.sum / n;
     fpsNow = std::lround(st.shown / s);
+    panel.update(st.in / s, fpsNow);
     if (FILE* f = fopen(cache("fps.tmp").c_str(), "w")) { fprintf(f, "%d FPS\n", fpsNow); fclose(f); rename(cache("fps.tmp").c_str(), cache("fps").c_str()); } // lo enseña el menú
     // Una instantánea por segundo, ligada al proceso. Los tiempos son de
     // wp_presentation, no de la cola de envío. Enteros para cualquier locale.
@@ -798,6 +794,7 @@ static void pollBenchTrigger(const Settings& cfg) {
     const int64_t tNow = now();
     if (tNow < benchPollAt) return;
     benchPollAt = tNow + 200'000'000;
+    if (unlink(cache("fps-toggle").c_str()) == 0) panel.next();
     if (unlink(cache("bench-toggle").c_str()) != 0) return;
     if (bench.active()) {
         finishBench();
@@ -941,7 +938,7 @@ static void show(const Item& it) {
             }
             f.CmdCopyImage(b.c, img, VK_IMAGE_LAYOUT_GENERAL, screen[i], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &c);
         }
-        if ((fpsNow && display.showFps) || bench.active()) drawLabel(b, screen[i]);
+        if ((fpsNow && panel.mode) || bench.active()) drawLabel(b, screen[i]);
     } else {
         VkClearColorValue zero{}; VkImageSubresourceRange all{ VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
         vkCmdClearColorImage(b.c, screen[i], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &zero, 1, &all);
@@ -955,6 +952,23 @@ static void show(const Item& it) {
     }
     VkPresentInfoKHR pi{ VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, nullptr, 1, &ready[i], 1, &swap, &i, nullptr };
     VK(vkQueuePresentKHR(queue, &pi));
+    if (!presentation && it.img) {
+        // Sin wp_presentation solo conocemos envíos, nunca atribuirlos a KWin.
+        const auto t = now();
+        if (!st.t0) st.t0 = t;
+        ++st.shown;
+        if (t - st.t0 >= 1000000000) {
+            const double secs = (t - st.t0) / 1e9;
+            panel.update(st.in / secs, st.shown / secs);
+            fpsNow = panel.out;
+            st = {};
+            st.t0 = t;
+        }
+    }
+    if (fpsKey >= 0 && visible != bool(it.img)) {
+        char flag = it.img ? 1 : 0;
+        send(fpsKey, &flag, 1, MSG_NOSIGNAL | MSG_DONTWAIT);
+    }
     visible = it.img;
 }
 
@@ -963,6 +977,7 @@ static void hide() {
     st = {}; trend = {}; lostAt = 0;
     plan.clear(); frame = 0; paceDt.reset(); videoDedup.reset(); lastAt = 0; delivery.lateRun = 0; fpsNow = 0;
     if (up) up->resetHistory();
+    panel.clear();
     if (visible) { show({}); unlink(cache("fps").c_str()); }
 }
 
@@ -1190,6 +1205,7 @@ static VkImage import(pw_buffer* b) { // la primera vez que llega cada búfer
 
 static void onFrame(pw_buffer* b) {
     Settings cfg = settings();
+    panel.sync(cfg.showFps);
     pollBenchTrigger(cfg);
     if (restarting || capW < 64 || capH < 64) return;
     auto cm = (spa_meta_region*)spa_buffer_find_meta_data(b->buffer, SPA_META_VideoCrop, sizeof(spa_meta_region));
@@ -1255,6 +1271,7 @@ static void onFrame(pw_buffer* b) {
     cfg.perf = cfg.perf || mean.performance(cfg.balance, double(W) * H, mean.value / 1e6, chosen);
     const int s = frame++ % Interpolator::SLOTS;
     st.in++;
+    if (frame) panel.sample(gap / 1e6);
     // Si el juego pasa de lento a rápido aún puede quedar en cola algo de este hueco, que se va a reescribir.
     auto mine = [&](const Item& i) { bool m = i.img == ip->real(s); for (int k = 1; k <= ip->outputs(); k++) m |= i.img == ip->generated(s, k); return m; };
     const size_t beforePlan = plan.size();
@@ -1831,7 +1848,7 @@ static void portalSetupShortcuts() {
         return;
     }
 
-    // 2. BindShortcuts con ids "toggle" (Ctrl+Alt+S) y "hud" (Ctrl+Alt+O)
+    // 2. BindShortcuts con toggle, fps y hud.
     tok = nextTok();
     msg = dbus_message_new_method_call("org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop", "org.freedesktop.portal.GlobalShortcuts", "BindShortcuts");
     if (!msg) { portalCloseHandle(portalShortcutsSession); return; }
@@ -1851,6 +1868,7 @@ static void portalSetupShortcuts() {
         dbus_message_iter_close_container(&scArr, &scStruct);
     };
     addShortcut("toggle", "Encender o apagar freegeneration", "CTRL+ALT+s");
+    addShortcut("fps", "Cambiar contador FPS de freegeneration", "F3");
     addShortcut("hud", "Abrir menú HUD de freegeneration", "CTRL+ALT+o");
     dbus_message_iter_close_container(&it, &scArr);
     dbus_message_iter_append_basic(&it, DBUS_TYPE_STRING, &parent);
@@ -1874,7 +1892,7 @@ static void portalSetupShortcuts() {
     }
     portalShortcutsMatch = true;
     dbus_connection_flush(portalConn);
-    LOG("atajos globales registrados vía portal (Ctrl+Alt+S pausar/reanudar, Ctrl+Alt+O HUD)");
+    LOG("atajos globales registrados vía portal (Ctrl+Alt+S pausar/reanudar, Ctrl+Alt+O HUD, F3 contador)");
 }
 
 static void portalLaunchHud() {
@@ -1917,6 +1935,8 @@ static void portalShortcutsDispatch() {
                     portalPaused = !portalPaused;
                     if (portalPaused) { hide(); LOG("interpolación pausada (Ctrl+Alt+S)"); }
                     else LOG("interpolación reanudada (Ctrl+Alt+S)");
+                } else if (!strcmp(id, "fps")) {
+                    panel.next();
                 } else if (!strcmp(id, "hud")) {
                     portalLaunchHud();
                 }
@@ -2155,6 +2175,40 @@ static void waitForPortal(int game) {
         tell("motivo", "por dentro no llegó a arrancar; casi siempre es porque el juego usa OpenGL o es de 32 bits");
 }
 
+// El ayudante opcional deja libre F3 al ocultar la ventana o cerrar el proceso.
+static void startFpsKey(pw_loop* loop) {
+    char path[4096]{};
+    if (readlink("/proc/self/exe", path, sizeof path - 1) <= 0) return;
+    std::string exe(path);
+    exe.replace(exe.rfind('/') + 1, std::string::npos, "fps-key");
+    int fd[2];
+    if (access(exe.c_str(), X_OK) || socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, fd)) return;
+    static pid_t child;
+    child = fork();
+    if (child == 0) {
+        close(fd[0]);
+        if (dup2(fd[1], STDIN_FILENO) < 0) _exit(1);
+        close(fd[1]);
+        execl(exe.c_str(), "fps-key", nullptr);
+        _exit(1);
+    }
+    close(fd[1]);
+    if (child < 0) { close(fd[0]); return; }
+    fpsKey = fd[0];
+    static spa_source* source;
+    source = pw_loop_add_io(loop, fpsKey, SPA_IO_IN | SPA_IO_HUP | SPA_IO_ERR, true,
+        [](void*, int fd, uint32_t events) {
+            char key;
+            while (recv(fd, &key, 1, MSG_DONTWAIT) == 1) if (visible && key == 'F') panel.next();
+            if (events & (SPA_IO_HUP | SPA_IO_ERR)) {
+                pw_loop_destroy_source(pw_main_loop_get_loop(mainLoop), source);
+                fpsKey = -1;
+                waitpid(child, nullptr, WNOHANG);
+            }
+        }, nullptr);
+    if (!source) { close(fpsKey); fpsKey = -1; }
+}
+
 int main(int argc, char** argv) { // sin argumentos: el atajo; «--gpus»: lista GPUs; «--juego PID»: lo pone el lanzador; un uuid: la ventana al reiniciarse
     if (argc == 2 && !strcmp(argv[1], "--gpus")) return listGpus();
     const int game = argc == 3 && !strcmp(argv[1], "--juego") ? atoi(argv[2]) : 0;
@@ -2242,6 +2296,7 @@ int main(int argc, char** argv) { // sin argumentos: el atajo; «--gpus»: lista
     }, nullptr);
     initVulkan();
     if (!portalMode) {
+        startFpsKey(loop);
         freesyncOff(*outputOf(*target));
         makeLayer();
         static const zkde_screencast_stream_unstable_v1_listener sl = {

@@ -471,6 +471,7 @@ struct Swap {
                 if (stop) return;
                 p = pending;
             }
+            hud.fps.sample(p.realGap);
             behind = ms(Clock::now() - p.at);
             auto updateLat = [&](bool late, Clock::time_point done) {
                 if (const double x = ms(done - p.at), y = lat; !late || x < y) lat = y + (x - y) * (x > y ? 0.3 : 0.05); // si ya había terminado, x es de más
@@ -585,6 +586,7 @@ struct Swap {
                 refreshHz();
                 hudRealFps = real * 1000.0 / e;
                 hudOutFps = shown * 1000.0 / e;
+                hud.fps.update(hudRealFps, hudOutFps);
                 const Settings cfg = settings();
                 double mean = e / shown;
                 if (FILE* o = fopen(cache("fps.tmp").c_str(), "w")) { fprintf(o, cfg.off ? "apagado\n" : "%.0f FPS\n", shown * 1000 / e); fclose(o); rename(cache("fps.tmp").c_str(), cache("fps").c_str()); } // lo enseña MangoHud (ver el lanzador)
@@ -594,13 +596,15 @@ struct Swap {
             } else if (hudRealFps == 0 && e >= 250 && real > 0) {
                 hudRealFps = real * 1000.0 / e;
                 hudOutFps = shown * 1000.0 / e;
+                hud.fps.update(hudRealFps, hudOutFps);
             }
         }
     }
 
     VkResult show(VkImage img) {
-        hud.pollInput();
         const Settings cfg = settings();
+        hud.fps.sync(cfg.showFps);
+        hud.pollInput();
         if (hud.consumeBenchToggle()) toggleBench(cfg);
         // Si hay >1 presentación en vuelo en la swapchain real, esperar a que termine la penúltima para no acumular cola en el compositor.
         if (d->presentWait && d->WaitForPresentKHR && presentId >= 2) {
@@ -628,7 +632,7 @@ struct Swap {
         VkRect2D hudRect{};
         const bool drawMenu = hud.visible();
         const bool benchOn = bench.active();
-        const bool drawMini = !drawMenu && (cfg.showFps || benchOn);
+        const bool drawMini = !drawMenu && (hud.fps.mode || benchOn);
         if (drawMenu || drawMini) {
             static const double envHz = number("FREEGENERATION_HZ");
             const double liveHz = realHz.load(std::memory_order_relaxed);
@@ -638,7 +642,7 @@ struct Swap {
                 d->fp16, d->antiLag, d->presentWait, fifoRelaxed,
                 cfg.sharpen, cfg.off,
                 benchOn, benchOn ? bench.elapsedSec(ms(Clock::now() - birth)) : 0.0,
-                cfg.showFps
+                hud.fps.mode != FpsPanel::Off
             };
             hud.record(b.c, src, tel, drawMini, &hudImg, &hudRect);
         }

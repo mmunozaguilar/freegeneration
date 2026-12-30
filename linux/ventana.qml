@@ -824,7 +824,7 @@ ApplicationWindow {
                     }
                 }
                 Toggle { width: parent.width; key: "FG_MANGOHUD"; text: "Abrir con MangoHud" }
-                Toggle { width: parent.width; key: "FG_SHOW_FPS"; enabled: !win.p.FG_INSIDE; text: "Ver FPS en pantalla"; note: "Los que salen al monitor, generados incluidos, arriba a la derecha. Solo por fuera." }
+                Toggle { width: parent.width; key: "FG_SHOW_FPS"; text: "Mostrar FPS al iniciar"; note: "F3 cambia la vista o la oculta durante la sesión." }
                 Toggle { width: parent.width; key: "FG_FREESYNC"; inverted: true; enabled: !win.p.FG_INSIDE; text: "Apagar FreeSync al interpolar"; note: "Solo por fuera." }
                 Toggle { width: parent.width; key: "FG_LOG"; text: "Guardar registro"; note: "Para buscar fallos. Déjelo apagado para jugar." }
                 Row {
