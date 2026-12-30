@@ -528,6 +528,30 @@ ApplicationWindow {
     }
 
     Popup {
+        id: advice
+        property var proposal: ({})
+        anchors.centerIn: parent; modal: true; focus: true
+        width: 600 * win.u; padding: 24 * win.u
+        background: Rectangle { color: win.base; radius: 14 * win.u; border.color: win.line }
+        contentItem: Column {
+            spacing: 16 * win.u
+            Text { text: "Perfil recomendado"; font.bold: true; color: win.accent; font.pixelSize: 22 * win.u }
+            Text {
+                width: parent.width; text: advice.proposal.reason ?? ""; textFormat: Text.PlainText
+                color: win.ink; font: win.font; wrapMode: Text.Wrap
+            }
+            Row {
+                spacing: 12 * win.u
+                PlainButton { text: "Cerrar"; onClicked: advice.close() }
+                PlainButton {
+                    text: "Aplicar"; visible: !!advice.proposal.ready
+                    onClicked: { backend.applyRecommendation(); advice.close() }
+                }
+            }
+        }
+    }
+
+    Popup {
         id: lab
         readonly property bool current: !!win.stats.measured
         readonly property var dataView: current ? win.stats : backend.snapshot(win.game.key)
@@ -540,7 +564,11 @@ ApplicationWindow {
             width: parent.width; spacing: 14 * win.u
             Row {
                 spacing: 12 * win.u
-                Text { width: 645 * win.u; text: win.game.name; elide: Text.ElideRight; color: win.ink; font.pixelSize: 24 * win.u; font.bold: true }
+                Text { width: 400 * win.u; text: win.game.name; elide: Text.ElideRight; color: win.ink; font.pixelSize: 24 * win.u; font.bold: true }
+                PlainButton {
+                    text: "Recomendar perfil"
+                    onClicked: { advice.proposal = backend.recommendation(); advice.open() }
+                }
                 PlainButton { text: "Cerrar"; onClicked: lab.close() }
             }
             Text {

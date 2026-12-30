@@ -21,7 +21,7 @@ mkdir -p \
   "$APPDIR/usr/share/icons/hicolor/256x256/apps"
 
 install -m755 "$BUILD/cmake/fuera" "$BUILD/cmake/libfreegeneration_capa.so" "$APPDIR/usr/lib/freegeneration/"
-install -m644 "$SRC/ventana.py" "$SRC/ventana.qml" "$SRC/hud.qml" "$SRC"/escala/LICENCIA-*.txt "$APPDIR/usr/lib/freegeneration/"
+install -m644 "$SRC/auto_perfil.py" "$SRC/ventana.py" "$SRC/ventana.qml" "$SRC/hud.qml" "$SRC"/escala/LICENCIA-*.txt "$APPDIR/usr/lib/freegeneration/"
 # La versión publicada, para que la ventana avise de las nuevas. No confundir con la huella de más abajo.
 printf '%s\n' "${FG_VERSION:-$(git -C "$ROOT" describe --tags --match 'v*' 2>/dev/null || true)}" > "$APPDIR/usr/lib/freegeneration/version"
 install -m755 "$SRC/freegeneration" "$APPDIR/usr/bin/freegeneration"
@@ -46,7 +46,7 @@ ln -sf freegeneration.png "$APPDIR/.DirIcon"
 sha256sum \
   "$APPDIR/usr/lib/freegeneration/fuera" \
   "$APPDIR/usr/lib/freegeneration/libfreegeneration_capa.so" \
-  "$APPDIR/usr/lib/freegeneration/ventana.py" \
+  "$APPDIR/usr/lib/freegeneration/auto_perfil.py" "$APPDIR/usr/lib/freegeneration/ventana.py" \
   "$APPDIR/usr/lib/freegeneration/ventana.qml" \
   "$APPDIR/usr/lib/freegeneration/hud.qml" \
   "$APPDIR/usr/lib/freegeneration/version" \
@@ -91,7 +91,7 @@ instalar() {
   fi
   mkdir -p "$LIB" "$(dirname "$BIN")" "$(dirname "$APP")" "$(dirname "$KEY")" "$(dirname "$CAPA")" "$(dirname "$ICON")"
   install -m755 "$HERE/usr/lib/freegeneration/fuera" "$HERE/usr/lib/freegeneration/libfreegeneration_capa.so" "$LIB/"
-  install -m644 "$HERE/usr/lib/freegeneration/ventana.py" "$HERE/usr/lib/freegeneration/ventana.qml" "$HERE/usr/lib/freegeneration/hud.qml" "$HERE/usr/lib/freegeneration/version" "$HERE/usr/lib/freegeneration"/LICENCIA-*.txt "$LIB/"
+  install -m644 "$HERE/usr/lib/freegeneration/auto_perfil.py" "$HERE/usr/lib/freegeneration/ventana.py" "$HERE/usr/lib/freegeneration/ventana.qml" "$HERE/usr/lib/freegeneration/hud.qml" "$HERE/usr/lib/freegeneration/version" "$HERE/usr/lib/freegeneration"/LICENCIA-*.txt "$LIB/"
   install -m755 "$HERE/usr/bin/freegeneration" "$BIN"
   install -m644 "$HERE/freegeneration.svg" "$ICON"
   sed "s|@BIN@|$BIN|g" "$HERE/usr/share/freegeneration/freegeneration-ajustes.desktop.in" > "$MENU"

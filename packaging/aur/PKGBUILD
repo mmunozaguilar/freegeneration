@@ -57,6 +57,7 @@ package() {
   # Binarios y recursos internos
   install -Dm755 "${build}/fuera" "${libdir}/fuera"
   install -Dm755 "${build}/libfreegeneration_capa.so" "${libdir}/libfreegeneration_capa.so"
+  install -Dm644 "${src}/linux/auto_perfil.py" "${libdir}/auto_perfil.py"
   install -Dm644 "${src}/linux/ventana.py" "${libdir}/ventana.py"
   install -Dm644 "${src}/linux/ventana.qml" "${libdir}/ventana.qml"
   install -Dm644 "${src}/linux/hud.qml" "${libdir}/hud.qml"

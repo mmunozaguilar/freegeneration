@@ -522,6 +522,7 @@ class Measurements:
         self.snapshots[key] = dict(hz=d["hz"], gpu=busy, measured=f'{d["input"]/100:.1f} → {fps:.1f}',
                     interval=f'{d["mean"]/1000:.2f}', latency=f"{latency:.2f}" if latency >= 0 else "—",
                     stability=f"{100*sum(p[4] for p in self.series)/len(self.series):.0f} %" if self.series else "—",
+                    source=d["mode"][:2], baseFps=sum(p[1] for p in self.series) / max(1, len(self.series)),
                     count=len(self.series), frames=[v/1000 for v in d["us"]], gaps=d["gaps"],
                     lost=d["lost"], omitted=d["omitted"], timeouts=d["timeouts"], rows=self.rows())
         return self.snapshots[key]
@@ -595,7 +596,8 @@ class Backend(QObject):
         self._screens = [{"name": "", "hz": 0, "label": "Automática (ventana)"}] if screens is None else [dict(s) for s in screens]
         if screens is None:
             for scr in QGuiApplication.screens():
-                self._screens.append({"name": scr.name(), "hz": round(scr.refreshRate()), "label": f"{scr.name()} · {round(scr.refreshRate())} Hz"})
+                self._screens.append({"name": scr.name(), "w": round(scr.size().width() * scr.devicePixelRatio()),
+                                      "h": round(scr.size().height() * scr.devicePixelRatio()), "hz": round(scr.refreshRate()), "label": f"{scr.name()} · {round(scr.refreshRate())} Hz"})
         self.timer = QTimer(self, singleShot=True, interval=300); self.timer.timeout.connect(self.store)
         self.watch = QTimer(self, interval=1000); self.watch.timeout.connect(self.look); self.watch.start()
         self.quiet = QTimer(self, singleShot=True, interval=7000); self.quiet.timeout.connect(lambda: self.say(""))
@@ -776,6 +778,50 @@ class Backend(QObject):
         if name == "FG_LOG": self._log_touched = True
         self.changed.emit(); self.timer.start()
         if name == "FG_GPU": self._sync_custom_gpu()
+
+    @pyqtSlot(result="QVariantMap")
+    def recommendation(self):
+        self._proposal = None
+        data = self.measurements.snapshots.get(self.key, {})
+        if data.get("count", 0) < 10 or data["baseFps"] <= 0 or data["hz"] <= 0:
+            return dict(reason="Se necesitan 10 muestras del juego con FPS y frecuencia válidos.", ready=False)
+        if self.p["FG_EXTRAPOLATE"]:
+            return dict(reason="La recomendación requiere desactivar la extrapolación.", ready=False)
+        try:
+            from auto_perfil import recommend_profile
+        except ImportError:
+            return dict(reason="Falta el módulo auto_perfil en la instalación.", ready=False)
+        screens = self._screens[1:]
+        if self._selected_screen:
+            screens = self._screens[self._selected_screen:self._selected_screen + 1]
+        screen = screens[0] if len(screens) == 1 and not self.p["FG_INSIDE"] else {}
+        gpu = next((g["label"] for g in self._gpus if g["value"] == self.p["FG_GPU"]), "")
+        if self.p["FG_GPU"] == "auto":
+            devices = [g["label"] for g in self._gpus if g["value"].isdigit()]
+            gpu = devices[0] if len(devices) == 1 else ""
+        # Respetar el escalador elegido y evitar suponer la GPU en equipos híbridos.
+        if self.p["FG_SCALE"] or not gpu: screen = {}
+        target = min(self.p["FG_TARGET_FPS"] or data["hz"], data["hz"])
+        result = recommend_profile(*data["source"], screen.get("w", 0), screen.get("h", 0),
+                                   target, data["baseFps"], gpu, bool(self.p["FG_VIDEO"]), current=self.p)
+        if result["settings"].get("FG_ADAPTIVE") and self.p["FG_TARGET_FPS"] > target:
+            result["settings"]["FG_TARGET_FPS"] = target
+        changes = {k: v for k, v in result["settings"].items() if k in self.p and self.p[k] != v}
+        if not changes:
+            return dict(reason=result["reason"] + ". El perfil ya coincide.", ready=False)
+        self._proposal = (self.key, self.p.copy(), changes)
+        detail = "\n".join(f"{k}   {self.p[k]} → {v}" for k, v in changes.items())
+        return dict(reason=result["reason"] + "\n\n" + detail, ready=True)
+
+    @pyqtSlot()
+    def applyRecommendation(self):
+        proposal, self._proposal = getattr(self, "_proposal", None), None
+        if not proposal or proposal[:2] != (self.key, self.p):
+            self.say("El perfil cambió. Vuelve a pedir la recomendación.")
+            return
+        for k, v in proposal[2].items():
+            self.set(k, v)
+        self.flush()
 
     def values(self): return {k: "auto" if k == "FG_TARGET_FPS" and not v else str(v) for k, v in self.p.items()}
 

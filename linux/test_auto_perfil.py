@@ -110,6 +110,23 @@ class TestRecommendProfile(unittest.TestCase):
         self.assertEqual(s["FG_SCALE"], 5)
         self.assertEqual(s["FG_CURSOR_SCALE"], 0)
 
+    def test_conservar_auto_suave(self):
+        profile = dict(FG_ADAPTIVE=1, FG_SMOOTH=1, FG_LOW_LATENCY=0)
+        for fps in (30, 90.1, 110, 170):
+            result = auto_perfil.recommend_profile(1280, 720, 2560, 1440, 180, fps, current=profile)
+            self.assertIn("FG_SCALE", result["settings"])
+            self.assertTrue(profile.keys().isdisjoint(result["settings"]))
+            self.assertNotIn("FG_MULTIPLIER", result["settings"])
+
+    def test_margen_multiplicador_y_suave(self):
+        profile = dict(FG_ADAPTIVE=0, FG_SMOOTH=1, FG_LOW_LATENCY=0)
+        for fps, mult in ((89.9, 2), (90, 2), (90.1, 2), (60.1, 3), (92, None)):
+            s = auto_perfil.recommend_profile(0, 0, 0, 0, 180, fps, current=profile)["settings"]
+            self.assertEqual(s.get("FG_MULTIPLIER"), mult)
+            self.assertEqual(s["FG_ADAPTIVE"], 2 if mult is None else 0)
+            self.assertNotIn("FG_SMOOTH", s)
+            self.assertNotIn("FG_LOW_LATENCY", s)
+
     def test_pixel_art_720p_a_1440p(self):
         res = auto_perfil.recommend_profile(
             win_w=1280, win_h=720, mon_w=2560, mon_h=1440,

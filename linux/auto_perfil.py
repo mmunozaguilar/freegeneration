@@ -53,6 +53,7 @@ def recommend_profile(
     gpu_name: str = "",
     is_video: bool = False,
     is_pixel_art: bool = False,
+    *, current: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Devuelve ajustes FG_* recomendados y una explicación breve."""
     settings: dict[str, int] = {}
@@ -107,42 +108,29 @@ def recommend_profile(
         settings["FG_ASPECT"] = 0
 
     if fps_avg > 0 and hz > 0:
-        if fps_avg >= hz * 0.88:
-            settings["FG_MULTIPLIER"] = 1
-            settings["FG_ADAPTIVE"] = 0
-            reasons.append(
-                f"{fps_avg:.0f} fps ya cerca de {hz:.0f} Hz -> sin interpolación (1x)"
-            )
-        elif hz >= 120 and fps_avg >= hz * 0.52:
-            settings["FG_ADAPTIVE"] = 2
-            settings["FG_LOW_LATENCY"] = 1
-            settings["FG_SMOOTH"] = 0
-            reasons.append(
-                f"{fps_avg:.0f} fps @ {hz:.0f} Hz -> Rellenar + Baja latencia"
-            )
-        elif fps_avg >= 45:
-            mult = max(2, min(4, int(hz // fps_avg)))
-            settings["FG_ADAPTIVE"] = 0
-            settings["FG_MULTIPLIER"] = mult
-            settings["FG_LOW_LATENCY"] = 1
-            settings["FG_SMOOTH"] = 0
-            reasons.append(
-                f"{fps_avg:.0f} fps @ {hz:.0f} Hz -> multiplicador fijo {mult}x con baja latencia"
-            )
+        # En un perfil existente, respetar tanto el modo de entrega como Auto/Rellenar.
+        adaptive = current.get("FG_ADAPTIVE", 0) if current else 0
+        if adaptive in (1, 2):
+            reasons.append("Conservar Auto" if adaptive == 1 else "Conservar Rellenar")
+        elif fps_avg >= hz * 0.88:
+            settings.update(FG_MULTIPLIER=1, FG_ADAPTIVE=0)
+            reasons.append(f"{fps_avg:.0f} fps cerca del objetivo de {hz:.0f} fps, sin interpolación")
         else:
-            settings["FG_ADAPTIVE"] = 0
-            settings["FG_MULTIPLIER"] = 2
-            settings["FG_LOW_LATENCY"] = 1
-            settings["FG_SMOOTH"] = 0
-            if _is_modest_gpu(gpu_name):
-                settings["FG_PERFORMANCE"] = 1
-                reasons.append(
-                    f"{fps_avg:.0f} fps en GPU modesta/iGPU -> 2x con modo rendimiento"
-                )
+            # Tolerar 2 % de ruido en el límite de cada múltiplo, también en 90/180.
+            limit = hz * 1.02
+            if 2 * fps_avg > limit:
+                settings["FG_ADAPTIVE"] = 2
+                reasons.append(f"Rellenar hasta {hz:.0f} fps")
             else:
-                reasons.append(
-                    f"{fps_avg:.0f} fps (< 45) -> multiplicador conservador 2x con baja latencia"
-                )
+                mult = 2 if fps_avg < 45 else min(4, int(limit / fps_avg))
+                settings.update(FG_ADAPTIVE=0, FG_MULTIPLIER=mult)
+                reasons.append(f"{fps_avg:.1f} fps, multiplicador fijo {mult}x")
+                if fps_avg < 45 and _is_modest_gpu(gpu_name):
+                    settings["FG_PERFORMANCE"] = 1
+                    reasons.append("modo rendimiento para GPU modesta")
+            if current is None:
+                settings.update(FG_LOW_LATENCY=1, FG_SMOOTH=0)
+                reasons.append("baja latencia")
     elif not reasons:
         reasons.append("Sin FPS/Hz conocidos y resolución nativa; mantener ajustes base")
 
