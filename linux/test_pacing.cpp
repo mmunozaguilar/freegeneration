@@ -1,8 +1,10 @@
 // Prueba en CPU del reloj usado por fuera.cpp. No requiere GPU ni un compositor.
+#include "../ajustes.h"
 #include "pacing.h"
 #include <cassert>
 #include <cstdio>
 #include <deque>
+#include <map>
 #include <random>
 #include <vector>
 
@@ -49,11 +51,51 @@ static Shown compose(DeliveryCut& c, double take, int64_t& v, int seconds, int s
             last = queued.front(); queued.pop_front();
         }
         if (last < 0) continue;
-        c.shown(v + 1 - last, (v + 1) * p);
+        c.shown((v + 1) * p);
         if (v >= from) { r.fps++; r.wait += v + 1 - last; n++; }
     }
     r.wait /= std::max(n, 1); r.fps /= seconds - settle; r.lost /= seconds - settle;
     return r;
+}
+
+// Modo normal a 90 -> 180 como en fuera.cpp: la GPU tarda más o menos según la escena y retrasa lo que se entrega mientras calcula. Tirados por segundo.
+static double replaySmooth(double take, double gpuMs, int seed) {
+    const double p = 5.555556; const int64_t P = 5'555'556; const int seconds = 40;
+    std::mt19937 rng(seed); std::normal_distribution<double> N(0, 1);
+    struct Frame { double at, ready; };
+    struct Seen { double at; bool lost; int64_t v; };
+    DeliveryCut c; Smoother flow; std::deque<Frame> q; std::deque<Seen> told;
+    double lat = 0; int lost = 0;
+    for (int64_t v = 1; v < seconds * 180; v++) {
+        for (; !told.empty() && told.front().v <= v; told.pop_front())
+            if (told.front().lost) c.lost(int64_t(told.front().at * P), v * P); else c.shown(v * P);
+        if (v % 2 == 0) {
+            const double came = v + 0.02, done = came + std::max(0.8, gpuMs + 0.6 * std::sin(v / 180. * 1.4 + seed) + 0.3 * N(rng)) / p;
+            if (flow.live && flow.next) { const double L = c.lane(); flow.next = (std::llround(flow.next / p - L) + L) * p; }
+            Smoother::Out o[Smoother::MAX]; const int n = flow.plan(came * p, lat, 2, p, o);
+            c.ready(done);
+            const double l = (done - came) * p; lat += (l - lat) * (lat == 0 ? 1 : l > lat ? 0.3 : 0.05);
+            for (Frame& f : q) if (f.at >= came && f.at < done) f.ready = done;
+            for (int k = 0; k < n; k++) { const double at = std::max(o[k].at / p, done); q.push_back({ at, at }); }
+        }
+        const double latch = v + 1 - take - 0.1 * std::sin(v / 180. * 0.9 + seed) - 0.06 * std::fabs(N(rng));
+        double last = -1;
+        for (; !q.empty() && q.front().ready <= latch; q.pop_front()) {
+            if (last >= 0) { told.push_back({ last, true, v + 1 }); lost += v > 3 * 180; }
+            last = q.front().at;
+        }
+        if (last >= 0) told.push_back({ last, false, v + 1 });
+    }
+    return lost / double(seconds - 3);
+}
+
+static void testSmoothLoad() {
+    for (double take : {0.35, 0.6, 1.25, 1.4, 1.7})
+        for (double gpu : {3.3, 4.4}) {
+            double sum = 0; for (int s = 1; s <= 8; s++) sum += replaySmooth(take, gpu, s) / 8;
+            std::printf("Normal, toma %.2f, GPU %.1f ms: %.1f tirados/s\n", take, gpu, sum);
+            assert(sum < 1.5);
+        }
 }
 
 static void testCut() {
@@ -119,8 +161,99 @@ static void testFill() {
     assert(c.fits(1.5) && c.fits(1.9) && !c.fits(2) && !c.fits(1.9));
 }
 
+// Baja latencia a 90 -> 180 con la GPU cargada a tramos: el generado tarda genMs en estar pintado y el real 0,5. Peor cuenta de tirados en medio segundo.
+static int replayLead(double kwin, double genMs, double gpuMs, double phase) {
+    const int64_t P = 5'555'556;
+    struct Frame { int64_t at; bool real; };
+    std::mt19937 rng(1);
+    std::normal_distribution<double> noise(0, 0.12);
+    std::map<int64_t, std::vector<Frame>> latch; // refresco -> cuadros que llegan a él; KWin enseña el último
+    SlotClock clock; LeadClock leads; DeliveryTrend trend;
+    int64_t lastAt = 0, vblank = 0;
+    int lost = 0, worst = 0;
+    for (int i = 1; i < 3600; i++) {
+        const bool busy = (i / 180) % 2;
+        const int64_t t = int64_t((2 * i + phase) * P) + int64_t(((busy ? gpuMs : 1.5) + noise(rng)) * 1e6);
+        while (!latch.empty() && latch.begin()->first * P <= t) {
+            const auto [k, q] = *latch.begin(); latch.erase(latch.begin());
+            vblank = k * P;
+            if (q.size() > 1) { lost += int(q.size()) - 1; leads.learn(double(vblank - q[0].at) / P, q[0].real); }
+            const double e = double(vblank - q.back().at) / P;
+            leads.learn(e, q.back().real); trend.observe(e);
+        }
+        const int64_t safe = clock.next(t, 2.0 * P, vblank, P, leads.mid() + trend.reserve(), lastAt, leads.narrow());
+        for (int k = 0; k < 2; k++) {
+            int64_t at = safe + k * P;
+            if (at < lastAt + P / 2) { if (!k) continue; at = lastAt + P; }
+            if (at > t + (k + 2) * P) continue;
+            lastAt = at;
+            const int64_t send = std::max(at, t);
+            const double paint = std::max(0.05, (!k && busy ? genMs : 0.5) + noise(rng)) * 1e6;
+            latch[int64_t(std::ceil((send + paint) / P + kwin))].push_back({send, k == 1});
+        }
+        if (i % 45 == 0) { worst = std::max(worst, lost); lost = 0; }
+    }
+    return worst;
+}
+
+static void testLead() {
+    int worst = 0;
+    for (double kwin : {1.2, 1.5, 1.8, 2.1})
+        for (double genMs : {0.5, 2.0, 3.0, 4.0})
+            for (double gpuMs : {3.0, 4.5, 5.0})
+                for (int ph = 0; ph < 10; ph++) worst = std::max(worst, replayLead(kwin, genMs, gpuMs, ph / 10.0));
+    std::printf("Baja latencia con la GPU cargada: peor medio segundo, %d tirados de 90\n", worst);
+    assert(worst < 15); // con un solo adelanto para reales y generados: 45, todos los generados
+
+    LeadClock one; // si dejan de salir reales, su adelanto no se queda viejo
+    one.lead[1] = 3;
+    for (int i = 0; i < 100; i++) one.learn(1.5, false);
+    assert(one.narrow() == 0);
+}
+
+// Pantalla en cola (FIFO): KWin enseña un cuadro por refresco, en orden. Un tirón de la GPU deja cuadros en cola; hay que vaciarla sin tocar nada más.
+struct Queue { int skipped = 0, late = 0; }; // late: refrescos de cola que quedan 5 s después del último tirón
+static Queue replayQueue(bool generated, int hitches, double paint, bool twice = false, bool busy = false) { // twice: otro tirón justo al saltar; busy: la cola vuelve tras cada salto
+    const int64_t P = 5'555'556;
+    std::mt19937 rng(1); std::normal_distribution<double> noise(0, 0.05);
+    std::deque<std::pair<int64_t, int64_t>> q; // entregado, listo
+    QueueGuard guard; Queue r; int64_t free = 0, again = 0;
+    for (int64_t v = 1; v < 3600; v++) {
+        const int64_t T = v * P;
+        if (!q.empty() && q.front().second <= T) {
+            const double e = double(T - q.front().first) / P, clean = guard.shown(e, T);
+            assert(clean <= e && (hitches || clean == e));
+            if (v > 3000) r.late = std::max(r.late, int(std::lround(e + 0.1 - std::ceil(paint + 0.1))));
+            q.pop_front();
+        }
+        const int64_t at = T + P / 10;
+        if (guard.skip(at, !generated || v % 2)) { if (!r.skipped++ && twice) again = v + 1; if (busy) again = v + 6; continue; }
+        const bool hitch = (hitches && v < 2600 && v % (2600 / hitches) == 300) || v == again;
+        free = std::max(free, at + int64_t((paint + noise(rng) + (hitch ? 3 : 0)) * P));
+        q.push_back({at, free});
+    }
+    return r;
+}
+
+static void testQueue() {
+    for (double paint : {0.2, 0.5, 0.7, 1.3})
+        for (bool generated : {true, false}) {
+            assert(!replayQueue(generated, 0, paint).skipped); // sin tirones no se salta nada
+            const Queue r = replayQueue(generated, 3, paint);
+            std::printf("Cola tras 3 tirones (%s, GPU %.1f): %d saltados, quedan %d\n", generated ? "generados" : "solo reales", paint, r.skipped, r.late);
+            assert(!r.late && r.skipped <= 12);
+            assert(!replayQueue(generated, 1, paint, true).late); // la cola no se da por normal
+            const int busy = replayQueue(generated, 1, paint, false, true).skipped;
+            std::printf("Cola que vuelve siempre: %d saltados en 20 s\n", busy);
+            assert(busy <= 14); // saltar sin parar cuesta un cuadro cada vez
+        }
+}
+
 int main() {
     testCut();
+    testQueue();
+    testSmoothLoad();
+    testLead();
     testFill();
     DeliveryTrend trend;
     for (int i = 0; i < 40; i++) trend.observe(0.8);

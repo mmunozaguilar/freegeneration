@@ -66,22 +66,27 @@ template<typename... A> static std::string format(const char* fmt, A... args) {
 
 // Dos segundos en 126 columnas. Conservar el máximo aunque haya varios cuadros en una columna.
 struct Trace {
-    struct Bin { float sum = 0, peak = 0; unsigned n = 0; };
+    struct Bin { float sum = 0, peak = 0; unsigned n = 0; bool spike = false; };
     Bin bins[126]{};
     int samples = 0, spikes = 0;
     double total = 0, worst = 0, sum2 = 0;
     Trace(const float* gaps, unsigned cap, unsigned pos, unsigned count, double threshold) {
         for (unsigned i = 0; i < count && total < 2000; ++i) {
             float g = gaps[(pos + cap - i - 1) % cap];
-            auto& b = bins[125 - int(total * 126 / 2000)];
-            b.sum += g; b.peak = std::max(b.peak,g); ++b.n;
+            // Todas las columnas que duró el intervalo; el punto de tirón, solo en la del centro.
+            int first = int(total * 126 / 2000), last = std::clamp(int(std::ceil((total + g) * 126 / 2000)) - 1, first, 125);
+            for (int k = first; k <= last; ++k) {
+                auto& b = bins[125 - k];
+                b.sum += g; b.peak = std::max(b.peak,g); ++b.n;
+            }
+            if (g > threshold) bins[125 - (first + last) / 2].spike = true;
             ++samples; total += g; sum2 += g*g; worst = std::max(worst, double(g));
             if (g > threshold) ++spikes;
         }
     }
     double mean() const { return total / std::max(1,samples); }
     double jitter() const { return std::sqrt(std::max(0.,sum2/std::max(1,samples)-mean()*mean())); }
-    void draw(Pen p, int base, int height, double ms, double threshold, bool input) const {
+    void draw(Pen p, int base, int height, double ms, bool input) const {
         auto c = p.cr;
         p.text(44,base-height+9,17,white,format("%.0f",ms).c_str(),true);
         auto y = [&](double v){ return base - height * std::min(1.,v/ms); };
@@ -94,7 +99,7 @@ struct Trace {
             cairo_rectangle(c,x,top,4,base-top); cairo_fill(c);
             p.color(input ? blue : violet,.89);
             cairo_rectangle(c,x,avg,4,base-avg); cairo_fill(c);
-            if (input && b.peak > threshold) p.dot(x+2,base-height-2,coral);
+            if (input && b.spike) p.dot(x+2,base-height-2,coral);
         }
         // Una polilínea por tramo. No inventar datos a la izquierda al arrancar.
         for (int pass=0;pass<2;++pass) {
@@ -172,18 +177,18 @@ static Picture render(const FpsPanel& p, const Info& info, int width, int height
     }
     if (p.mode >= FpsPanel::Timing) {
         pen.text(284,103,24,green,p.real ? format("%.1f ms",1000./p.real).c_str() : "-- ms",true);
-        pen.text(right,103,23,white,p.low ? format("1%% low  %.1f ms",p.lowMs).c_str() : "1% low  --",true,258);
+        pen.text(right,103,23,white,p.low ? format("1%% bajo 10 s  %.1f ms",p.lowMs).c_str() : "1% bajo 10 s  --",true,258);
     }
     if (p.mode >= FpsPanel::Detail) {
         double threshold=std::max(16.,p.medianMs*1.5);
         Trace in(p.gaps,p.N,p.pos,p.count,threshold);
         Trace out(info.shown,1024,info.cursor,std::min(info.cursor,1024u),threshold);
         double range = p.medianMs > 22 ? 64 : 32;
-        in.draw(pen,227,94,range,threshold,true);
-        out.draw(pen,288,44,range,threshold,false);
+        in.draw(pen,227,94,range,true);
+        out.draw(pen,288,44,range,false);
         pen.dot(62,312,blue); pen.text(75,319,18,white,"Entrada");
         pen.dot(181,312,violet); pen.text(194,319,18,white,info.feedback ? "Pantalla" : "Envíos");
-        pen.text(558,319,18,in.worst>threshold ? coral : white,format("Pico  %.1f ms",in.worst).c_str(),true);
+        pen.text(558,319,18,in.worst>threshold ? coral : white,format("Pico 2 s  %.1f ms",in.worst).c_str(),true);
         if (stats) {
             int y=354;
             auto row=[&](const char* label, std::string value, unsigned rgb=white){
@@ -192,7 +197,6 @@ static Picture render(const FpsPanel& p, const Info& info, int width, int height
             };
             auto ms=[](double v){return format("%.2f ms",v);};
             auto num=[](int n){return format("%d",n);};
-            row("1% bajo de entrada",p.low ? num(p.low)+" FPS" : "--");
             row("Intervalo de entrada",ms(in.mean()),blue);
             row("Variación de entrada",ms(in.jitter()));
             row("Tirones en 2 s",num(in.spikes),in.spikes ? coral : green);

@@ -313,7 +313,8 @@ def find_game(steam_map, name_map):
         "battle.net.exe", "eadesktop.exe", "origin.exe",
         "ubisoftgamelauncher.exe",
     }
-    best = None
+    found = []
+    taken = set()  # juegos de Steam que ya abre el lanzador: sus envoltorios llevan SteamGameId antes que la marca
     try:
         it = os.scandir("/proc")
     except OSError:
@@ -341,10 +342,10 @@ def find_game(steam_map, name_map):
             for part in env_parts:
                 if part.startswith(b"FREEGENERATION_JUEGO="):
                     managed = True
-                    break
                 if part.startswith(b"SteamGameId="):
                     steam_id = part[12:].decode("utf-8", "ignore").strip()
-            if managed:
+            if managed or b"freegeneration" in (w.rsplit(b"/", 1)[-1] for w in cmd_raw.replace(b"\0", b" ").split()):
+                taken.add(steam_id)
                 continue
             args = [a.decode("utf-8", "ignore") for a in cmd_raw.split(b"\0") if a]
             if not args:
@@ -377,8 +378,9 @@ def find_game(steam_map, name_map):
                     cand = (3, pid, name_map[a0])
                 elif cl in name_map and cl not in WRAPPERS:
                     cand = (3, pid, name_map[cl])
-            if cand is not None and (best is None or cand[:2] > best[:2]):
-                best = cand
+            if cand is not None:
+                found.append((*cand, steam_id))
+    best = max((c for c in found if c[3] in ("", "0") or c[3] not in taken), default=None)
     return (best[1], best[2]) if best else None
 
 def apply_profile(pid, clave):

@@ -29,6 +29,8 @@ TIPS = {
     "pestaña": "Cambie de sección con el ratón, el teclado o los botones superiores del mando.",
     "perfil": "Cambia el flujo, el ahorro de GPU, la protección del HUD y la nitidez. Personalizado recupera los últimos valores manuales de este juego.",
     "medir": "Compare perfiles de la sesión. El gráfico muestra intervalos de presentación medidos por KWin.",
+    "recomendar": "Con las medidas de este juego propone ajustes y los enseña antes de cambiarlos. Respeta Auto, Suave y Baja latencia.",
+    "aplicar": "Guarda en el perfil de este juego los cambios de la lista.",
     "FG_MULTIPLIER:1": "No genera nada: se ven solo los cuadros del juego.",
     "FG_MULTIPLIER:2": "Genera 1 cuadro por cada uno del juego: a 60 fps se ven 120. Es el que menos GPU gasta al generar.",
     "FG_MULTIPLIER:3": "Genera 2 cuadros por cada uno del juego: a 60 fps se ven 180. Gasta más GPU que 2x y se notan más los fallos.",

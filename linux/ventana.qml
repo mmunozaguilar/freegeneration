@@ -528,7 +528,7 @@ ApplicationWindow {
     }
 
     Popup {
-        id: advice
+        id: advice; objectName: "advice"
         property var proposal: ({})
         anchors.centerIn: parent; modal: true; focus: true
         width: 600 * win.u; padding: 24 * win.u
@@ -544,7 +544,7 @@ ApplicationWindow {
                 spacing: 12 * win.u
                 PlainButton { text: "Cerrar"; onClicked: advice.close() }
                 PlainButton {
-                    text: "Aplicar"; visible: !!advice.proposal.ready
+                    of: "aplicar"; text: "Aplicar"; visible: !!advice.proposal.ready
                     onClicked: { backend.applyRecommendation(); advice.close() }
                 }
             }
@@ -566,7 +566,7 @@ ApplicationWindow {
                 spacing: 12 * win.u
                 Text { width: 400 * win.u; text: win.game.name; elide: Text.ElideRight; color: win.ink; font.pixelSize: 24 * win.u; font.bold: true }
                 PlainButton {
-                    text: "Recomendar perfil"
+                    of: "recomendar"; text: "Recomendar perfil"
                     onClicked: { advice.proposal = backend.recommendation(); advice.open() }
                 }
                 PlainButton { text: "Cerrar"; onClicked: lab.close() }

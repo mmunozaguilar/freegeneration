@@ -21,17 +21,40 @@ struct DeliveryTrend {
     }
 };
 
+// Refrescos que pasan, como mínimo, entre entregar un cuadro y verlo: un cuadro tarda entre lead y lead + 1. KWin lo cambia con la carga, así que cada cuadro lo corrige en los dos sentidos.
+// Real y generado aparte: con la GPU cargada, el que sale justo tras el cálculo tarda más en estar pintado. Con un solo valor, uno lo subía y el otro lo bajaba sin fin, y KWin tiraba todos los generados.
+struct LeadClock {
+    double lead[2] = { 0.3, 0.3 }, slow[2] = {};
+    int idle[2] = {}; // cuadros seguidos del otro tipo
+
+    void learn(double e, bool real) {
+        if (e <= 0 || e > 4) return; // el tirado sale con el siguiente: hasta lead + 2
+        double &l = lead[real], &s = slow[real];
+        if (e < l) l = e;
+        else if (e - 1 <= l) s = std::max(0.0, s - 0.05);
+        else if (++s > 1.5) { // dos tarde casi juntos; uno suelto es un tropiezo
+            l = e - 1; s = 0;
+            lead[!real] = std::max(lead[!real], l - 0.4); // arrastra al otro: si no, el centro sube a mitades y se tiran cuadros medio segundo
+        }
+        idle[real] = 0;
+        if (++idle[!real] > 60) { lead[!real] = l; slow[!real] = 0; } // ya no salen de ese tipo
+    }
+    // La franja que sirve a los dos va de max(lead) a min(lead) + 1: su centro, y lo que se estrecha por cada lado.
+    double mid() const { return (lead[0] + lead[1]) / 2; }
+    double narrow() const { return std::min(std::abs(lead[0] - lead[1]) / 2, 0.4); }
+};
+
 // Una ranura por refresco. El centro evita el corte de KWin aunque se mueva un poco.
 struct SlotClock {
     int64_t last = 0, lastRecovery = 0, holdUntil = 0;
     double spare = 0, margin = 0.1;
 
-    int64_t next(int64_t ready, double dt, int64_t vblank, int64_t period, double lead, int64_t lastAt) {
+    int64_t next(int64_t ready, double dt, int64_t vblank, int64_t period, double lead, int64_t lastAt, double narrow = 0) {
         const int64_t zero = vblank - int64_t(lead * period);
         auto slot = [&](int64_t t, double m) { return int64_t(std::floor(double(t - zero) / period + m)); };
         const double turns = dt / period;
-        int64_t n = slot(ready, margin);
-        margin = n > slot(ready, 0) ? 0.3 : 0.1;
+        int64_t n = slot(ready, margin + narrow);
+        margin = n > slot(ready, narrow) ? 0.3 : 0.1;
         // A ritmo entero, mantener la distancia entre reales. Si no, seguir al último generado.
         const int64_t want = last && std::abs(turns - std::round(turns)) < 0.05
             ? slot(last, 0) + std::llround(turns) : lastAt ? slot(lastAt, 0) + 1 : n;
@@ -84,39 +107,83 @@ struct FillClock {
     }
 };
 
-// En qué punto del refresco (0-1) se entregan los cuadros (phase) y en cuál empieza KWin a componer (cut): lo entregado después sale un refresco más tarde.
+// En qué punto del refresco (0-1) se entregan los cuadros. Se queda quieto aunque baile lo que tarda la GPU (phase): seguirla lo metía una y otra vez en la toma de KWin.
+// Si KWin tira cuadros, salta al punto donde menos se han perdido; en calma prueba a volver a phase, que es lo antes posible, y cada intento fallido espera el doble.
 struct DeliveryCut {
-    double phase = 0, cut = 0.5;
-    double lateRun = 0; // cuadros tarde hace poco (se olvidan en 20 a tiempo): uno suelto (GPU, KWin) no mueve el corte; varios salteados, sí
-    int64_t retryAt = 0, retryGap = 2'000'000'000; // cuándo volver a probar si se llega antes del corte
-    // Con KWin tardando más de un refresco, cut no dice dónde está su toma: si tira cuadros seguidos, es que cae sobre la entrega, y esta se atrasa «dodge».
-    double dodge = 0, streak = 0;
-    int64_t movedAt = 0, restUntil = 0, rest = 2'000'000'000;
+    static constexpr int N = 10;
+    double phase = 0, pos = -1, streak = 0;
+    double cost[N] = {}; // cuadros perdidos en cada punto; se olvidan en unos 20 s
+    int64_t movedAt = 0, lastLost = 0, restUntil = 0, rest = 2'000'000'000;
+    bool trying = false;
 
-    // Si no se llega antes del corte, se entrega bien pasado: sale en el mismo refresco y no baila.
-    bool early() const { return phase <= cut - 0.1; }
-    double lane() const { return early() ? phase : std::max(phase, cut + 0.3) + dodge; }
-
-    // e: refrescos que tardó en verse un cuadro mostrado en t.
-    void shown(double e, int64_t t) {
-        streak = std::max(0.0, streak - 0.02);
-        // Vuelve poco a poco, para no saltarse un refresco; si la toma sigue ahí, la roza y se aparta otra vez.
-        if (dodge > 0 && t > restUntil && (dodge = std::max(0.0, dodge - 0.001)) == 0) rest = 2'000'000'000;
-        if (e > 0 && e < 1) { lateRun = std::max(0.0, lateRun - 0.05); if (early()) cut = std::max(cut, 1 - e); } // llegó a tiempo: el corte es posterior
-        else if (e >= 1 && e < 2) { if (++lateRun > 1.5) cut = std::min(cut, 2 - e); } // dos tarde casi juntos: el corte es anterior (un tropiezo suelto no lo baja)
-        else lateRun = 0;
-        // KWin mueve el corte según lo que tarda en componer: un tropiezo suelto no puede costar un refresco para siempre. Cada prueba espera el doble.
-        if (early() || phase > 0.7) retryAt = 0;
-        else if (!retryAt) retryAt = t + retryGap;
-        else if (t > retryAt) { cut = phase + 0.11; lateRun = 0; retryAt = 0; retryGap = std::min<int64_t>(retryGap * 2, 64'000'000'000); }
+    double lane() const { return pos < 0 ? phase : pos; }
+    double wait() const { const double d = lane() - phase; return d - std::floor(d); } // de estar listo a entregarse, en refrescos
+    void ready(double at) { // un cuadro listo en `at` (refrescos): sube de golpe y baja despacio
+        double e = at - phase; e -= std::round(e);
+        phase += e > 0 ? e : std::max(e, -0.002); phase -= std::floor(phase);
     }
-    // KWin tiró un cuadro entregado en at. Los que ya estaban en cola al apartarse no cuentan.
+    static int bin(double x) { return int((x - std::floor(x)) * N) % N; }
+    static int apart(int a, int b) { const int d = std::abs(a - b); return std::min(d, N - d); }
+
+    void shown(int64_t t) { // un cuadro visto en t
+        streak = std::max(0.0, streak - 0.02);
+        if (pos < 0) pos = phase;
+        if (t < restUntil) return;
+        if (trying) { trying = false; rest = 2'000'000'000; } // aguantó
+        if (apart(bin(pos), bin(phase)) > 1) { pos = phase; trying = true; movedAt = t + 45'000'000; restUntil = t + 4'000'000'000; }
+    }
+    // KWin tiró un cuadro entregado en at. Los que ya estaban en cola al moverse no cuentan, y uno suelto tampoco (salvo al volver).
     void lost(int64_t at, int64_t t) {
-        if (at < movedAt) return;
-        if (++streak <= 1.5 && !(dodge > 0 && t > restUntil)) return; // al volver, uno basta: ya está rozando la toma
-        streak = 0; movedAt = t + 20'000'000;
-        if (early()) { cut = phase; return; } // no se llegaba antes del corte
-        dodge += 0.3; if (dodge >= 1) dodge -= 1;
-        restUntil = t + rest; rest = std::min<int64_t>(rest * 2, 64'000'000'000);
+        if (pos < 0 || at < movedAt) return;
+        const double keep = std::exp(-double(t - lastLost) / 20e9); lastLost = t;
+        for (double& c : cost) c *= keep;
+        const int b = bin(pos);
+        cost[b] += 1; cost[(b + 1) % N] += 0.3; cost[(b + N - 1) % N] += 0.3;
+        if (++streak <= 1.5 && !trying) return;
+        streak = 0;
+        int best = b; double least = 1e18;
+        for (int i = 0; i < N; i++) // a igual pérdida, lo más lejos posible
+            if (const double c = cost[i] - 0.01 * apart(i, b); c < least) { least = c; best = i; }
+        if (best != b) { pos = (best + 0.5) / N; movedAt = t + 45'000'000; }
+        if (trying) rest = std::min<int64_t>(rest * 2, 64'000'000'000);
+        trying = false; restUntil = t + rest;
+    }
+};
+
+// Pantalla en cola (FIFO): KWin enseña todos los cuadros, uno por refresco. Tras un tirón queda cola, que es retraso, y no se vacía sola:
+// aquí se nota (extra, en refrescos) y se salta un cuadro para quitarla. Si saltar no la baja, la GPU tarda más, o hubo otro
+// tirón justo entonces: se da por normal hasta la próxima comprobación. Si se vacía pero vuelve enseguida (GPU muy cargada), cada
+// salto cuesta un cuadro y no arregla nada: se espera cada vez más.
+struct QueueGuard {
+    double low = 0, before = 0; // lo que tarda un cuadro sin cola, en refrescos; before: lo que valía antes de darla por normal
+    int extra = 0, run = 0, goal = 0, after = -1; // after: cuadros vistos desde el salto, -1 si no hay ninguno pendiente
+    int64_t rest = 0, wait = 1'000'000'000;
+    int64_t drained = 0, pause = 0, hold = 0; // cuándo se vació, cuánto esperar si vuelve, y hasta cuándo
+
+    // Un cuadro visto en t, e refrescos después de entregarlo. Devuelve e sin la cola, que es lo que deben aprender los relojes.
+    double shown(double e, int64_t t) {
+        if (e <= 0 || e > 8) return e;
+        if (before && t >= rest) { low = std::min(low, before); before = 0; }
+        low = low == 0 || e < low ? e : low + (extra ? 0 : 0.0005); // con cola no se mueve: la daría por normal
+        extra = int(e - low + 0.25);
+        if (after >= 0 && (extra < goal || ++after > 16)) {
+            const bool failed = extra >= goal;
+            if (failed) { if (!before) before = low; low += 1; extra--; } else { wait = 1'000'000'000; drained = t; }
+            rest = t + wait;
+            if (failed) wait = std::min<int64_t>(wait * 2, 30'000'000'000);
+            after = -1; run = 0;
+        }
+        if (drained && extra >= goal) {
+            pause = t - drained < 300'000'000 ? std::clamp<int64_t>(pause * 2, 250'000'000, 8'000'000'000) : 0;
+            hold = t + pause; drained = 0;
+        }
+        run = extra ? run + 1 : 0;
+        return e - extra;
+    }
+    // ¿Saltar el cuadro que toca en t? Uno real, solo si no hay generados que saltar.
+    bool skip(int64_t t, bool real) {
+        if (after >= 0 || t < hold || run < (real ? 240 : extra > 1 ? 6 : 60) || (extra < 2 && t < rest)) return false;
+        after = 0; goal = extra;
+        return true;
     }
 };

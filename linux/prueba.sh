@@ -172,6 +172,16 @@ es "vigia detecta SteamGameId y lanza fuera" "$r $(cut -d' ' -f1-2 "$t/auto" 2>/
 es "vigia aplica ajustes del perfil" "$(ahora)" "FG_ASPECT=1 FG_MULTIPLIER=3"
 es "vigia registra juego activo" "$(cat "$t/.cache/freegeneration/juego" 2>/dev/null)" "$p555 555"
 kill "$p555" 2>/dev/null; wait "$p555" 2>/dev/null
+rm -f "$t/auto"
+env -i SteamGameId=555 sh -c 'sleep 20; :' game-performance freegeneration juego & p1=$! # Steam ya abrió la orden y el lanzador aún no ha marcado el juego
+env -i SteamGameId=555 sleep 20 & p2=$!
+l ./freegeneration vigia --once; sleep 0.3
+es "vigia no se adelanta al lanzador" "$r $(cat "$t/auto" 2>/dev/null)" "0 "
+kill "$p1" 2>/dev/null; wait "$p1" 2>/dev/null
+env -i SteamGameId=555 FREEGENERATION_JUEGO=1 sleep 20 & p1=$!
+l ./freegeneration vigia --once; sleep 0.3
+es "vigia deja el juego que ya lleva el lanzador" "$r $(cat "$t/auto" 2>/dev/null)" "0 "
+kill "$p1" "$p2" 2>/dev/null; wait "$p1" "$p2" 2>/dev/null
 rm -f "$R/555" "$R/556" "$R/557" "$t/auto"
 env -i HOME="$t" PATH="$t/bin:$PATH" ./freegeneration vigia --interval 0.2 >/dev/null 2>&1 &
 vbg=$!; sleep 0.4
@@ -326,7 +336,17 @@ lost, more_seen = explained(win); assert not lost, lost; seen |= more_seen
 more.open(); QTest.qWait(400); lost, more_seen = explained(win, more.property("contentItem")); more.close(); QTest.qWait(400)
 seen |= more_seen; assert not lost, lost
 b.set("FG_INSIDE", 0); more.open(); QTest.qWait(400); lost, more_seen = explained(win, more.property("contentItem")); more.close(); QTest.qWait(400)
-seen |= more_seen; assert not lost, lost; assert set(v.TIPS) - seen <= {"limitar", "pantalla", "actualizar"}, set(v.TIPS) - seen  # solo salen a veces: con un límite que no cuadra, con varias pantallas y con versión nueva
+seen |= more_seen; assert not lost, lost
+# «Recomendar perfil»: explica, enseña los cambios y solo los guarda al pulsar Aplicar
+b.forget(); b.set("FG_INSIDE", 0); b.set("FG_MULTIPLIER", 4); b.set("FG_SMOOTH", 1); b.store(); was = dict(b.p)
+b.measurements.snapshots[b.key] = dict(count=20, baseFps=90.1, hz=180, source=[2560, 1440])
+lab, advice = (win.findChild(QObject, n) for n in ("lab", "advice")); lab.open(); QTest.qWait(400)
+lost, more_seen = explained(win, lab.property("contentItem")); assert not lost, lost; seen |= more_seen
+click("Recomendar perfil", lab.property("contentItem")); QTest.qWait(400); assert advice.property("visible") and b.p == was
+lost, more_seen = explained(win, advice.property("contentItem")); assert not lost, lost; seen |= more_seen
+click("Aplicar", advice.property("contentItem")); QTest.qWait(400); assert not advice.property("visible") and b.p == was | {"FG_MULTIPLIER": 2}, b.p
+assert v.load("42")["FG_MULTIPLIER"] == "2" and v.load("42")["FG_SMOOTH"] == "1"; lab.close(); QTest.qWait(400)
+assert set(v.TIPS) - seen <= {"limitar", "pantalla", "actualizar"}, set(v.TIPS) - seen  # solo salen a veces: con un límite que no cuadra, con varias pantallas y con versión nueva
 del hud_engine, hud, found
 b.forget()
 (v.HOME / ".local/share/Steam/steamapps/common/Cuarenta y dos/EasyAntiCheat").mkdir(); b2 = v.Backend(); assert b2.p["FG_INSIDE"] == 0 and "apagado" in b2.why; b2.set("FG_INSIDE", 1); assert "Cuidado" in b2.why; b2.timer.stop()
@@ -781,4 +801,5 @@ rm -f "$F" # sin restos de pruebas anteriores, se salte o no la ventana
 l FG_Multiplier=3 FG_Flow_Scale=0.25 FG_Performance=1 FG_UI_Threshold=0 FG_Adaptive_FG=true FG_Target_FPS=141 FG_FreeSync=0 FG_FPS_Limit=72 FG_Smooth=1 FG_Log=1 ./freegeneration
 c++ -std=c++17 -Wall -Wextra -I.. "$t/p.cpp" -o "$t/p" && HOME="$t" "$t/p" || mal=1
 c++ -std=c++17 -Wall -Wextra test_pacing.cpp -o "$t/ritmo" && "$t/ritmo" || mal=1
+c++ -std=c++17 -Wall -Wextra test_fps.cpp $(pkg-config --cflags --libs cairo) -o "$t/fps" && "$t/fps" || mal=1
 [ $mal = 0 ] && echo Bien || exit 1

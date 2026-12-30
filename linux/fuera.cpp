@@ -160,6 +160,7 @@ static const zxdg_output_v1_listener outL = {
     [](void* d, zxdg_output_v1*, int32_t w, int32_t h) { ((Output*)d)->w = w; ((Output*)d)->hh = h; },
     [](auto...) {}, [](void* d, zxdg_output_v1*, const char* n) { ((Output*)d)->name = n; }, [](auto...) {} };
 
+static bool hasFifo; // el compositor guarda en cola los cuadros en vez de pisarlos
 static const wl_registry_listener regL = {
     [](void*, wl_registry* r, uint32_t id, const char* name, uint32_t v) {
         auto is = [&](const wl_interface& i) { return !strcmp(name, i.name); };
@@ -175,6 +176,7 @@ static const wl_registry_listener regL = {
         else if (is(wp_presentation_interface)) bind(presentation, wp_presentation_interface, 1);
         else if (is(wp_color_manager_v1_interface)) bind(colorMgr, wp_color_manager_v1_interface, 1);
         else if (is(wp_tearing_control_manager_v1_interface)) bind(tearingMgr, wp_tearing_control_manager_v1_interface, 1);
+        else if (!strcmp(name, "wp_fifo_manager_v1")) hasFifo = true; // lo usa Mesa por su cuenta
         else if (is(wl_output_interface)) { wl_output* o; bind(o, wl_output_interface, 2); outputs.push_back({ o }); wl_output_add_listener(o, &wlOutL, &outputs.back()); }
     },
     [](auto...) {} };
@@ -461,6 +463,7 @@ static void syncOverlayForCrop() {
 static bool float16; // lo piden FGNet v2 y FGHíbrido
 static bool famHasGraphics; // la cola soporta VK_QUEUE_GRAPHICS_BIT (requerido por vkCmdBlitImage para FG_Scale=4)
 static uint32_t gpuVendor, gpuDevice;
+static bool mesaFifo; // Mesa 25 o posterior: su FIFO usa wp_fifo_v1 y no bloquea al presentar
 static VkInstance inst; static VkPhysicalDevice pd; static VkDevice dev; static VkQueue queue; static uint32_t fam;
 static DevFns f; static VkPhysicalDeviceMemoryProperties mp;
 static PFN_vkGetMemoryFdPropertiesKHR getFdProps;
@@ -625,6 +628,12 @@ static void initVulkan() {
     VkPhysicalDeviceVulkan12Features v12{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES };
     VkPhysicalDeviceFeatures2 have{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &v12, {} };
     VkPhysicalDeviceProperties prop; vkGetPhysicalDeviceProperties(pd, &prop);
+    if (prop.apiVersion >= VK_API_VERSION_1_2) {
+        VkPhysicalDeviceDriverProperties drv{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES };
+        VkPhysicalDeviceProperties2 p2{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &drv, {} };
+        vkGetPhysicalDeviceProperties2(pd, &p2);
+        mesaFifo = strstr(drv.driverInfo, "Mesa") && prop.driverVersion >= VK_MAKE_API_VERSION(0, 25, 0, 0);
+    }
     gpuVendor = prop.vendorID; gpuDevice = prop.deviceID;
     if (prop.apiVersion >= VK_API_VERSION_1_2) vkGetPhysicalDeviceFeatures2(pd, &have);
     float16 = v12.shaderFloat16; v12 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES }; v12.shaderFloat16 = VK_TRUE;
@@ -688,15 +697,10 @@ static bool visible;
 
 static int64_t vblank, period, lastAt; // último refresco conocido y su duración
 static DeliveryCut delivery;
-// Extrapolación y Baja latencia: refrescos que pasan, como mínimo, entre entregar un cuadro y verlo. KWin lo cambia con la carga, así que cada cuadro visto lo corrige en los dos sentidos.
 static DeliveryTrend trend;
-static double lead = 0.3, slow; static int64_t lostAt;
-static void learn(double e) { // e: refrescos que tardó un cuadro en verse; siempre entre lead y lead + 1
-    if (e <= 0 || e > 3) return;
-    if (e < lead) lead = e;
-    else if (e - 1 <= lead) slow = std::max(0.0, slow - 0.05);
-    else if (++slow > 1.5) { lead = e - 1; slow = 0; } // dos tarde casi juntos; uno suelto es un tropiezo
-}
+static bool fifoOn; static QueueGuard queueGuard; // swap en cola, y quién la vacía
+static LeadClock leads; // Extrapolación y Baja latencia
+static int64_t lostAt; static bool lostReal;
 
 // FG_SHOW_FPS: los fps que salen por la pantalla, arriba a la derecha. Un trozo del búfer por elemento de ring: así no se pinta sobre lo que la GPU está leyendo.
 static FpsPanel panel;
@@ -788,10 +792,13 @@ static void report(int64_t t) {
             if (fclose(f) == 0) rename(cache("ritmo.tmp").c_str(), cache("ritmo").c_str());
         }
     }
-    if (const auto cfgLog = settings(); cfgLog.log) LOG("%.1f -> %.1f fps en pantalla (%d descartados), intervalo %.2f +- %.2f ms, peor %.2f; captura -> pantalla %.1f ms, peor %.1f (llega %.1f, GPU %.1f, cola %.1f, KWin %.1f, entrega %.2f, corte %.2f)%s; huecos %d, omitidos %d, reemplazados %d, timeouts %d", st.in / s, st.shown / s, st.lost, mean,
+    if (const auto cfgLog = settings(); cfgLog.log) {
+        const bool lead = !cfgLog.video && (cfgLog.extrapolate || (cfgLog.lowLatency && !cfgLog.smooth));
+        LOG("%.1f -> %.1f fps en pantalla (%d descartados), intervalo %.2f +- %.2f ms, peor %.2f; captura -> pantalla %.1f ms, peor %.1f (llega %.1f, GPU %.1f, cola %.1f, KWin %.1f, entrega %.2f, %s %.2f)%s; huecos %d, omitidos %d, reemplazados %d, timeouts %d", st.in / s, st.shown / s, st.lost, mean,
         std::sqrt(std::max(0.0, st.sum2 / n - mean * mean)), st.worst, st.lat / std::max(st.nlat, 1), st.latMax,
-        st.late / std::max(st.in, 1), st.gpu / std::max(st.in, 1), st.buf / std::max(st.in, 1), st.comp / std::max(st.nlat, 1), delivery.lane(), (!cfgLog.video && (cfgLog.extrapolate || (cfgLog.lowLatency && !cfgLog.smooth))) ? 1 - lead : delivery.cut, st.flags & WP_PRESENTATION_FEEDBACK_KIND_ZERO_COPY ? ", directo" : "",
+        st.late / std::max(st.in, 1), st.gpu / std::max(st.in, 1), st.buf / std::max(st.in, 1), st.comp / std::max(st.nlat, 1), delivery.lane(), lead ? "corte" : "listo", lead ? 1 - leads.mid() : delivery.phase, st.flags & WP_PRESENTATION_FEEDBACK_KIND_ZERO_COPY ? ", directo" : "",
         st.gaps, st.omitted, st.replaced, st.timeouts);
+    }
     int64_t p = st.prev; st = {}; st.t0 = t; st.prev = p;
 }
 static void finishBench() {
@@ -844,12 +851,13 @@ static void measure(const Item& it) { // KWin dice cuándo salió de verdad por 
         [](void* d, struct wp_presentation_feedback* p, uint32_t hi, uint32_t lo, uint32_t ns, uint32_t refresh, uint32_t, uint32_t, uint32_t flags) {
             const Sent s = *(Sent*)d; delete (Sent*)d;
             const int64_t t = (int64_t(hi) << 32 | lo) * 1000000000 + ns, pts = s.pts;
-            if (!period || std::abs(period - int64_t(refresh)) > period / 100) trend = {};
+            if (!period || std::abs(period - int64_t(refresh)) > period / 100) { trend = {}; queueGuard = {}; }
             vblank = t; period = refresh;
-            const double e = period ? double(t - s.at) / period : 0;
-            if (lostAt && period) learn(double(t - lostAt) / period); // el que KWin tiró habría salido con este: también dice dónde está el corte
-            lostAt = 0; learn(e); trend.observe(e);
-            delivery.shown(e, t);
+            double e = period ? double(t - s.at) / period : 0;
+            if (fifoOn) e = queueGuard.shown(e, t);
+            if (lostAt && period) leads.learn(double(t - lostAt) / period, lostReal); // el que KWin tiró habría salido con este: también dice dónde está el corte
+            lostAt = 0; leads.learn(e, s.isReal); trend.observe(e);
+            delivery.shown(t);
             double gMs = -1.0;
             if (counter && st.prev && t > st.prev) counter->info.present((t-st.prev)/1e6);
             if (st.prev && t > st.prev && t - st.prev < 200'000'000) {
@@ -867,7 +875,7 @@ static void measure(const Item& it) { // KWin dice cuándo salió de verdad por 
         },
         [](void* d, struct wp_presentation_feedback* p) {
             const Sent s = *(Sent*)d; delete (Sent*)d;
-            if (!lostAt) lostAt = s.at;
+            if (!lostAt) { lostAt = s.at; lostReal = s.isReal; }
             delivery.lost(s.at, now());
             st.lost++;
             if (bench.active()) bench.record(now() / 1e6, 0.0, s.isReal ? s.realGap : 0.0, s.gpuMs, s.isReal, s.t, s.mult, true, 0.0);
@@ -879,9 +887,7 @@ static void measure(const Item& it) { // KWin dice cuándo salió de verdad por 
 // Todos los cuadros se entregan en el mismo punto del refresco: en cuanto suelen estar listos, pero lejos del corte de KWin.
 static void aim(int64_t t) {
     if (!period) return;
-    double e = double(t - vblank) / period - delivery.phase; e -= std::round(e);
-    delivery.phase += e > 0 ? e : std::max(e, -0.002);
-    delivery.phase -= std::floor(delivery.phase);
+    delivery.ready(double(t - vblank) / period);
 }
 // El punto de entrega más cercano.
 static int64_t grid(int64_t at) {
@@ -891,7 +897,7 @@ static int64_t grid(int64_t at) {
 }
 static SlotClock slots;
 static int64_t slotFor(int64_t ready, double dt) {
-    return slots.next(ready, dt, vblank, period, lead + trend.reserve(), lastAt);
+    return slots.next(ready, dt, vblank, period, leads.mid() + trend.reserve(), lastAt, leads.narrow());
 }
 // Un solo cuadro por refresco. Devuelve 0 si no cabe.
 // El cuadro real (last) aguanta hasta 2 refrescos de espera antes de tirarse: un generado perdido apenas se nota, el real sí.
@@ -998,8 +1004,8 @@ static void show(const Item& it) {
 
 static void hide() {
     unlink(cache("ritmo").c_str());
-    st = {}; trend = {}; lostAt = 0;
-    plan.clear(); frame = 0; paceDt.reset(); videoDedup.reset(); lastAt = 0; delivery.lateRun = 0; fpsNow = 0;
+    st = {}; trend = {}; queueGuard = {}; lostAt = 0;
+    plan.clear(); frame = 0; paceDt.reset(); videoDedup.reset(); lastAt = 0; fpsNow = 0;
     if (up) up->resetHistory();
     panel.clear();
     if (counter) counter->info.cursor=0;
@@ -1011,6 +1017,7 @@ static void tick() { // muestra lo que ya toca y programa lo siguiente
         int64_t w = plan.front().at - now();
         if (w > 50000) { arm(showTimer, w); return; }
         Item it = plan.front(); plan.pop_front();
+        if (fifoOn && queueGuard.skip(now(), it.real)) { st.omitted++; continue; }
         show(it);
     }
 }
@@ -1034,7 +1041,7 @@ static void submitShowing(VkCommandBuffer c, VkFence done) {
 
 static void resetPortalView(bool dropOverlay) {
     if (dev) VK(f.DeviceWaitIdle(dev));
-    plan.clear(); frame = 0; paceDt.reset(); videoDedup.reset(); lastAt = 0; delivery.lateRun = 0; visible = false; turn = 0;
+    plan.clear(); frame = 0; paceDt.reset(); videoDedup.reset(); lastAt = 0; visible = false; turn = 0;
     setOpaque(false); swapAlpha = false;
     for (auto s : ready) f.DestroySemaphore(dev, s, nullptr);
     ready.clear(); screen.clear();
@@ -1167,9 +1174,12 @@ static void build() {
     const bool hasMailbox = std::find(pms.begin(), pms.end(), VK_PRESENT_MODE_MAILBOX_KHR) != pms.end();
     VkSwapchainCreateInfoKHR ci{ VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR };
     ci.surface = vkSurf;
-    ci.presentMode = (lowLatUsed && hasImmediate) ? VK_PRESENT_MODE_IMMEDIATE_KHR : (hasMailbox ? VK_PRESENT_MODE_MAILBOX_KHR : VK_PRESENT_MODE_FIFO_KHR);
+    // En cola, KWin enseña todos los cuadros, uno por refresco; con MAILBOX o IMMEDIATE, dos que caen en la misma composición se pisan y se pierde uno.
+    // En KWin, IMMEDIATE no rasga aquí (solo deja a la ventana activa, que es el juego), así que no se pierde nada. Por portal la ventana es nuestra y sí puede.
+    fifoOn = hasFifo && mesaFifo && presentation && !(portalMode && lowLatUsed && hasImmediate);
+    ci.presentMode = fifoOn ? VK_PRESENT_MODE_FIFO_KHR : (lowLatUsed && hasImmediate) ? VK_PRESENT_MODE_IMMEDIATE_KHR : (hasMailbox ? VK_PRESENT_MODE_MAILBOX_KHR : VK_PRESENT_MODE_FIFO_KHR);
     // En baja latencia pedimos doble búfer si el driver/compositor lo admite (caps.minImageCount <= 2) para evitar imágenes extra en cola.
-    ci.minImageCount = std::max(caps.minImageCount, lowLatUsed ? 2u : ((cfg.mult >= 4 || cfg.adaptive) ? 6u : 4u));
+    ci.minImageCount = std::max(caps.minImageCount, fifoOn ? 6u : lowLatUsed ? 2u : ((cfg.mult >= 4 || cfg.adaptive) ? 6u : 4u));
     if (caps.maxImageCount) ci.minImageCount = std::min(ci.minImageCount, caps.maxImageCount);
     ci.imageFormat = curFmt; ci.imageColorSpace = curColorSpace;
     ci.imageExtent = { screenW, screenH }; ci.imageArrayLayers = 1; ci.imageUsage = VK_IMAGE_USAGE_TRANSFER_DST_BIT; ci.preTransform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
@@ -1188,16 +1198,17 @@ static void build() {
     ci.clipped = VK_TRUE;
     // Si Vulkan usa IMMEDIATE, Mesa WSI ya gestiona wp_tearing_control_v1 sobre esta wl_surface (duplicarlo daría tearing_control_exists).
     // Si no hay IMMEDIATE pero el compositor expone wp_tearing_control_manager_v1, aplicamos el hint ASYNC manualmente.
-    applyTearing(lowLatUsed && ci.presentMode != VK_PRESENT_MODE_IMMEDIATE_KHR);
+    applyTearing(lowLatUsed && !fifoOn && ci.presentMode != VK_PRESENT_MODE_IMMEDIATE_KHR);
     VK(vkCreateSwapchainKHR(dev, &ci, nullptr, &swap));
     uint32_t n = 0; vkGetSwapchainImagesKHR(dev, swap, &n, nullptr);
     screen.resize(n); vkGetSwapchainImagesKHR(dev, swap, &n, screen.data());
     for (uint32_t i = 0; i < n; i++) ready.push_back(newSem());
-    LOG("activo en «%s», %ux%u, x%d%s%s%s%s (%u imgs)", target ? target->title.c_str() : "portal", W, H, cfg.mult,
+    LOG("activo en «%s», %ux%u, x%d%s%s%s%s%s (%u imgs)", target ? target->title.c_str() : "portal", W, H, cfg.mult,
         curHdr == 1 ? ", HDR10" : curHdr == 2 ? ", scRGB" : "",
         cfg.video ? ", video" : "",
         cursorScaleUsed ? ", cursor escalado" : "",
-        lowLatUsed ? (ci.presentMode == VK_PRESENT_MODE_IMMEDIATE_KHR ? ", baja latencia (IMMEDIATE)" : ", baja latencia") : "", n);
+        lowLatUsed ? (ci.presentMode == VK_PRESENT_MODE_IMMEDIATE_KHR ? ", baja latencia (IMMEDIATE)" : ", baja latencia") : "",
+        fifoOn ? ", en cola (FIFO)" : "", n);
 }
 
 // Cambió de tamaño o de pantalla: empezar de cero cuando se quede quieta.
@@ -1448,7 +1459,7 @@ static void onFrame(pw_buffer* b) {
     if (fillLow) {
         flow.live = false;
         // El reparto se decide antes de calcular, con lo que suele tardar en estar lista la imagen.
-        n = fillClock.plan(std::max(t0, pts + int64_t(lat * 1e6)), vblank, period, lead + trend.reserve(), lastAt, 2, fillAt, fillT);
+        n = fillClock.plan(std::max(t0, pts + int64_t(lat * 1e6)), vblank, period, leads.mid() + trend.reserve(), lastAt, 2, fillAt, fillT);
         ip->record(c, s, std::max(n - 1, 0), fillT, cfg.perf, 2 * cfg.ui);
     } else if (fracLowLat) {
         flow.live = false;
@@ -1548,7 +1559,7 @@ static void onFrame(pw_buffer* b) {
         if (a) plan.push_back({ k < M ? ip->generated(s, k) : ip->real(s), a, pts, k == M, tk, M, k == M ? realGapMs : 0.0, frameGpuMs });
         else st.omitted++;
     }
-    spare = M > 1 && period && first - t > period * (0.95 + delivery.lane() - delivery.phase) ? spare + 1 : 0;
+    spare = M > 1 && period && first - t > period * (0.95 + delivery.wait()) ? spare + 1 : 0;
     st.buf += (plan.empty() ? 0 : plan.back().at - t) / 1e6;
     tick();
 }
